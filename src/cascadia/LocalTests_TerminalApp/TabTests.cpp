@@ -715,6 +715,7 @@ namespace TerminalAppLocalTests
         TEST_METHOD(VerticalTabHistoryStatusOrAge);
         TEST_METHOD(VerticalTabHistoryAlignsWithLiveRows);
         TEST_METHOD(VerticalTabHistoryRecyclingPreservesRowInsets);
+        TEST_METHOD(VerticalTabHistoryRecyclingPreservesLiveInput);
         TEST_METHOD(VerticalTabHistoryWslDistroMetadata);
         TEST_METHOD(VerticalTabHistoryCurrentSessionTracksPane);
         TEST_METHOD(VerticalTabHistoryKeepRunningTracksOwningTab);
@@ -20695,6 +20696,111 @@ namespace TerminalAppLocalTests
             }
         }
         TestOnUIThread([&]() { VERIFY_IS_TRUE(recycled > 0); });
+    }
+
+    void TabTests::VerticalTabHistoryRecyclingPreservesLiveInput()
+    {
+        for (const auto liveCount : { 24u, 80u })
+        {
+            HistoryTestView view{ true };
+            const auto strip = view.strip;
+            const auto impl = winrt::get_self<winrt::TerminalApp::implementation::TabStrip>(strip);
+            std::vector<winrt::MUX::Controls::TabViewItem> tabs;
+            std::vector<winrt::TerminalApp::TabStripHistoryItem> history;
+            uint32_t recycledLive = 0;
+            ListViewBase::ContainerContentChanging_revoker recycling;
+            const auto cleanup = wil::scope_exit([&]() {
+                TestOnUIThread([&]() { recycling.revoke(); });
+            });
+            TestOnUIThread([&]() {
+                strip.Width(320);
+                strip.Height(480);
+                impl->SetVerticalPresentation(true);
+                impl->SetHistoryExpanded(false);
+                for (uint32_t index = 0; index < liveCount; ++index)
+                {
+                    winrt::MUX::Controls::TabViewItem tab;
+                    tab.Header(winrt::box_value(L"Original live " + winrt::to_hstring(index)));
+                    tabs.emplace_back(tab);
+                    strip.TabItems().Append(tab);
+                }
+                strip.SelectedItem(tabs.front());
+                for (uint32_t index = 0; index < 80; ++index)
+                {
+                    auto item = winrt::make<winrt::TerminalApp::implementation::TabStripHistoryItem>();
+                    item.SessionId(winrt::to_hstring(index));
+                    item.AgentId(L"copilot");
+                    item.Title(L"Recent " + winrt::to_hstring(index));
+                    item.IsHistorical(true);
+                    history.emplace_back(item);
+                }
+                impl->CommitHistorySnapshot(history);
+                recycling = impl->ItemsList().ContainerContentChanging(winrt::auto_revoke, [&](auto&&, const ContainerContentChangingEventArgs& args) {
+                    if (args.InRecycleQueue() && args.Item().try_as<winrt::TerminalApp::TabStripDisplayItem>())
+                    {
+                        ++recycledLive;
+                    }
+                });
+                strip.UpdateLayout();
+            });
+
+            const auto realize = [&](const IInspectable& item) {
+                TestOnUIThread([&]() { impl->ItemsList().ScrollIntoView(item); });
+                _waitForContentTransferReviewUI([&]() {
+                    strip.UpdateLayout();
+                    const auto container = impl->ItemsList().ContainerFromItem(item).try_as<ListViewItem>();
+                    if (!container || !container.ContentTemplateRoot() || container.ActualHeight() <= 0)
+                    {
+                        return false;
+                    }
+                    const auto bounds = container.TransformToVisual(impl->ItemsList()).TransformBounds(
+                        { 0, 0, static_cast<float>(container.ActualWidth()), static_cast<float>(container.ActualHeight()) });
+                    return bounds.Y >= -1 && bounds.Y + bounds.Height <= impl->ItemsList().ActualHeight() + 1;
+                });
+            };
+            const auto checkLive = [&](const uint32_t index) {
+                const auto display = impl->DisplayItemForTab(tabs[index]);
+                realize(display);
+                TestOnUIThread([&]() {
+                    namespace Peers = Automation::Peers;
+                    namespace Providers = Automation::Provider;
+                    const auto row = impl->ItemsList().ContainerFromItem(display).as<ListViewItem>();
+                    VERIFY_IS_TRUE(row.IsEnabled());
+                    VERIFY_IS_TRUE(row.IsHitTestVisible());
+                    const auto peer = Peers::FrameworkElementAutomationPeer::CreatePeerForElement(row);
+                    peer.GetPattern(Peers::PatternInterface::SelectionItem).as<Providers::ISelectionItemProvider>().Select();
+                    VERIFY_IS_TRUE(strip.SelectedItem() == tabs[index]);
+                    VERIFY_IS_TRUE(impl->SidebarTree().SelectedItem() == display);
+                    strip.UpdateLayout();
+                    const auto root = row.ContentTemplateRoot().as<StackPanel>();
+                    const auto header = root.Children().GetAt(0).as<Grid>();
+                    const auto close = header.FindName(L"TabCloseButton").as<Button>();
+                    VERIFY_ARE_EQUAL(Visibility::Visible, close.Visibility());
+                    VERIFY_IS_TRUE(close.ActualWidth() > 0);
+                    const auto point = close.TransformToVisual(nullptr).TransformPoint(
+                        { static_cast<float>(close.ActualWidth() / 2), static_cast<float>(close.ActualHeight() / 2) });
+                    bool hitClose = false;
+                    for (const auto& hit : Media::VisualTreeHelper::FindElementsInHostCoordinates(point, strip))
+                    {
+                        hitClose |= hit == close;
+                    }
+                    VERIFY_IS_TRUE(hitClose);
+                });
+            };
+            checkLive(1);
+            for (uint32_t cycle = 0; cycle < 3; ++cycle)
+            {
+                TestOnUIThread([&]() { impl->SetHistoryExpanded(true); });
+                realize(history.back());
+                TestOnUIThread([&]() { impl->CommitHistorySnapshot(history); });
+                checkLive(liveCount - 1);
+                checkLive(0);
+                checkLive(1);
+                TestOnUIThread([&]() { impl->SetHistoryExpanded(false); });
+                checkLive(liveCount - 1);
+            }
+            TestOnUIThread([&]() { VERIFY_IS_TRUE(recycledLive > 0); });
+        }
     }
 
     void TabTests::VerticalTabHistoryWslDistroMetadata()
