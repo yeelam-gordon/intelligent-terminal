@@ -29646,6 +29646,22 @@ mod action_prerequisite_adjacent_proof {
     }
 
     #[test]
+    fn overlay_paint_removes_underlying_action_hit_regions() {
+        let _locale = crate::test_support::lock_locale();
+        rust_i18n::set_locale("en-US");
+        let mut app = ready(vec![send_choice("pane-9", "echo harmless")]);
+        let point = button(&mut app, false);
+        assert!(!app.recommendation_action_hits.is_empty());
+        app.cmd_help();
+        render_to_text(&mut app, 100, 40);
+        assert!(!app.recommendation_rendered);
+        assert!(app.recommendation_action_hits.is_empty());
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), point);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), point);
+        no_dispatch(&mut app);
+    }
+
+    #[test]
     fn same_prompt_replacement_between_press_and_release_is_not_the_pressed_action() {
         let _locale = crate::test_support::lock_locale();
         rust_i18n::set_locale("en-US");

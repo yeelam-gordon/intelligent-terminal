@@ -301,9 +301,6 @@ fn render_content(frame: &mut Frame, app: &mut App) {
             {
                 app.recommendation_rendered = false;
             }
-            if !app.recommendation_rendered {
-                app.recommendation_action_hits.clear();
-            }
         }
     }
 
@@ -338,6 +335,9 @@ fn render_content(frame: &mut Frame, app: &mut App) {
         || !app.current_tab().user_input.is_empty()
     {
         app.recommendation_rendered = false;
+    }
+    if !app.recommendation_rendered {
+        app.recommendation_action_hits.clear();
     }
 }
 

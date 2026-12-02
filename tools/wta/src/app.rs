@@ -42,22 +42,6 @@ struct DeferredAcpParams {
     owner_tab_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RecommendationActionHit {
-    pub(crate) area: Rect,
-    pub(crate) choice_index: usize,
-    pub(crate) button_index: usize,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct PressedRecommendationAction {
-    pub(crate) hit: RecommendationActionHit,
-    pub(crate) tab_id: String,
-    pub(crate) session_id: Option<String>,
-    pub(crate) prompt_id: u64,
-    pub(crate) choice: RecommendationChoice,
-}
-
 #[derive(Debug, Default)]
 enum AgentReconnectState {
     #[default]
@@ -6250,6 +6234,22 @@ pub(crate) struct PressedInputDialog {
     pub(crate) column: u16,
     pub(crate) row: u16,
     pub(crate) modifiers: KeyModifiers,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecommendationActionHit {
+    pub(crate) area: Rect,
+    pub(crate) choice_index: usize,
+    pub(crate) button_index: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PressedRecommendationAction {
+    pub(crate) hit: RecommendationActionHit,
+    pub(crate) tab_id: String,
+    pub(crate) session_id: Option<String>,
+    pub(crate) prompt_id: u64,
+    pub(crate) choice: RecommendationChoice,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
