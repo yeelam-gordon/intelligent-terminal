@@ -20744,7 +20744,7 @@ namespace TerminalAppLocalTests
                 strip.UpdateLayout();
             });
 
-            const auto realize = [&](const IInspectable& item) {
+            const auto realize = [&](const winrt::Windows::Foundation::IInspectable& item) {
                 TestOnUIThread([&]() { impl->ItemsList().ScrollIntoView(item); });
                 _waitForContentTransferReviewUI([&]() {
                     strip.UpdateLayout();
@@ -20759,12 +20759,15 @@ namespace TerminalAppLocalTests
                 });
             };
             const auto checkLive = [&](const uint32_t index) {
-                const auto display = impl->DisplayItemForTab(tabs[index]);
+                winrt::TerminalApp::TabStripDisplayItem display{ nullptr };
+                TestOnUIThread([&]() { display = impl->DisplayItemForTab(tabs[index]); });
                 realize(display);
                 TestOnUIThread([&]() {
                     namespace Peers = Automation::Peers;
                     namespace Providers = Automation::Provider;
                     const auto row = impl->ItemsList().ContainerFromItem(display).as<ListViewItem>();
+                    Log::Comment(NoThrowString().Format(L"Live input liveCount=%u index=%u recycled=%u enabled=%d hitTestVisible=%d",
+                                                        liveCount, index, recycledLive, row.IsEnabled(), row.IsHitTestVisible()));
                     VERIFY_IS_TRUE(row.IsEnabled());
                     VERIFY_IS_TRUE(row.IsHitTestVisible());
                     const auto peer = Peers::FrameworkElementAutomationPeer::CreatePeerForElement(row);
@@ -20775,6 +20778,8 @@ namespace TerminalAppLocalTests
                     const auto root = row.ContentTemplateRoot().as<StackPanel>();
                     const auto header = root.Children().GetAt(0).as<Grid>();
                     const auto close = header.FindName(L"TabCloseButton").as<Button>();
+                    VERIFY_IS_TRUE(header.DataContext() == display);
+                    Log::Comment(NoThrowString().Format(L"Live close visibility=%d size=%.2fx%.2f", static_cast<int>(close.Visibility()), close.ActualWidth(), close.ActualHeight()));
                     VERIFY_ARE_EQUAL(Visibility::Visible, close.Visibility());
                     VERIFY_IS_TRUE(close.ActualWidth() > 0);
                     const auto point = close.TransformToVisual(nullptr).TransformPoint(
