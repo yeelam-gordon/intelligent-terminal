@@ -29557,7 +29557,12 @@ mod action_prerequisite_adjacent_proof {
         let _locale = crate::test_support::lock_locale();
         rust_i18n::set_locale("en-US");
         for insert in [false, true] {
-            for event in [None, Some(AppEvent::Tick), Some(AppEvent::RevealTick)] {
+            for event in [
+                None,
+                Some(AppEvent::Tick),
+                Some(AppEvent::RevealTick),
+                Some(AppEvent::FocusChanged(true)),
+            ] {
                 let mut app = ready(vec![send_choice("pane-9", "echo harmless")]);
                 let point = button(&mut app, insert);
                 mouse(&mut app, MouseEventKind::Down(MouseButton::Left), point);

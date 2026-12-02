@@ -599,11 +599,12 @@ impl App {
     }
 
     pub(super) fn handle_event(&mut self, event: AppEvent) {
-        if !matches!(
-            &event,
-            AppEvent::Mouse(_) | AppEvent::Tick | AppEvent::RevealTick
-        ) && self.event_requires_redraw(&event)
-        {
+        let invalidates_action_hits = match &event {
+            AppEvent::Mouse(_) | AppEvent::Tick | AppEvent::RevealTick => false,
+            AppEvent::FocusChanged(focused) => *focused != self.pane_focused,
+            _ => self.event_requires_redraw(&event),
+        };
+        if invalidates_action_hits {
             self.recommendation_action_hits.clear();
             self.pressed_recommendation_action = None;
         }

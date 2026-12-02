@@ -435,7 +435,10 @@ async fn execute_choice(
     event_tx: &mpsc::UnboundedSender<AppEvent>,
 ) -> Result<()> {
     if insert_only && !choice.allows_insert() {
-        bail!("this choice does not support Insert");
+        bail!(
+            "choice {} does not support Insert: requires a Send action and no OpenAndSend actions",
+            choice.choice
+        );
     }
     for action in &choice.actions {
         match action {
@@ -2091,9 +2094,10 @@ mod tests {
             let channel = Arc::new(RecordingWtChannel::default());
             let shell = ShellManager::new().with_wt_channel(channel.clone() as Arc<dyn WtChannel>);
             let (events, _rx) = mpsc::unbounded_channel();
-            assert!(execute_choice(&choice, true, &shell, &[], &events)
+            let error = execute_choice(&choice, true, &shell, &[], &events)
                 .await
-                .is_err());
+                .unwrap_err();
+            assert_eq!(error.to_string(), "choice 1 does not support Insert: requires a Send action and no OpenAndSend actions");
             assert!(channel.requests.lock().unwrap().is_empty());
         }
     }

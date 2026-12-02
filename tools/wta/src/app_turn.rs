@@ -782,7 +782,15 @@ impl App {
         let insert_only = match self.session_tab(session_id).selected_button {
             0 => false,
             1 if choice.allows_insert() => true,
-            _ => return,
+            button => {
+                tracing::debug!(
+                    target: "coordinator",
+                    choice = choice.choice,
+                    button,
+                    "Ignoring unavailable recommendation action"
+                );
+                return;
+            }
         };
         let command_label = if insert_only {
             t!("chat.tool_kind.insert")

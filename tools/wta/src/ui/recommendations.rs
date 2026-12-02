@@ -254,22 +254,11 @@ enum CardBodyKind {
 
 fn extract_card_content(choice: &RecommendationChoice) -> (String, Vec<String>, CardBodyKind) {
     let display = recommendation_display_text(choice);
-    let button_action = if choice.allows_insert() {
-        choice
-            .actions
-            .iter()
-            .find(|action| matches!(action, RecommendedAction::Send { .. }))
-    } else {
-        choice.actions.first()
-    };
-    let (buttons, body_kind) = match button_action {
-        Some(RecommendedAction::Send { .. }) => {
-            let mut buttons = vec![t!("recommendations.button_run_command").into_owned()];
-            if choice.allows_insert() {
-                buttons.push(t!("recommendations.button_insert_in_terminal").into_owned());
-            }
-            (buttons, CardBodyKind::Code)
-        }
+    let (mut buttons, body_kind) = match choice.actions.first() {
+        Some(RecommendedAction::Send { .. }) => (
+            vec![t!("recommendations.button_run_command").into_owned()],
+            CardBodyKind::Code,
+        ),
         Some(RecommendedAction::OpenAndSend { target, .. }) => {
             let target_label = match target {
                 OpenTarget::Tab => t!("recommendations.button_open_in_new_tab").into_owned(),
@@ -289,6 +278,9 @@ fn extract_card_content(choice: &RecommendationChoice) -> (String, Vec<String>, 
             CardBodyKind::Description,
         ),
     };
+    if choice.allows_insert() {
+        buttons.push(t!("recommendations.button_insert_in_terminal").into_owned());
+    }
     (display, buttons, body_kind)
 }
 
@@ -353,6 +345,30 @@ pub(super) fn recommendation_display_text(choice: &RecommendationChoice) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_then_send_preserves_primary_presentation_with_insert() {
+        let _locale = crate::test_support::lock_locale();
+        rust_i18n::set_locale("en-US");
+        let choice: RecommendationChoice = serde_json::from_value(serde_json::json!({
+            "choice": 1, "title": "Open and send", "rationale": "",
+            "actions": [
+                {"type": "open", "target": "tab"},
+                {"type": "send", "parent": "pane", "input": "echo harmless"}
+            ]
+        }))
+        .unwrap();
+        let (display, buttons, body_kind) = extract_card_content(&choice);
+        assert_eq!(display, recommendation_display_text(&choice));
+        assert!(matches!(body_kind, CardBodyKind::Description));
+        assert_eq!(
+            buttons,
+            vec![
+                t!("recommendations.button_open_tab").into_owned(),
+                t!("recommendations.button_insert_in_terminal").into_owned(),
+            ]
+        );
+    }
 
     #[test]
     fn compact_summary_paragraph_right_aligns_for_rtl() {
