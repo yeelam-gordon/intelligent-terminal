@@ -267,42 +267,76 @@ function coversRange(intervals, start, end) {
   return false;
 }
 
-export function validateCompleteDiffCoverage(calls, scope, diffForPaths) {
+export function validateCompleteDiffCoverage(calls, scope, diffForPaths, logger = () => {}) {
   const diffCalls = calls.filter(call => call.toolName === READ_TOOLS[0]);
   const covered = new Set();
   let completeReads = 0;
+  // Count successful tool-call-ID-correlated completions, not validated diff reads or every attempted invocation.
+  const rejected = { unreadableResults: 0, identityMismatches: 0, invalidSelections: 0,
+    diffReadErrors: 0, contentMismatches: 0 };
   for (const call of diffCalls) {
     const data = nativeResult(call);
-    if (data?.baseSha !== scope.baseSha || data.headSha !== scope.headSha) continue;
+    if (data == null) { rejected.unreadableResults++; continue; }
+    if (data.baseSha !== scope.baseSha || data.headSha !== scope.headSha) {
+      rejected.identityMismatches++;
+      continue;
+    }
+    let selected;
     try {
-      const selected = JSON.parse(call.arguments?.paths_json ?? '[]');
-      if (!Array.isArray(selected) || selected.length > 20) continue;
+      selected = JSON.parse(call.arguments?.paths_json ?? '[]');
+      if (!Array.isArray(selected) || selected.length > 20) { rejected.invalidSelections++; continue; }
       selected.forEach(path => normalizePath(path));
-      const expected = diffForPaths(selected);
-      if (typeof expected !== 'string' || data.diff !== expected) continue;
-      completeReads++;
-      const includes = path => selected.length === 0 ||
-        selected.some(parent => path === parent || path.startsWith(`${parent}/`));
-      for (const file of scope.changedFiles) {
-        for (const path of [file.path, ...(file.oldPath ? [file.oldPath] : [])]) {
-          if (includes(path)) covered.add(path);
-        }
-      }
     } catch {
-      // Truncated or failed reads do not count; later bounded native reads can complete coverage.
+      rejected.invalidSelections++;
+      continue;
+    }
+    let expected;
+    try {
+      expected = diffForPaths(selected);
+    } catch {
+      rejected.diffReadErrors++;
+      continue;
+    }
+    if (typeof expected !== 'string' || data.diff !== expected) { rejected.contentMismatches++; continue; }
+    completeReads++;
+    const includes = path => selected.length === 0 ||
+      selected.some(parent => path === parent || path.startsWith(`${parent}/`));
+    for (const file of scope.changedFiles) {
+      for (const path of [file.path, ...(file.oldPath ? [file.oldPath] : [])]) {
+        if (includes(path)) covered.add(path);
+      }
     }
   }
   if (completeReads === 0 ||
       !scope.changedFiles.every(file => covered.has(file.path) && (!file.oldPath || covered.has(file.oldPath)))) {
+    let requiredEndpoints = 0;
+    let missingCount = 0;
+    const missingEndpoints = [];
+    scope.changedFiles.forEach((file, index) => {
+      for (const endpoint of file.oldPath ? ['path', 'oldPath'] : ['path']) {
+        requiredEndpoints++;
+        if (!covered.has(file[endpoint])) {
+          missingCount++;
+          if (missingEndpoints.length < 20) missingEndpoints.push({ file: index + 1, endpoint });
+        }
+      }
+    });
+    // Public diagnostics contain only fixed keys, counters and capped scope ordinals.
+    // Never log source, paths, tool payloads or native exception text.
+    logger(`[security-review-driver] diff-coverage-rejected ${JSON.stringify({
+      successfulDiffToolCompletions: diffCalls.length, completeReads, rejected, requiredEndpoints,
+      coveredEndpoints: requiredEndpoints - missingCount, missingEndpoints,
+      omittedEndpoints: missingCount - missingEndpoints.length,
+    })}`);
     fail('transcript did not read the complete immutable original diff');
   }
 }
 
 export function validateReviewerTranscript(output, scope, inspection, originalDiff, paths, diffForPaths,
-  findings, sourceForRange) {
+  findings, sourceForRange, logger) {
   const { events, calls } = parseTranscript(output, ['view', ...READ_TOOLS]);
   validateCompleteDiffCoverage(calls, scope, selected =>
-    selected.length === 0 ? originalDiff : diffForPaths?.(selected));
+    selected.length === 0 ? originalDiff : diffForPaths?.(selected), logger);
   if (typeof sourceForRange !== 'function') fail('missing immutable source coverage reader');
   const required = requiredSourceRanges(findings, paths, diffForPaths, sourceForRange);
   const intervals = new Map();
@@ -500,7 +534,7 @@ export function runSecurityReviewDriver({
   verifyProtectedBaseline(root, guidanceBaseline);
   const transcript = parseTranscript(primary, PRIMARY_TOOLS);
   logger('[security-review-driver] stage=diff-coverage');
-  validateCompleteDiffCoverage(transcript.calls, scope, paths => readDiff(scope, paths, root));
+  validateCompleteDiffCoverage(transcript.calls, scope, paths => readDiff(scope, paths, root), logger);
   if (ciWarnings) {
     logger('[security-review-driver] stage=ci-warning-reads');
     const readIds = new Set();
@@ -587,7 +621,7 @@ export function runSecurityReviewDriver({
   logger('[security-review-driver] stage=reviewer-proof');
   verifyProtectedBaseline(root, guidanceBaseline);
   const response = validateReviewerTranscript(reviewer, scope, before, originalDiff, before.paths,
-    diffForPaths, candidate.findings, sourceForRange);
+    diffForPaths, candidate.findings, sourceForRange, logger);
   const after = inspect(scope, root, guidanceBaseline);
   if (after.patch !== before.patch || after.patchSha256 !== before.patchSha256 ||
       after.headSha !== before.headSha || JSON.stringify(after.paths) !== JSON.stringify(before.paths) ||
