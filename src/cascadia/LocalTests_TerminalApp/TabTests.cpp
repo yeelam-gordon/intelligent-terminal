@@ -20257,19 +20257,19 @@ namespace TerminalAppLocalTests
                     VERIFY_ARE_EQUAL(0u, projections);
                     VERIFY_IS_FALSE(page->_pendingSidebarUpdates);
                     VERIFY_IS_FALSE(page->_sidebarUpdateFlushQueued);
-                    VERIFY_IS_FALSE(page->_deferSidebarHistoryCurrentSession);
+                    VERIFY_IS_FALSE(page->_deferSidebarHistoryCurrentSessionRefresh);
                     VERIFY_IS_TRUE(history->values[0] == originalHistory.GetAt(0));
                     VERIFY_IS_TRUE(history->values[1] == originalHistory.GetAt(1));
                 }
             }
 
             {
-                const auto restoreDeferral = wil::scope_exit([&]() noexcept { page->_deferSidebarHistoryCurrentSession = false; });
-                page->_deferSidebarHistoryCurrentSession = true;
+                const auto restoreDeferral = wil::scope_exit([&]() noexcept { page->_deferSidebarHistoryCurrentSessionRefresh = false; });
+                page->_deferSidebarHistoryCurrentSessionRefresh = true;
                 history->firstItemReads = 0;
                 page->_UpdatedSelectedTab(*secondTab);
                 VERIFY_ARE_EQUAL(0u, history->firstItemReads);
-                VERIFY_IS_TRUE(page->_deferSidebarHistoryCurrentSession);
+                VERIFY_IS_TRUE(page->_deferSidebarHistoryCurrentSessionRefresh);
             }
 
             firstTab->TabColorChanged(firstToken);
@@ -20315,12 +20315,12 @@ namespace TerminalAppLocalTests
             {
                 failingTabs->values.push_back(value);
             }
-            failingTabs->deferred = &page->_deferSidebarHistoryCurrentSession;
+            failingTabs->deferred = &page->_deferSidebarHistoryCurrentSessionRefresh;
             page->_tabs = *failingTabs;
             const auto restoreTabs = wil::scope_exit([&]() noexcept { page->_tabs = originalTabs; });
             page->_UpdatedSelectedTab(*tab);
             VERIFY_IS_TRUE(failingTabs->failedDuringTheme);
-            VERIFY_IS_FALSE(page->_deferSidebarHistoryCurrentSession);
+            VERIFY_IS_FALSE(page->_deferSidebarHistoryCurrentSessionRefresh);
             tab->SetRuntimeTabColor(winrt::Windows::UI::Colors::DarkBlue());
             VERIFY_IS_FALSE(page->_pendingSidebarUpdates);
         });
