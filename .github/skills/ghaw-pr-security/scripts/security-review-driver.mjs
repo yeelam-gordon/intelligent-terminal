@@ -271,7 +271,7 @@ export function validateCompleteDiffCoverage(calls, scope, diffForPaths, logger 
   const diffCalls = calls.filter(call => call.toolName === READ_TOOLS[0]);
   const covered = new Set();
   let completeReads = 0;
-  // These counts describe successful, correlated calls, not every attempted tool invocation.
+  // Count successful tool-call-ID-correlated completions, not validated diff reads or every attempted invocation.
   const rejected = { unreadableResults: 0, identityMismatches: 0, invalidSelections: 0,
     diffReadErrors: 0, contentMismatches: 0 };
   for (const call of diffCalls) {
@@ -324,7 +324,7 @@ export function validateCompleteDiffCoverage(calls, scope, diffForPaths, logger 
     // Public diagnostics contain only fixed keys, counters and capped scope ordinals.
     // Never log source, paths, tool payloads or native exception text.
     logger(`[security-review-driver] diff-coverage-rejected ${JSON.stringify({
-      successfulDiffCalls: diffCalls.length, completeReads, rejected, requiredEndpoints,
+      successfulDiffToolCompletions: diffCalls.length, completeReads, rejected, requiredEndpoints,
       coveredEndpoints: requiredEndpoints - missingCount, missingEndpoints,
       omittedEndpoints: missingCount - missingEndpoints.length,
     })}`);

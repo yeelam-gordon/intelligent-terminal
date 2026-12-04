@@ -926,7 +926,7 @@ test('diff coverage failure metadata distinguishes rejections without exposing u
   assert(!logs[0].includes('truncated'));
   const metadata = JSON.parse(logs[0].split('diff-coverage-rejected ')[1]);
   assert.deepEqual(metadata, {
-    successfulDiffCalls: 8, completeReads: 0,
+    successfulDiffToolCompletions: 8, completeReads: 0,
     rejected: { unreadableResults: 1, identityMismatches: 1, invalidSelections: 4, diffReadErrors: 1, contentMismatches: 1 },
     requiredEndpoints: 1, coveredEndpoints: 0,
     missingEndpoints: [{ file: 1, endpoint: 'path' }], omittedEndpoints: 0,
@@ -944,7 +944,7 @@ test('diff coverage failure metadata caps ordinal gaps and preserves rename and 
     result: { content: JSON.stringify({ baseSha: BASE, headSha: HEAD, diff: paths.join('\n') }) } });
   assert.throws(() => validate([read(['new.rs'])]), /complete immutable/);
   let metadata = JSON.parse(logs.pop().split('diff-coverage-rejected ')[1]);
-  assert.equal(metadata.successfulDiffCalls, 1);
+  assert.equal(metadata.successfulDiffToolCompletions, 1);
   assert.equal(metadata.completeReads, 1);
   assert.equal(metadata.requiredEndpoints, 102);
   assert.equal(metadata.coveredEndpoints, 1);
