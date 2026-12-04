@@ -570,7 +570,8 @@ test('a submitted report and noop cannot authorize publication after driver cove
       return result;
     };
     assert.throws(() => runSecurityReviewDriver(options), /complete immutable original diff/);
-    assert.equal(stages.at(-1), '[security-review-driver] stage=diff-coverage');
+    assert.equal(stages.at(-2), '[security-review-driver] stage=diff-coverage');
+    assert(stages.at(-1).startsWith('[security-review-driver] diff-coverage-rejected '));
     assert.equal(validateProposal(JSON.parse(readFileSync(fixture.reportPath, 'utf8')), scope).patch.length, 0);
     const completion = join(fixture.reportPath, '..', 'security-driver-completion.json');
     assert.equal(existsSync(completion), false);
