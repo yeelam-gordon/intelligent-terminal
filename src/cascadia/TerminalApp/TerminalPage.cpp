@@ -7484,7 +7484,7 @@ namespace winrt::TerminalApp::implementation
 
     void TerminalPage::_UpdateSidebarHistoryCurrentSession()
     {
-        if (!_DeferSidebarUpdates())
+        if (!_deferSidebarHistoryCurrentSession && !_DeferSidebarUpdates())
         {
             _UpdateSidebarHistoryCurrentSessionCore();
         }

@@ -2180,7 +2180,15 @@ namespace winrt::TerminalApp::implementation
             // Raise an event that our title changed
             TitleChanged.raise(*this, nullptr);
 
-            _updateThemeColors();
+            {
+                // Keep per-tab color notifications synchronous, but refresh history
+                // only once below, after every tab has its final selection colors.
+                const auto wasDeferred = std::exchange(_deferSidebarHistoryCurrentSession, true);
+                const auto restoreHistoryRefresh = wil::scope_exit([&]() noexcept {
+                    _deferSidebarHistoryCurrentSession = wasDeferred;
+                });
+                _updateThemeColors();
+            }
 
             auto tabImpl = _GetTabImpl(tab);
             if (tabImpl)
