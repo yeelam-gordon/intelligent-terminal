@@ -8,7 +8,7 @@ import test from 'node:test';
 import {
   buildScope, createReportTemplate, submitSecurityReport, validateCandidate, validateProposal, validateReport,
   SECURITY_REPORT_MAX_BYTES, serializeSecurityReport, readSecurityDiff, readSecuritySource,
-  readImmutableHunks, inspectSecurityRepair, writeSecurityRepair,
+  readImmutableHunks, inspectSecurityRepair, writeSecurityRepair, securityDiffPage,
 } from './security-review.mjs';
 import { restoreTrustedInputs } from './restore-security-review-trusted-inputs.mjs';
 import { proposeWarningDecisions, readWarningPage } from './ci-security.mjs';
@@ -60,12 +60,26 @@ function candidate() {
   };
 }
 
+function nativeResponse(value) {
+  const text = JSON.stringify(value);
+  return { content: text, contents: [{ type: 'text', text }] };
+}
+
+function diffReceipt(value) {
+  return { version: 1, offset: 0, totalLength: value.diff.length, nextOffset: null, ...value };
+}
+
+function setNativeResult(event, value, diff = false) {
+  event.data.result = nativeResponse(diff ? diffReceipt(value) : value);
+}
+
 function call(name, value, args = {}, success = true, id = name) {
+  if (name === 'mcpscripts-read_security_diff') value = diffReceipt(value);
   return [
     { type: 'tool.execution_start', data: { toolCallId: id, toolName: name, arguments: args,
       ...(name.startsWith('mcpscripts-') ? { mcpServerName: 'mcpscripts', mcpToolName: name.slice('mcpscripts-'.length) } : {}),
     } },
-    { type: 'tool.execution_complete', data: { toolCallId: id, success, result: { content: JSON.stringify(value) } } },
+    { type: 'tool.execution_complete', data: { toolCallId: id, success, result: nativeResponse(value) } },
   ];
 }
 
@@ -107,7 +121,7 @@ test('line-one native reads plus view cannot authorize a finding at line twenty'
 function rangeEvents(ranges, diff = DIFF) {
   const events = reviewerEvents().filter(event => !['mcpscripts-read_security_source', 'head-source']
     .includes(event.data?.toolCallId));
-  events[1].data.result.content = JSON.stringify({ baseSha: BASE, headSha: HEAD, diff });
+  setNativeResult(events[1], { baseSha: BASE, headSha: HEAD, diff }, true);
   ranges.forEach(([revision, start, end], index) => {
     const pair = call('mcpscripts-read_security_source', {
       path: PATH, revision, source: sourceForRange(revision, PATH, start, end),
@@ -229,7 +243,7 @@ function sourceFixtureEvents(current, diff, ranges) {
         data.source = ranges.find(([revision, first, last]) => revision === start.arguments.revision &&
           first === start.arguments.start_line && last === start.arguments.end_line)[3];
       } else if (start.toolName === 'mcpscripts-inspect_security_repair') data.headSha = current.headSha;
-      event.data.result.content = JSON.stringify(data);
+      setNativeResult(event, data);
     }
     if (event.type === 'assistant.message') {
       const response = JSON.parse(event.data.content);
@@ -903,7 +917,7 @@ test('diff coverage failure metadata distinguishes rejections without exposing u
   const secret = 'PRIVATE_SOURCE_SENTINEL';
   const current = buildScope(BASE, HEAD, 17, 'fork', `M\0${secret}.rs\0`, BASE, 'guide');
   const read = (data, args = {}) => ({ toolName: 'mcpscripts-read_security_diff',
-    arguments: args, result: { content: JSON.stringify(data) } });
+    arguments: args, result: nativeResponse(diffReceipt(data)) });
   const valid = { baseSha: BASE, headSha: HEAD, diff: secret };
   const logs = [];
   assert.throws(() => validateCompleteDiffCoverage([
@@ -941,7 +955,7 @@ test('diff coverage failure metadata caps ordinal gaps and preserves rename and 
     paths => paths.join('\n'), line => logs.push(line));
   const read = paths => ({ toolName: 'mcpscripts-read_security_diff',
     arguments: { paths_json: JSON.stringify(paths) },
-    result: { content: JSON.stringify({ baseSha: BASE, headSha: HEAD, diff: paths.join('\n') }) } });
+    result: nativeResponse(diffReceipt({ baseSha: BASE, headSha: HEAD, diff: paths.join('\n') })) });
   assert.throws(() => validate([read(['new.rs'])]), /complete immutable/);
   let metadata = JSON.parse(logs.pop().split('diff-coverage-rejected ')[1]);
   assert.equal(metadata.successfulDiffToolCompletions, 1);
@@ -1380,7 +1394,7 @@ test('source-bearing transcripts stay in memory across repair, guide, no-patch, 
         const result = originalRun(...args);
         if (launches === 1) {
           const events = JSON.parse(`[${result.stdout.trim().split('\n').join(',')}]`);
-          events[1].data.result.content = JSON.stringify({ baseSha: BASE, headSha: HEAD, diff });
+          setNativeResult(events[1], { baseSha: BASE, headSha: HEAD, diff }, true);
           events.splice(0, 0, { type: 'assistant.message', data: { content: sentinel } });
           events.at(-1).sessionId = sentinel;
           events.at(-1).usage = { inputTokens: 7, extra: sentinel, outputTokens: sentinel };
@@ -1388,12 +1402,12 @@ test('source-bearing transcripts stay in memory across repair, guide, no-patch, 
           if (scenario === 'primary-failure') result.status = 1;
         } else {
           const events = reviewerEvents();
-          events[1].data.result.content = JSON.stringify({ baseSha: BASE, headSha: HEAD, diff });
+          setNativeResult(events[1], { baseSha: BASE, headSha: HEAD, diff }, true);
           for (const [index, revision] of [[3, 'base'], [5, 'head']]) {
-            events[index].data.result.content = JSON.stringify({ revision, path: PATH,
+            setNativeResult(events[index], { revision, path: PATH,
               source: options.readSource(scope, revision, PATH, 1, 2) });
           }
-          events[7].data.result.content = JSON.stringify(nativeInspection);
+          setNativeResult(events[7], nativeInspection);
           const response = JSON.parse(events[8].data.content);
           response.patchSha256 = nativeInspection.patchSha256;
           if (scenario === 'reviewer-rejection') response.status = 'FAIL';
