@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { securityDiffPage, readSecurityDiff, readSecurityDiffPage } from './security-review.mjs';
 import { parseTranscript, validateCompleteDiffCoverage } from './security-review-driver.mjs';
@@ -85,7 +85,7 @@ test('released CLI and pinned gh-aw wrapper deliver real Git pages without model
   assert.equal(hash(wrapper), '4024a75c37693740f8456e32ce5b5ba0f556a79c35bc49165646554be2540b51');
   // Artifacts stay under the repository's designated directory, never a user's
   // checkout/config or a shared installed runtime.
-  const artifacts = resolve(import.meta.dirname, '../../../..', 'Generated Files');
+  const artifacts = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..', 'Generated Files');
   mkdirSync(artifacts, { recursive: true });
   const root = mkdtempSync(resolve(artifacts, 'security-diff-contract-'));
   const workspace = resolve(root, 'git');
