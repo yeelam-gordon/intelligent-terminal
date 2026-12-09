@@ -31,7 +31,7 @@ function fixture() {
   const resource = 'fr.yml';
   writeFileSync(join(root, resource), 'hello: Bonjour\n');
   const scope = { version: 1, scopeId: id, root, directory: protectedDir, baseSha: 'c'.repeat(40),
-    headSha: 'd'.repeat(40), resources: [resource], records: { [resource]: {} },
+    headSha: 'd'.repeat(40), resources: [resource], records: { [resource]: { head: hash(readFileSync(join(root, resource))) } },
     pairs: [{ target: resource, repair: true, keys: ['hello'] }] };
   const scopePath = join(protectedDir, 'scope.json');
   writeFileSync(scopePath, JSON.stringify(scope));
@@ -51,6 +51,7 @@ function fixture() {
   return { directory, root, protectedDir, scope, scopePath, artifact, writeCheck,
     environment: { LOCALIZATION_NATIVE_CONFIG: scopePath, LOCALIZATION_PROFILE_DIR: resolve(here, '..', '..', '..', 'agents') },
     completionPath: join(protectedDir, 'completion.json'),
+    reviewPath: join(protectedDir, 'localization-review.json'),
     dispose() { rmSync(directory, { recursive: true, force: true }); } };
 }
 
@@ -115,6 +116,33 @@ test('protected native artifacts bind exact candidate; changed bytes, hash, stat
   } finally { f.dispose(); }
 });
 
+test('repairs without a matching protected finalization cannot reach independent review or completion', async () => {
+  for (const control of ['missing', 'wrong-digest', 'wrong-branch']) {
+    const f = fixture();
+    try {
+      f.scope.records['fr.yml'].head = hash('hello: before repair\n');
+      f.scope.headRef = 'fixture-localization';
+      writeFileSync(f.scopePath, JSON.stringify(f.scope));
+      let phases = 0;
+      await assert.rejects(runLocalizationDriver({ binary: process.execPath, environment: f.environment,
+        completionPath: f.completionPath, timeoutMs: 10000, invoke: async () => {
+          phases++;
+          f.writeCheck();
+          if (control !== 'missing') writeFileSync(join(f.protectedDir, 'finalization.json'), JSON.stringify({
+            version: 1, kind: 'localization.finalization', scopeId: id,
+            candidateDigest: control === 'wrong-digest' ? id : candidate,
+            headSha: f.scope.headSha, branch: control === 'wrong-branch' ? 'wrong' : f.scope.headRef,
+            commitSha: 'e'.repeat(40), parentSha: f.scope.headSha, outcome: 'push', changedPaths: ['fr.yml'],
+          }));
+          return lines(checkEvents());
+        } }));
+      assert.equal(phases, 1);
+      assert(!existsSync(f.completionPath));
+      assert(!existsSync(f.reviewPath));
+    } finally { f.dispose(); }
+  }
+});
+
 test('driver gates completion, creates fresh profiles after primary, aggregates usage and shares a deadline', async () => {
   const f = fixture(), calls = [];
   try {
@@ -131,6 +159,10 @@ test('driver gates completion, creates fresh profiles after primary, aggregates 
         return lines([message(JSON.stringify(judgment)), { ...terminal, sessionId: 'independent' }]);
       } });
     assert.equal(JSON.parse(readFileSync(f.completionPath)).reviewerStatus, 'PASS');
+    const review = JSON.parse(readFileSync(f.reviewPath));
+    assert.equal(review.kind, 'localization.review');
+    assert.equal(review.reviewerSessionDigest, hash('independent'));
+    assert.equal(review.truncation.truncated, false);
     assert.equal(JSON.parse(output.trim().split('\n').at(-1)).usage.premiumRequests, 2);
     assert(!output.includes('Not decoded'));
   } finally { f.dispose(); }
@@ -141,6 +173,7 @@ test('stale completion is cleared; native omission, reviewer rejection and revie
     const f = fixture();
     try {
       writeFileSync(f.completionPath, 'old forged completion');
+      writeFileSync(f.reviewPath, 'old forged review');
       let phase = 0;
       await assert.rejects(runLocalizationDriver({ binary: process.execPath, environment: f.environment,
         completionPath: f.completionPath, timeoutMs: 10000, invoke: async () => {
@@ -154,8 +187,72 @@ test('stale completion is cleared; native omission, reviewer rejection and revie
             status: control === 'review-reject' ? 'BLOCKED' : 'PASS' })), terminal]);
         } }));
       assert.equal(existsSync(f.completionPath), false);
+      assert.equal(existsSync(f.reviewPath), control === 'review-reject');
     } finally { f.dispose(); }
   }
+});
+
+test('only validated unchanged judgments persist bounded actionable rejection diagnostics', async () => {
+  const actionable = 'fr.yml:hello — replace the untranslated greeting with « Bonjour ».';
+  for (const control of ['FIXABLE', 'BLOCKED', 'INVALID_INPUT', 'wrong-scope', 'wrong-candidate',
+    'malformed', 'prose', 'changed-rejection', 'bounded-unicode', 'bounded-escapes']) {
+    const f = fixture();
+    try {
+      let phase = 0;
+      const bounded = control.startsWith('bounded-');
+      const findings = bounded ? Array.from({ length: 100 }, (_, i) =>
+        `fr.yml:key${i} — fix translation: ` + (control === 'bounded-unicode' ? '😀' : '\u0000').repeat(950)) : [actionable];
+      const status = ['FIXABLE', 'BLOCKED', 'INVALID_INPUT'].includes(control) ? control : 'FIXABLE';
+      const value = { ...judgment, status, findings,
+        ...(control === 'wrong-scope' ? { scopeId: candidate } : {}),
+        ...(control === 'wrong-candidate' ? { candidateDigest: id } : {}) };
+      await assert.rejects(runLocalizationDriver({ binary: process.execPath, environment: f.environment,
+        completionPath: f.completionPath, timeoutMs: 10000, invoke: async () => {
+          if (++phase === 1) { f.writeCheck(); return lines(checkEvents()); }
+          if (control === 'changed-rejection') writeFileSync(join(f.root, 'fr.yml'), 'changed\n');
+          const content = control === 'malformed' ? '{' : control === 'prose' ? 'FIXABLE: repair greeting' : JSON.stringify(value);
+          return lines([message(content), { ...terminal, sessionId: 'rejection-session' }]);
+        } }));
+      assert.equal(existsSync(f.completionPath), false, control);
+      const accepted = ['FIXABLE', 'BLOCKED', 'INVALID_INPUT'].includes(control) || bounded;
+      assert.equal(existsSync(f.reviewPath), accepted, control);
+      if (accepted) {
+        const bytes = readFileSync(f.reviewPath);
+        assert(bytes.length <= 64 * 1024);
+        const review = JSON.parse(bytes);
+        assert.equal(review.version, 1);
+        assert.equal(review.kind, 'localization.review');
+        assert.equal(review.scopeId, id);
+        assert.equal(review.candidateDigest, candidate);
+        assert.equal(review.reviewerSessionDigest, hash('rejection-session'));
+        assert.equal(review.status, status);
+        assert.equal(review.truncation.truncated, bounded);
+        assert.equal(review.truncation.omittedFindings, 0);
+        assert.equal(review.truncation.originalFindings, findings.length);
+        assert.equal(review.truncation.retainedFindings, findings.length);
+        assert.equal(review.truncation.truncatedFindings, bounded ? 100 : 0);
+        assert.equal(review.truncation.originalFindingsUtf8Bytes, Buffer.byteLength(JSON.stringify(findings)));
+        assert.equal(review.truncation.retainedFindingsUtf8Bytes, Buffer.byteLength(JSON.stringify(review.findings)));
+        if (bounded) {
+          assert(review.findings.every((finding, i) => finding.startsWith(`fr.yml:key${i} — fix translation: `) &&
+            finding.endsWith('…') && !finding.includes('\ufffd')));
+          assert(review.truncation.originalFindingsUtf8Bytes > review.truncation.retainedFindingsUtf8Bytes);
+        } else assert.deepEqual(review.findings, [actionable]);
+        assert(!bytes.includes(Buffer.from('rejection-session')));
+      }
+    } finally { f.dispose(); }
+  }
+});
+
+test('entry clears stale review and completion even when configuration validation fails', async () => {
+  const f = fixture();
+  try {
+    writeFileSync(f.completionPath, 'stale completion');
+    writeFileSync(f.reviewPath, 'stale review');
+    await assert.rejects(runLocalizationDriver({ completionPath: f.completionPath, timeoutMs: 0 }));
+    assert.equal(existsSync(f.completionPath), false);
+    assert.equal(existsSync(f.reviewPath), false);
+  } finally { f.dispose(); }
 });
 
 test('real child exit status and shared timeout cannot be masked by a successful-looking terminal', async () => {
@@ -225,6 +322,43 @@ test('actual pinned CLI emits the accepted root judgment and enforces the review
     response = JSON.stringify({ ...judgment, candidateDigest: id });
     const stale = parseTranscript(await execute(), READ_TOOLS);
     assert.throws(() => validateJudgment(stale, id, candidate), /unbound/);
+    // The primary checker is a synthetic seam; every reviewer judgment below is
+    // produced by the released CLI process against the offline provider.
+    for (const control of ['FIXABLE', 'BLOCKED', 'wrong-scope', 'malformed', 'prose', 'changed-candidate']) {
+      const finding = 'fr.yml:hello — use « Bonjour »; the current greeting is untranslated.';
+      response = control === 'malformed' ? '{"version":' : control === 'prose' ? 'FIXABLE: repair greeting' :
+        JSON.stringify({ ...judgment, status: control === 'BLOCKED' ? 'BLOCKED' : 'FIXABLE',
+          scopeId: control === 'wrong-scope' ? candidate : id, findings: [finding] });
+      rmSync(join(f.protectedDir, 'latest-check.json'), { force: true });
+      writeFileSync(f.reviewPath, 'stale reviewer diagnostics');
+      writeFileSync(f.completionPath, 'stale completion');
+      let phase = 0, reviewerSessionId;
+      await assert.rejects(runLocalizationDriver({ binary: process.execPath,
+        argv: [process.env.LOCALIZATION_TEST_RUNTIME, '--allow-all-tools'],
+        environment: { ...env, ...f.environment }, completionPath: f.completionPath, timeoutMs: 60000,
+        invoke: async (binary, args, options) => {
+          if (++phase === 1) { f.writeCheck(); return lines(checkEvents()); }
+          const output = await runCli(binary, args, options);
+          reviewerSessionId = parseTranscript(output, READ_TOOLS).terminal.sessionId;
+          if (control === 'changed-candidate') writeFileSync(join(f.root, 'fr.yml'), 'changed after actual reviewer\n');
+          return output;
+        } }));
+      assert.equal(phase, 2);
+      assert.equal(existsSync(f.completionPath), false, control);
+      const accepted = ['FIXABLE', 'BLOCKED'].includes(control);
+      assert.equal(existsSync(f.reviewPath), accepted, control);
+      if (accepted) {
+        const review = JSON.parse(readFileSync(f.reviewPath));
+        assert.equal(review.kind, 'localization.review');
+        assert.equal(review.version, 1);
+        assert.equal(review.scopeId, id);
+        assert.equal(review.candidateDigest, candidate);
+        assert.equal(review.reviewerSessionDigest, hash(reviewerSessionId));
+        assert.equal(review.status, control);
+        assert.deepEqual(review.findings, [finding]);
+        assert.equal(review.truncation.truncated, false);
+      }
+    }
   } finally {
     server.closeAllConnections();
     await new Promise(r => server.close(r));

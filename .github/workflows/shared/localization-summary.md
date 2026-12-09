@@ -60,6 +60,16 @@ post-steps:
       if ($repaired -and $items[0].type -ceq 'noop') {
         throw 'Localization repairs cannot complete as noop; queue their native branch publication.'
       }
+      if ($repaired -and ($null -eq $current.finalization -or
+          $current.finalization.outcome -cne 'push' -or
+          $current.finalization.scopeId -cne $scope.scopeId -or
+          $current.finalization.candidateDigest -cne $completion.candidateDigest -or
+          $current.finalization.commitSha -cne $completion.commitSha -or
+          $current.finalization.branch -cne $completion.branch -or
+          $items[0].branch -cne $completion.branch -or
+          $items[0].base_commit -cne $scope.headSha)) {
+        throw 'Push transport is not bound to the reviewed native resource commit.'
+      }
       if (-not $repaired -and $items[0].type -ceq 'push_to_pull_request_branch') {
         throw 'Localization without repairs must use noop rather than an empty branch publication.'
       }
@@ -75,6 +85,14 @@ post-steps:
       name: localization-summary
       path: /tmp/gh-aw/agent/localization-summary.md
       if-no-files-found: error
+      retention-days: 7
+  - name: Upload independent localization judgment
+    if: always()
+    uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+    with:
+      name: localization-independent-review
+      path: /tmp/gh-aw/localization-review.json
+      if-no-files-found: ignore
       retention-days: 7
 ---
 

@@ -1,9 +1,10 @@
 param(
-    [ValidateSet('Prepare', 'Patch', 'Check', 'Snapshot', 'Summary')][string]$Action,
+    [ValidateSet('Prepare', 'Patch', 'Check', 'Snapshot', 'Summary', 'Finalize')][string]$Action,
     [string]$Config,
     [string]$Repository,
     [string]$Base,
     [string]$Head,
+    [string]$HeadRef,
     [string]$PrivateDirectory
 )
 
@@ -21,7 +22,17 @@ function Invoke-NativeGit([string]$Root, [string[]]$Arguments, [switch]$Bytes) {
     $start.UseShellExecute = $false
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
-    foreach ($arg in @('--no-pager', '-c', 'core.quotePath=false') + $Arguments) { $start.ArgumentList.Add($arg) }
+    foreach ($name in @($start.Environment.Keys)) {
+        if ($name.StartsWith('GIT_', [StringComparison]::OrdinalIgnoreCase)) { $null = $start.Environment.Remove($name) }
+    }
+    $start.Environment['GIT_NO_LAZY_FETCH'] = '1'
+    $start.Environment['GIT_TERMINAL_PROMPT'] = '0'
+    $start.Environment['GIT_AUTHOR_NAME'] = 'github-actions[bot]'
+    $start.Environment['GIT_AUTHOR_EMAIL'] = '41898282+github-actions[bot]@users.noreply.github.com'
+    $start.Environment['GIT_COMMITTER_NAME'] = $start.Environment['GIT_AUTHOR_NAME']
+    $start.Environment['GIT_COMMITTER_EMAIL'] = $start.Environment['GIT_AUTHOR_EMAIL']
+    foreach ($arg in @('--no-pager', '--no-replace-objects', '--literal-pathspecs', '-c', 'core.quotePath=false',
+        '-c', 'core.hooksPath=', '-c', 'core.fsmonitor=false', '-c', 'commit.gpgsign=false') + $Arguments) { $start.ArgumentList.Add($arg) }
     $process = [Diagnostics.Process]::Start($start)
     $errors = $process.StandardError.ReadToEndAsync()
     $stream = [IO.MemoryStream]::new()
@@ -84,9 +95,18 @@ function Test-NativeEntriesEqual($Left, $Right) {
 }
 
 function New-LocalizationNativeScope {
-    param([string]$Root, [string]$BaseSha, [string]$HeadSha, [string]$Directory)
+    param([string]$Root, [string]$BaseSha, [string]$HeadSha, [string]$Directory, [string]$HeadRef)
     $ErrorActionPreference = 'Stop'
     if ($BaseSha -notmatch '^[a-f0-9]{40}$' -or $HeadSha -notmatch '^[a-f0-9]{40}$') { throw 'Full immutable commit IDs required.' }
+    if (-not $HeadRef) {
+        $symbolic = (Invoke-NativeGit $Root @('symbolic-ref', '--quiet', 'HEAD')).Trim()
+        if (-not $symbolic.StartsWith('refs/heads/', [StringComparison]::Ordinal)) { throw 'A local symbolic branch is required when HeadRef is omitted.' }
+        $HeadRef = $symbolic.Substring('refs/heads/'.Length)
+    }
+    if ([string]::IsNullOrWhiteSpace($HeadRef) -or $HeadRef -match '[\x00-\x20\\]') { throw 'A valid controller head ref is required.' }
+    if ((Invoke-NativeGit $Root @('check-ref-format', '--branch', $HeadRef)).Trim() -cne $HeadRef) {
+        throw 'Controller head ref must be a literal branch name.'
+    }
     if (Test-Path -LiteralPath $Directory) { throw 'Private directory must be new.' }
     $null = [IO.Directory]::CreateDirectory($Directory)
     $baseFiles = @((Invoke-NativeGit $Root @('ls-tree', '-r', '--name-only', $BaseSha)).TrimEnd("`n") -split "`n")
@@ -154,7 +174,7 @@ function New-LocalizationNativeScope {
     }
     $state = @{
         version = 1; root = [IO.Path]::GetFullPath($Root); directory = [IO.Path]::GetFullPath($Directory)
-        baseSha = $BaseSha; headSha = $HeadSha; records = $records; pairs = @($pairs.ToArray())
+        baseSha = $BaseSha; headSha = $HeadSha; headRef = $HeadRef; records = $records; pairs = @($pairs.ToArray())
         resources = $resourceChanges; patchDigest = Get-NativeDigest ([Text.Encoding]::UTF8.GetBytes($patch))
     }
     $state.scopeId = Get-NativeDigest ([Text.Encoding]::UTF8.GetBytes(($state | ConvertTo-Json -Depth 50 -Compress)))
@@ -196,12 +216,17 @@ function Get-LocalizationNativeSnapshot($Scope) {
             }
         }
     }
-    @{ scopeId = $Scope.scopeId; files = $hashes; digest = Get-NativeDigest ([Text.Encoding]::UTF8.GetBytes(($hashes | ConvertTo-Json -Compress))) }
+    $snapshot = @{ scopeId = $Scope.scopeId; files = $hashes; digest = Get-NativeDigest ([Text.Encoding]::UTF8.GetBytes(($hashes | ConvertTo-Json -Compress))) }
+    if (Test-Path -LiteralPath (Join-Path $Scope.directory 'finalization.json')) {
+        $snapshot.finalization = Test-LocalizationNativeFinalization $Scope $snapshot
+    }
+    $snapshot
 }
 
 function Set-LocalizationNativePatch {
     param($Scope, [string]$Path, [string]$ExpectedDigest, [object[]]$Edits)
     $ErrorActionPreference = 'Stop'
+    if (Test-Path -LiteralPath (Join-Path $Scope.directory 'finalization.json')) { throw 'Candidate is already finalized.' }
     $null = Get-LocalizationNativeSnapshot $Scope
     $pair = @($Scope.pairs | Where-Object { $_.target -ceq $Path -and $_.repair })
     if ($pair.Count -ne 1) { throw 'File is not an authorized localized repair target.' }
@@ -348,11 +373,166 @@ function Invoke-LocalizationNativeChecks($Scope) {
     @{ status = $status; exitCode = $native.exitCode; repairApplicable = $repairApplicable; scopeId = $Scope.scopeId; snapshot = $after; native = $native; cleanup = @($cleanup.ToArray()); historicalFiles = @($inspected | Where-Object { -not (Test-Path -LiteralPath (Join-Path $Scope.root $_)) }) }
 }
 
+function Get-NativeChangedPaths($Scope, $Snapshot) {
+    @($Snapshot.files.Keys | Where-Object { $Snapshot.files[$_] -cne $Scope.records[$_].head } | Sort-Object)
+}
+
+function Assert-NativePathSet([object[]]$Actual, [object[]]$Expected) {
+    if (($Actual | Sort-Object | ConvertTo-Json -Compress) -cne ($Expected | Sort-Object | ConvertTo-Json -Compress)) {
+        throw 'Git paths differ from the permitted resource delta.'
+    }
+}
+
+function Get-NativeGitPaths($Scope, [string[]]$Arguments) {
+    @((Invoke-NativeGit $Scope.root $Arguments).Split([char]0) | Where-Object { $_ -cne '' })
+}
+
+function Assert-NativeGitWork($Scope, [string[]]$AllowedPaths) {
+    $flags = @(Get-NativeGitPaths $Scope @('ls-files', '-v', '-z', '--'))
+    if (@($flags | Where-Object { $_ -cmatch '^[a-zS] ' }).Count) {
+        throw 'Hidden index work (assume-unchanged or skip-worktree) is forbidden.'
+    }
+    if ((Invoke-NativeGit $Scope.root @('diff', '--cached', '--no-ext-diff', '--no-textconv', '--raw', '-z', 'HEAD', '--')).Length) {
+        throw 'Preexisting staged work is forbidden.'
+    }
+    $dirty = @(Get-NativeGitPaths $Scope @('diff', '--no-ext-diff', '--no-textconv', '--name-only', '--no-renames', '-z', 'HEAD', '--'))
+    $untracked = @(Get-NativeGitPaths $Scope @('ls-files', '--others', '-z', '--'))
+    if (@(@($dirty + $untracked) | Where-Object { $AllowedPaths -cnotcontains $_ }).Count) {
+        throw 'Unrelated tracked or untracked work is forbidden.'
+    }
+}
+
+function Assert-NativeCheckedCandidate($Scope, $Snapshot, [string]$CandidateDigest) {
+    if ($CandidateDigest -cnotmatch '^[a-f0-9]{64}$' -or $Snapshot.digest -cne $CandidateDigest) { throw 'Stale candidate digest.' }
+    $receipt = Get-Content -Raw -LiteralPath (Join-Path $Scope.directory 'latest-check.json') | ConvertFrom-Json -AsHashtable
+    if ($receipt.version -ne 1 -or $receipt.kind -cne 'localization.checks' -or
+        $receipt.scopeId -cne $Scope.scopeId -or $receipt.snapshotDigest -cne $CandidateDigest -or
+        $receipt.status -cne 'PASS' -or $receipt.exitCode -ne 0 -or $receipt.artifactSha256 -cnotmatch '^[a-f0-9]{64}$') {
+        throw 'A matching successful native checker receipt is required.'
+    }
+    $artifact = [IO.Path]::GetFullPath($receipt.artifact)
+    $prefix = [IO.Path]::GetFullPath($Scope.directory).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    if (-not $artifact.StartsWith($prefix, [StringComparison]::Ordinal) -or
+        (Get-NativeDigest ([IO.File]::ReadAllBytes($artifact))) -cne $receipt.artifactSha256) {
+        throw 'Native artifact identity mismatch.'
+    }
+    $checked = Get-Content -Raw -LiteralPath $artifact | ConvertFrom-Json -AsHashtable
+    if ($checked.scopeId -cne $Scope.scopeId -or $checked.status -cne 'PASS' -or $checked.exitCode -ne 0 -or
+        $checked.snapshot.scopeId -cne $Scope.scopeId -or $checked.snapshot.digest -cne $CandidateDigest -or
+        $checked.native.version -ne 1 -or $checked.native.scopeId -cne $Scope.scopeId -or
+        $checked.native.status -cne 'PASS' -or $checked.native.exitCode -ne 0 -or
+        -not $checked.native.executions.Count -or
+        @($checked.native.executions | Where-Object { $_.bundle.status -cne 'PASS' -or $_.bundle.exitCode -ne 0 }).Count -or
+        @($checked.cleanup | Where-Object { $_.status -cne 'PASS' }).Count) {
+        throw 'Native artifact lacks successful native executions.'
+    }
+    Assert-NativePathSet @($checked.snapshot.files.Keys) @($Snapshot.files.Keys)
+    foreach ($path in $Snapshot.files.Keys) {
+        if ($checked.snapshot.files[$path] -cne $Snapshot.files[$path]) { throw 'Candidate differs from the native checked snapshot.' }
+    }
+}
+
+function Assert-NativeGitBlobs($Scope, $Snapshot, [string[]]$Paths, [switch]$Staged) {
+    foreach ($path in $Paths) {
+        $revision = if ($Staged) { ":$path" } else { "HEAD:$path" }
+        $entry = if ($Staged) {
+            Invoke-NativeGit $Scope.root @('ls-files', '--stage', '-z', '--', $path)
+        } else {
+            Invoke-NativeGit $Scope.root @('ls-tree', '-z', 'HEAD', '--', $path)
+        }
+        if ($null -eq $Snapshot.files[$path]) {
+            if ($entry.Length) { throw 'Deleted candidate still has a Git blob.' }
+        } else {
+            if ($entry -cnotmatch '^100(644|755) ') { throw 'Candidate Git entry is not a regular resource file.' }
+            $bytes = Invoke-NativeGit $Scope.root @('show', $revision) -Bytes
+            if ((Get-NativeDigest $bytes) -cne $Snapshot.files[$path]) { throw 'Git blob differs from native checked bytes (filters or concurrent changes).' }
+        }
+    }
+}
+
+function Test-LocalizationNativeFinalization($Scope, $Snapshot, $Record) {
+    $ErrorActionPreference = 'Stop'
+    if ($null -eq $Record) {
+        $Record = Get-Content -Raw -LiteralPath (Join-Path $Scope.directory 'finalization.json') | ConvertFrom-Json -AsHashtable
+    }
+    $paths = @(Get-NativeChangedPaths $Scope $Snapshot)
+    if ($Record.version -ne 1 -or $Record.kind -cne 'localization.finalization' -or
+        $Record.scopeId -cne $Scope.scopeId -or $Record.candidateDigest -cne $Snapshot.digest -or
+        $Record.headSha -cne $Scope.headSha -or $Record.branch -cne $Scope.headRef -or
+        $Record.commitSha -cnotmatch '^[a-f0-9]{40}$' -or $Record.outcome -cnotin @('noop', 'push')) {
+        throw 'Invalid or stale native finalization.'
+    }
+    Assert-NativePathSet @($Record.changedPaths) $paths
+    if ((Invoke-NativeGit $Scope.root @('rev-parse', '--verify', 'HEAD')).Trim() -cne $Record.commitSha -or
+        (Invoke-NativeGit $Scope.root @('symbolic-ref', '--quiet', 'HEAD')).Trim() -cne "refs/heads/$($Scope.headRef)") {
+        throw 'Finalized HEAD or branch changed.'
+    }
+    Assert-NativeGitWork $Scope @()
+    if ($Record.outcome -ceq 'noop') {
+        if ($paths.Count -or $Record.commitSha -cne $Scope.headSha -or $null -ne $Record.parentSha) { throw 'Invalid noop finalization.' }
+    } else {
+        $parents = (Invoke-NativeGit $Scope.root @('rev-list', '--parents', '-n', '1', 'HEAD')).Trim() -split ' '
+        if (-not $paths.Count -or $Record.parentSha -cne $Scope.headSha -or $parents.Count -ne 2 -or $parents[1] -cne $Scope.headSha) {
+            throw 'Finalized commit must have exactly the original HEAD as parent.'
+        }
+        $committedPaths = @(Get-NativeGitPaths $Scope @('diff', '--no-ext-diff', '--no-textconv', '--name-only', '--no-renames', '-z', $Scope.headSha, 'HEAD', '--'))
+        Assert-NativePathSet $committedPaths $paths
+    }
+    Assert-NativeGitBlobs $Scope $Snapshot @($Snapshot.files.Keys)
+    $Record
+}
+
+function Complete-LocalizationNativeCandidate {
+    param($Scope, [string]$CandidateDigest)
+    $ErrorActionPreference = 'Stop'
+    $snapshot = Get-LocalizationNativeSnapshot $Scope
+    Assert-NativeCheckedCandidate $Scope $snapshot $CandidateDigest
+    if ($snapshot.finalization) { return $snapshot.finalization }
+    if ((Invoke-NativeGit $Scope.root @('rev-parse', '--verify', 'HEAD')).Trim() -cne $Scope.headSha) {
+        throw 'Initial HEAD must be the immutable scope HEAD.'
+    }
+    if ((Invoke-NativeGit $Scope.root @('check-ref-format', '--branch', $Scope.headRef)).Trim() -cne $Scope.headRef) {
+        throw 'Controller head ref must be a literal branch name.'
+    }
+    $paths = @(Get-NativeChangedPaths $Scope $snapshot)
+    Assert-NativeGitWork $Scope $paths
+    $branch = (Invoke-NativeGit $Scope.root @('for-each-ref', '--format=%(objectname)', "refs/heads/$($Scope.headRef)")).Trim()
+    if ($branch) {
+        if ($branch -cne $Scope.headSha) { throw 'Existing controller branch has foreign history.' }
+        $null = Invoke-NativeGit $Scope.root @('checkout', '--no-guess', $Scope.headRef, '--')
+    } else {
+        $null = Invoke-NativeGit $Scope.root @('checkout', '--no-guess', '-b', $Scope.headRef, $Scope.headSha, '--')
+    }
+    if ((Invoke-NativeGit $Scope.root @('symbolic-ref', '--quiet', 'HEAD')).Trim() -cne "refs/heads/$($Scope.headRef)" -or
+        (Invoke-NativeGit $Scope.root @('rev-parse', '--verify', 'HEAD')).Trim() -cne $Scope.headSha) {
+        throw 'Controller branch checkout did not preserve the immutable HEAD.'
+    }
+    if ($paths.Count) {
+        $null = Invoke-NativeGit $Scope.root (@('add', '-A', '--') + $paths)
+        $staged = @(Get-NativeGitPaths $Scope @('diff', '--cached', '--no-ext-diff', '--no-textconv', '--name-only', '--no-renames', '-z', '--'))
+        Assert-NativePathSet $staged $paths
+        Assert-NativeGitBlobs $Scope $snapshot $paths -Staged
+        if ((Get-LocalizationNativeSnapshot $Scope).digest -cne $CandidateDigest) { throw 'Candidate changed before commit.' }
+        $null = Invoke-NativeGit $Scope.root @('commit', '--no-verify', '--no-gpg-sign', '-m', 'Repair scoped localization resources [localization-expert]')
+    }
+    $record = [ordered]@{
+        version = 1; kind = 'localization.finalization'; scopeId = $Scope.scopeId; candidateDigest = $CandidateDigest
+        outcome = $(if ($paths.Count) { 'push' } else { 'noop' }); headSha = $Scope.headSha; branch = $Scope.headRef
+        commitSha = (Invoke-NativeGit $Scope.root @('rev-parse', '--verify', 'HEAD')).Trim()
+        parentSha = $(if ($paths.Count) { $Scope.headSha } else { $null }); changedPaths = @($paths)
+    }
+    $null = Test-LocalizationNativeFinalization $Scope $snapshot $record
+    $stream = [IO.File]::Open((Join-Path $Scope.directory 'finalization.json'), [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try { $stream.Write([Text.Encoding]::UTF8.GetBytes(($record | ConvertTo-Json -Depth 20))) }
+    finally { $stream.Dispose() }
+    $record
+}
+
 if ($MyInvocation.InvocationName -ne '.') {
     try {
         $ErrorActionPreference = 'Stop'
         if ($Action -eq 'Prepare') {
-            $scope = New-LocalizationNativeScope -Root $Repository -BaseSha $Base -HeadSha $Head -Directory $PrivateDirectory
+            $scope = New-LocalizationNativeScope -Root $Repository -BaseSha $Base -HeadSha $Head -Directory $PrivateDirectory -HeadRef $HeadRef
             @{ scopeId = $scope.scopeId; config = (Join-Path $scope.directory 'scope.json'); pairs = $scope.pairs } | ConvertTo-Json -Depth 60 -Compress
         } else {
             $scope = Get-Content -Raw -LiteralPath $Config | ConvertFrom-Json -AsHashtable
@@ -362,6 +542,13 @@ if ($MyInvocation.InvocationName -ne '.') {
                 'Patch' { Set-LocalizationNativePatch -Scope $scope -Path $data.path -ExpectedDigest $data.expectedDigest -Edits $data.edits }
                 'Check' { Invoke-LocalizationNativeChecks $scope }
                 'Snapshot' { Get-LocalizationNativeSnapshot $scope }
+                'Finalize' {
+                    if ($data -isnot [Collections.IDictionary] -or $data.Count -ne 1 -or
+                        -not $data.ContainsKey('candidateDigest') -or $data.candidateDigest -isnot [string]) {
+                        throw 'Finalize requires exactly candidateDigest.'
+                    }
+                    Complete-LocalizationNativeCandidate -Scope $scope -CandidateDigest $data.candidateDigest
+                }
                 'Summary' {
                     if ($data.markdown -isnot [string] -or [Text.Encoding]::UTF8.GetByteCount($data.markdown) -gt 65536) { throw 'Summary must be at most 64 KiB.' }
                     $destination = Join-Path $scope.directory 'summary.md'

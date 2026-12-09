@@ -22,15 +22,29 @@ is explicit `NOT_APPLICABLE`, not invented checker success.
 |---|---|
 | `scope.json`, version1 | Protected preparation; exact base/head, original patch, file hashes, keys and counterparts; `scopeId` binds the descriptor. |
 | `localization.checks`, version1 | Native tool server after real checks; scope, exact candidate snapshot digest, status/exit code and full artifact SHA-256. |
+| `localization.finalization`, version1 | Native finalizer after successful checks; exact candidate digest, original parent, controller branch, resource-only commit and changed paths. No remote write. |
 | Reviewer judgment, version1 | Separately invoked read-only reviewer; exact `scopeId` and `candidateDigest`, status and bounded findings. This is AI-authored application JSON, not a native language-correctness certificate. |
 | `localization.completion`, version1 | Protected driver after actual primary/reviewer processes and native candidate verification; checker artifact identity and reviewer session digest. |
 
-The driver validates the actual checker artifact and rehashes candidate bytes
-before and after independent review. The host checks the same snapshot again,
+The primary requests native finalization only after final checks. It creates a
+local resource-only commit before the existing push tool generates transport
+from committed history. It rejects unrelated/staged work, byte-transforming
+filters and foreign history, disables hooks, and freezes further repairs.
+The commit must have the original immutable head as its sole parent.
+
+The driver validates the actual checker artifact, finalization and Git identity,
+and rehashes candidate bytes before and after independent review. The host checks the same snapshot again,
 requires a fresh PR head and one native publication outcome, and rejects `noop`
 when repairs would otherwise remain unpublished. Human Markdown is copied
 unchanged, including submitted blocked diagnostics, but never parsed to
 authorize execution or approval.
+
+Validated reviewer judgments, including FIXABLE/BLOCKED, are retained separately
+in `localization-review.json` with scope/candidate identity, reviewer session
+digest and explicit truncation metadata. The serialized artifact is at most
+64 KiB and is collected with `always()`, independently of isolated CLI session
+homes. It is application judgment, not a completion or publication receipt.
+Rejected or malformed judgments never acquire success-shaped completion.
 
 ## Transport and runtime
 
@@ -55,8 +69,10 @@ Neither establishes reasoning quality.
 ## Producer-compatible proof
 
 For the opt-in released-producer tests, set `LOCALIZATION_TEST_RUNTIME` to the
-verified CLI1.0.90 runtime `index.js` and `LOCALIZATION_TEST_GHAW_WRAPPER` to
-gh-aw-actions v0.87.10's `setup/js/mcp_handler_process.cjs`, then run:
+verified CLI1.0.90 runtime `index.js`, `LOCALIZATION_TEST_GHAW_WRAPPER` to
+gh-aw-actions v0.87.10's `setup/js/mcp_handler_process.cjs`, and
+`LOCALIZATION_TEST_GHAW_ACTIONS` to that pinned archive's `setup/js` directory,
+then run:
 
 ```powershell
 node --test .github/skills/ensure-localization/scripts/localization_driver.test.mjs .github/skills/ensure-localization/scripts/localization_producer.test.mjs
@@ -65,6 +81,10 @@ node --test .github/skills/ensure-localization/scripts/localization_driver.test.
 The integration test verifies package/schema/wrapper identity, runs actual Git,
 native PowerShell checks/repairs, the released CLI and independent reviewer
 against a credential-free scripted localhost provider. It checks real tool
-delivery and rejects malformed/unbound judgments. It does not perform model
-inference, GitHub branch publication or hosted-gateway E2E validation.
+delivery and rejects malformed/unbound judgments. It also executes the actual
+pinned push handler: uncommitted native repairs reject, finalized repairs produce
+a real patch/bundle whose commit and tree can be fetched into a local receiver.
+The fixture supplies logging/queue sinks but does not replace Git/transport
+implementation; a local origin's branch remains unchanged. It does not perform
+model inference, GitHub branch publication or hosted-gateway E2E validation.
 Without supplied runtime artifacts the corresponding producer tests skip.

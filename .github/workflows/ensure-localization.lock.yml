@@ -1,5 +1,5 @@
-# gh-aw-metadata: {"schema_version":"v4","frontmatter_hash":"399644cc582ccf08b4b4e3562c4fef83aa3d6ae228aeb1e614ff4748b9fd7468","body_hash":"bf63d970eda72ffc0d41a37bcf7162f8da39c53ae765a0a9790fce80de2f0fba","compiler_version":"v0.87.10","strict":true,"agent_id":"copilot","engine_versions":{"copilot":"1.0.90"}}
-# gh-aw-manifest: {"version":1,"secrets":["GH_AW_DEFAULT_OTLP_HEADERS","GH_AW_GITHUB_MCP_SERVER_TOKEN","GH_AW_GITHUB_TOKEN","GITHUB_TOKEN"],"actions":[{"repo":"actions/cache/restore","sha":"55cc8345863c7cc4c66a329aec7e433d2d1c52a9","version":"v6.1.0"},{"repo":"actions/cache/save","sha":"55cc8345863c7cc4c66a329aec7e433d2d1c52a9","version":"v6.1.0"},{"repo":"actions/checkout","sha":"3d3c42e5aac5ba805825da76410c181273ba90b1","version":"v7.0.1"},{"repo":"actions/download-artifact","sha":"3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c","version":"v8.0.1"},{"repo":"actions/github-script","sha":"3a2844b7e9c422d3c10d287c895573f7108da1b3","version":"v9.0.0"},{"repo":"actions/setup-node","sha":"820762786026740c76f36085b0efc47a31fe5020","version":"v7.0.0"},{"repo":"actions/upload-artifact","sha":"043fb46d1a93c77aae656e7c1c64a875d1fc6a0a","version":"v7.0.1"},{"repo":"github/gh-aw-actions/setup","sha":"bc8c008a419c5b7a29df6f5641edd35fd1c6ea85","version":"v0.87.10"}],"containers":[{"image":"ghcr.io/github/gh-aw-firewall/agent:0.28.10","digest":"sha256:c01e6d16d11ea4f2a46cc023a9f402224a3b3861b026818eec0dc586d7e6918e","pinned_image":"ghcr.io/github/gh-aw-firewall/agent:0.28.10@sha256:c01e6d16d11ea4f2a46cc023a9f402224a3b3861b026818eec0dc586d7e6918e"},{"image":"ghcr.io/github/gh-aw-firewall/api-proxy:0.28.10","digest":"sha256:c3a18aebb8251339117ea998296315de17bada366f8d03919b3348ea71112e64","pinned_image":"ghcr.io/github/gh-aw-firewall/api-proxy:0.28.10@sha256:c3a18aebb8251339117ea998296315de17bada366f8d03919b3348ea71112e64"},{"image":"ghcr.io/github/gh-aw-firewall/squid:0.28.10","digest":"sha256:c06076f7aca95df713e0748c44d80c0a3c2538fad67bfdd04296d45158e083e6","pinned_image":"ghcr.io/github/gh-aw-firewall/squid:0.28.10@sha256:c06076f7aca95df713e0748c44d80c0a3c2538fad67bfdd04296d45158e083e6"},{"image":"ghcr.io/github/gh-aw-mcpg:v0.4.14","digest":"sha256:b2f0c2b2f17b5fbe809e5bb99dc185b6ddd70df25295dc63a6d526350334eff5","pinned_image":"ghcr.io/github/gh-aw-mcpg:v0.4.14@sha256:b2f0c2b2f17b5fbe809e5bb99dc185b6ddd70df25295dc63a6d526350334eff5"},{"image":"ghcr.io/github/gh-aw-node","digest":"sha256:bac2192f6374d6262116399b34fc5e143d576f82719e90a18261cae7480f4d4e","pinned_image":"ghcr.io/github/gh-aw-node@sha256:bac2192f6374d6262116399b34fc5e143d576f82719e90a18261cae7480f4d4e"},{"image":"ghcr.io/github/github-mcp-server:v1.11.0","digest":"sha256:fbec75de11c255213fa08d80fb166abe73d851fff631c51c0079872967720699","pinned_image":"ghcr.io/github/github-mcp-server:v1.11.0@sha256:fbec75de11c255213fa08d80fb166abe73d851fff631c51c0079872967720699"}],"mcp_servers":[{"name":"github","tools":["get_commit","get_file_contents","get_latest_release","get_me","get_pull_request","get_pull_request_comments","get_pull_request_diff","get_pull_request_files","get_pull_request_review_comments","get_pull_request_reviews","get_pull_request_status","get_release_by_tag","get_tag","issue_read","list_branches","list_commits","list_issue_types","list_issues","list_pull_requests","list_releases","list_starred_repositories","list_tags","pull_request_read","search_code","search_issues","search_pull_requests","search_repositories"]},{"name":"mcpscripts","tools":["check-localization","patch-localized-keys","snapshot-localization","write-localization-summary"]},{"name":"safeoutputs","tools":["missing_data","missing_tool","noop","push_to_pull_request_branch"]}]}
+# gh-aw-metadata: {"schema_version":"v4","frontmatter_hash":"ea04a6f118555f3fc55c4c286e903bfc4ea8cc45ecb8c30e453e0defe4bbdda1","body_hash":"e4381413ba5fafacdca0e292b8a6c59b5dd4faf5c942cbaa9edb64a14a06f774","compiler_version":"v0.87.10","strict":true,"agent_id":"copilot","engine_versions":{"copilot":"1.0.90"}}
+# gh-aw-manifest: {"version":1,"secrets":["GH_AW_DEFAULT_OTLP_HEADERS","GH_AW_GITHUB_MCP_SERVER_TOKEN","GH_AW_GITHUB_TOKEN","GITHUB_TOKEN"],"actions":[{"repo":"actions/cache/restore","sha":"55cc8345863c7cc4c66a329aec7e433d2d1c52a9","version":"v6.1.0"},{"repo":"actions/cache/save","sha":"55cc8345863c7cc4c66a329aec7e433d2d1c52a9","version":"v6.1.0"},{"repo":"actions/checkout","sha":"3d3c42e5aac5ba805825da76410c181273ba90b1","version":"v7.0.1"},{"repo":"actions/download-artifact","sha":"3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c","version":"v8.0.1"},{"repo":"actions/github-script","sha":"3a2844b7e9c422d3c10d287c895573f7108da1b3","version":"v9.0.0"},{"repo":"actions/setup-node","sha":"820762786026740c76f36085b0efc47a31fe5020","version":"v7.0.0"},{"repo":"actions/upload-artifact","sha":"043fb46d1a93c77aae656e7c1c64a875d1fc6a0a","version":"v7.0.1"},{"repo":"github/gh-aw-actions/setup","sha":"bc8c008a419c5b7a29df6f5641edd35fd1c6ea85","version":"v0.87.10"}],"containers":[{"image":"ghcr.io/github/gh-aw-firewall/agent:0.28.10","digest":"sha256:c01e6d16d11ea4f2a46cc023a9f402224a3b3861b026818eec0dc586d7e6918e","pinned_image":"ghcr.io/github/gh-aw-firewall/agent:0.28.10@sha256:c01e6d16d11ea4f2a46cc023a9f402224a3b3861b026818eec0dc586d7e6918e"},{"image":"ghcr.io/github/gh-aw-firewall/api-proxy:0.28.10","digest":"sha256:c3a18aebb8251339117ea998296315de17bada366f8d03919b3348ea71112e64","pinned_image":"ghcr.io/github/gh-aw-firewall/api-proxy:0.28.10@sha256:c3a18aebb8251339117ea998296315de17bada366f8d03919b3348ea71112e64"},{"image":"ghcr.io/github/gh-aw-firewall/squid:0.28.10","digest":"sha256:c06076f7aca95df713e0748c44d80c0a3c2538fad67bfdd04296d45158e083e6","pinned_image":"ghcr.io/github/gh-aw-firewall/squid:0.28.10@sha256:c06076f7aca95df713e0748c44d80c0a3c2538fad67bfdd04296d45158e083e6"},{"image":"ghcr.io/github/gh-aw-mcpg:v0.4.14","digest":"sha256:b2f0c2b2f17b5fbe809e5bb99dc185b6ddd70df25295dc63a6d526350334eff5","pinned_image":"ghcr.io/github/gh-aw-mcpg:v0.4.14@sha256:b2f0c2b2f17b5fbe809e5bb99dc185b6ddd70df25295dc63a6d526350334eff5"},{"image":"ghcr.io/github/gh-aw-node","digest":"sha256:bac2192f6374d6262116399b34fc5e143d576f82719e90a18261cae7480f4d4e","pinned_image":"ghcr.io/github/gh-aw-node@sha256:bac2192f6374d6262116399b34fc5e143d576f82719e90a18261cae7480f4d4e"},{"image":"ghcr.io/github/github-mcp-server:v1.11.0","digest":"sha256:fbec75de11c255213fa08d80fb166abe73d851fff631c51c0079872967720699","pinned_image":"ghcr.io/github/github-mcp-server:v1.11.0@sha256:fbec75de11c255213fa08d80fb166abe73d851fff631c51c0079872967720699"}],"mcp_servers":[{"name":"github","tools":["get_commit","get_file_contents","get_latest_release","get_me","get_pull_request","get_pull_request_comments","get_pull_request_diff","get_pull_request_files","get_pull_request_review_comments","get_pull_request_reviews","get_pull_request_status","get_release_by_tag","get_tag","issue_read","list_branches","list_commits","list_issue_types","list_issues","list_pull_requests","list_releases","list_starred_repositories","list_tags","pull_request_read","search_code","search_issues","search_pull_requests","search_repositories"]},{"name":"mcpscripts","tools":["check-localization","finalize-localization","patch-localized-keys","snapshot-localization","write-localization-summary"]},{"name":"safeoutputs","tools":["missing_data","missing_tool","noop","push_to_pull_request_branch"]}]}
 # This file was automatically generated by gh-aw (v0.87.10). DO NOT EDIT. To debug this workflow, load the skill at https://github.com/github/gh-aw/blob/main/debug.md
 #
 #    ___                   _   _
@@ -537,10 +537,11 @@ jobs:
         shell: bash
       - env:
           COMPARISON_BASE_SHA: ${{ github.event.inputs.comparison_base_sha }}
+          EXPECTED_HEAD_REF: ${{ github.event.inputs.head_ref }}
           EXPECTED_HEAD_SHA: ${{ github.event.inputs.expected_head_sha }}
           TRUSTED_SHA: ${{ github.workflow_sha }}
         name: Prepare protected localization code and immutable inputs
-        run: "set -euo pipefail\n[[ \"$TRUSTED_SHA\" =~ ^[0-9a-f]{40}$ ]]\nnative=\"$RUNNER_TEMP/gh-aw/localization-native\"\nmkdir -p \"$native/profiles\"\nfor name in localization_native.ps1 localization_check_batch.ps1 localization_checks.ps1 localization_tools.mjs localization_driver.mjs; do\n  git show \"$TRUSTED_SHA:.github/skills/ensure-localization/scripts/$name\" > \"$native/$name\"\ndone\ngit show \"$TRUSTED_SHA:.github/skills/ensure-localization/SKILL.md\" > \"$native/SKILL.md\"\nfor phase in primary reviewer; do\n  git show \"$TRUSTED_SHA:.github/agents/ghaw-localization-$phase.agent.md\" > \"$native/profiles/ghaw-localization-$phase.agent.md\"\ndone\npwsh -NoProfile -NonInteractive -File \"$native/localization_native.ps1\" \\\n  -Action Prepare -Repository \"$GITHUB_WORKSPACE\" \\\n  -Base \"$COMPARISON_BASE_SHA\" -Head \"$EXPECTED_HEAD_SHA\" -PrivateDirectory \"$native/state\"\necho \"LOCALIZATION_NATIVE_CONFIG=$native/state/scope.json\" >> \"$GITHUB_ENV\"\necho \"LOCALIZATION_PROFILE_DIR=$native/profiles\" >> \"$GITHUB_ENV\"\necho \"LOCALIZATION_TIMEOUT_MS=2400000\" >> \"$GITHUB_ENV\"\n"
+        run: "set -euo pipefail\n[[ \"$TRUSTED_SHA\" =~ ^[0-9a-f]{40}$ ]]\nnative=\"$RUNNER_TEMP/gh-aw/localization-native\"\nmkdir -p \"$native/profiles\"\nfor name in localization_native.ps1 localization_check_batch.ps1 localization_checks.ps1 localization_tools.mjs localization_driver.mjs; do\n  git show \"$TRUSTED_SHA:.github/skills/ensure-localization/scripts/$name\" > \"$native/$name\"\ndone\ngit show \"$TRUSTED_SHA:.github/skills/ensure-localization/SKILL.md\" > \"$native/SKILL.md\"\nfor phase in primary reviewer; do\n  git show \"$TRUSTED_SHA:.github/agents/ghaw-localization-$phase.agent.md\" > \"$native/profiles/ghaw-localization-$phase.agent.md\"\ndone\npwsh -NoProfile -NonInteractive -File \"$native/localization_native.ps1\" \\\n  -Action Prepare -Repository \"$GITHUB_WORKSPACE\" \\\n  -Base \"$COMPARISON_BASE_SHA\" -Head \"$EXPECTED_HEAD_SHA\" \\\n  -HeadRef \"$EXPECTED_HEAD_REF\" -PrivateDirectory \"$native/state\"\necho \"LOCALIZATION_NATIVE_CONFIG=$native/state/scope.json\" >> \"$GITHUB_ENV\"\necho \"LOCALIZATION_PROFILE_DIR=$native/profiles\" >> \"$GITHUB_ENV\"\necho \"LOCALIZATION_TIMEOUT_MS=2400000\" >> \"$GITHUB_ENV\"\n"
         shell: bash
 
       - name: Configure Git credentials
@@ -743,7 +744,7 @@ jobs:
         # runner-guard:ignore RGS-018 -- writes first-party mcp-scripts tools.json manifest and mcp-server.cjs shim generated verbatim from the gh-aw compiler template, not an attacker-controlled dropper.
         run: |
           mkdir -p "${RUNNER_TEMP}/gh-aw/mcp-scripts/logs"
-          cat > "${RUNNER_TEMP}/gh-aw/mcp-scripts/tools.json" << 'GH_AW_MCP_SCRIPTS_TOOLS_6a17a93819f0154b_EOF'
+          cat > "${RUNNER_TEMP}/gh-aw/mcp-scripts/tools.json" << 'GH_AW_MCP_SCRIPTS_TOOLS_fa9166ec8e991efc_EOF'
           {
             "serverName": "mcpscripts",
             "version": "1.0.0",
@@ -762,6 +763,28 @@ jobs:
                   "LOCALIZATION_NATIVE_DIR": "LOCALIZATION_NATIVE_DIR"
                 },
                 "timeout": 600
+              },
+              {
+                "name": "finalize-localization",
+                "description": "Freeze the successful checked candidate into a protected resource-only local commit before requesting push transport. This does not publish or replace independent review.",
+                "inputSchema": {
+                  "properties": {
+                    "candidate_digest": {
+                      "description": "",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "candidate_digest"
+                  ],
+                  "type": "object"
+                },
+                "handler": "finalize-localization.cjs",
+                "env": {
+                  "LOCALIZATION_NATIVE_CONFIG": "LOCALIZATION_NATIVE_CONFIG",
+                  "LOCALIZATION_NATIVE_DIR": "LOCALIZATION_NATIVE_DIR"
+                },
+                "timeout": 60
               },
               {
                 "name": "patch-localized-keys",
@@ -833,7 +856,7 @@ jobs:
               }
             ]
           }
-          GH_AW_MCP_SCRIPTS_TOOLS_6a17a93819f0154b_EOF
+          GH_AW_MCP_SCRIPTS_TOOLS_fa9166ec8e991efc_EOF
           cat > "${RUNNER_TEMP}/gh-aw/mcp-scripts/mcp-server.cjs" << 'GH_AW_MCP_SCRIPTS_SERVER_e0a10bf70e571677_EOF'
             const path = require("path");
             const { startHttpServer } = require("./mcp_scripts_mcp_server_http.cjs");
@@ -864,6 +887,18 @@ jobs:
               require("./mcp-scripts-runner.cjs")(execute);
             }
           GH_AW_MCP_SCRIPTS_JS_CHECK-LOCALIZATION_1186662647a4cb29_EOF
+          cat > "${RUNNER_TEMP}/gh-aw/mcp-scripts/finalize-localization.cjs" << 'GH_AW_MCP_SCRIPTS_JS_FINALIZE-LOCALIZATION_bd306d119f31eba7_EOF'
+            async function execute(inputs) {
+              const { candidate_digest } = inputs || {};
+              const { pathToFileURL } = await import("node:url");
+              const native = await import(pathToFileURL(`${process.env.LOCALIZATION_NATIVE_DIR}/localization_tools.mjs`).href);
+              return native.invokeLocalizationTool("Finalize", {candidateDigest: candidate_digest});
+            }
+            module.exports = { execute };
+            if (require.main === module) {
+              require("./mcp-scripts-runner.cjs")(execute);
+            }
+          GH_AW_MCP_SCRIPTS_JS_FINALIZE-LOCALIZATION_bd306d119f31eba7_EOF
           cat > "${RUNNER_TEMP}/gh-aw/mcp-scripts/patch-localized-keys.cjs" << 'GH_AW_MCP_SCRIPTS_JS_PATCH-LOCALIZED-KEYS_8adb37ea8b078aaa_EOF'
             async function execute(inputs) {
               const { edits_json, expected_digest, path } = inputs || {};
@@ -1399,7 +1434,7 @@ jobs:
           }
         shell: pwsh
       - name: Require complete localization outcome before publication
-        run: "$ErrorActionPreference = 'Stop'\n$native = Join-Path $env:RUNNER_TEMP 'gh-aw/localization-native'\n$scopePath = Join-Path $native 'state/scope.json'\n$scope = Get-Content -LiteralPath $scopePath -Raw | ConvertFrom-Json\n$completionFile = Get-Item -LiteralPath '/tmp/gh-aw/localization-completion.json'\nif ($completionFile.PSIsContainer -or $completionFile.LinkType -or $completionFile.Length -gt 8192) {\n  throw 'Missing regular bounded native localization completion.'\n}\n$completion = [IO.File]::ReadAllText($completionFile.FullName) | ConvertFrom-Json\nif ($completion.version -ne 1 -or $completion.kind -cne 'localization.completion' -or\n    $completion.scopeId -cne $scope.scopeId -or $completion.reviewerStatus -cne 'PASS' -or\n    $completion.reviewerSessionDigest -cnotmatch '^[a-f0-9]{64}$') {\n  throw 'Native checks and independent reviewer did not authorize this exact scope.'\n}\n$currentJson = & pwsh -NoProfile -NonInteractive -File (Join-Path $native 'localization_native.ps1') -Action Snapshot -Config $scopePath\nif ($LASTEXITCODE -ne 0) { throw 'Native final candidate verification failed.' }\n$current = $currentJson | ConvertFrom-Json\nif ($current.scopeId -cne $scope.scopeId -or $current.digest -cne $completion.candidateDigest) {\n  throw 'Candidate changed after native checks and independent review.'\n}\n$output = Get-Content -LiteralPath '/tmp/gh-aw/agent_output.json' -Raw | ConvertFrom-Json\n$items = @($output.items)\nif (@($output.errors).Count -gt 0 -or $items.Count -ne 1 -or\n    $items[0].type -cnotin @('noop', 'push_to_pull_request_branch')) {\n  throw 'Localization did not complete: require exactly one native noop or push outcome, without errors. Inspect agent-output-fallback and agent logs for report_incomplete, missing_tool, or ambiguous output.'\n}\n$repaired = $false\nforeach ($entry in $current.files.PSObject.Properties) {\n  $record = $scope.records.PSObject.Properties[$entry.Name]\n  $original = if ($record) { $record.Value.head } else { $null }\n  if ($entry.Value -cne $original) { $repaired = $true }\n}\nif ($repaired -and $items[0].type -ceq 'noop') {\n  throw 'Localization repairs cannot complete as noop; queue their native branch publication.'\n}\nif (-not $repaired -and $items[0].type -ceq 'push_to_pull_request_branch') {\n  throw 'Localization without repairs must use noop rather than an empty branch publication.'\n}\n$path = '/tmp/gh-aw/agent/localization-summary.md'\n$file = Get-Item -LiteralPath $path\nif ($file.PSIsContainer -or $file.LinkType -or $file.Length -eq 0 -or $file.Length -gt 64 * 1024) {\n  throw 'The agent-authored localization summary must be a non-empty regular Markdown file at most 64 KiB.'\n}\n"
+        run: "$ErrorActionPreference = 'Stop'\n$native = Join-Path $env:RUNNER_TEMP 'gh-aw/localization-native'\n$scopePath = Join-Path $native 'state/scope.json'\n$scope = Get-Content -LiteralPath $scopePath -Raw | ConvertFrom-Json\n$completionFile = Get-Item -LiteralPath '/tmp/gh-aw/localization-completion.json'\nif ($completionFile.PSIsContainer -or $completionFile.LinkType -or $completionFile.Length -gt 8192) {\n  throw 'Missing regular bounded native localization completion.'\n}\n$completion = [IO.File]::ReadAllText($completionFile.FullName) | ConvertFrom-Json\nif ($completion.version -ne 1 -or $completion.kind -cne 'localization.completion' -or\n    $completion.scopeId -cne $scope.scopeId -or $completion.reviewerStatus -cne 'PASS' -or\n    $completion.reviewerSessionDigest -cnotmatch '^[a-f0-9]{64}$') {\n  throw 'Native checks and independent reviewer did not authorize this exact scope.'\n}\n$currentJson = & pwsh -NoProfile -NonInteractive -File (Join-Path $native 'localization_native.ps1') -Action Snapshot -Config $scopePath\nif ($LASTEXITCODE -ne 0) { throw 'Native final candidate verification failed.' }\n$current = $currentJson | ConvertFrom-Json\nif ($current.scopeId -cne $scope.scopeId -or $current.digest -cne $completion.candidateDigest) {\n  throw 'Candidate changed after native checks and independent review.'\n}\n$output = Get-Content -LiteralPath '/tmp/gh-aw/agent_output.json' -Raw | ConvertFrom-Json\n$items = @($output.items)\nif (@($output.errors).Count -gt 0 -or $items.Count -ne 1 -or\n    $items[0].type -cnotin @('noop', 'push_to_pull_request_branch')) {\n  throw 'Localization did not complete: require exactly one native noop or push outcome, without errors. Inspect agent-output-fallback and agent logs for report_incomplete, missing_tool, or ambiguous output.'\n}\n$repaired = $false\nforeach ($entry in $current.files.PSObject.Properties) {\n  $record = $scope.records.PSObject.Properties[$entry.Name]\n  $original = if ($record) { $record.Value.head } else { $null }\n  if ($entry.Value -cne $original) { $repaired = $true }\n}\nif ($repaired -and $items[0].type -ceq 'noop') {\n  throw 'Localization repairs cannot complete as noop; queue their native branch publication.'\n}\nif ($repaired -and ($null -eq $current.finalization -or\n    $current.finalization.outcome -cne 'push' -or\n    $current.finalization.scopeId -cne $scope.scopeId -or\n    $current.finalization.candidateDigest -cne $completion.candidateDigest -or\n    $current.finalization.commitSha -cne $completion.commitSha -or\n    $current.finalization.branch -cne $completion.branch -or\n    $items[0].branch -cne $completion.branch -or\n    $items[0].base_commit -cne $scope.headSha)) {\n  throw 'Push transport is not bound to the reviewed native resource commit.'\n}\nif (-not $repaired -and $items[0].type -ceq 'push_to_pull_request_branch') {\n  throw 'Localization without repairs must use noop rather than an empty branch publication.'\n}\n$path = '/tmp/gh-aw/agent/localization-summary.md'\n$file = Get-Item -LiteralPath $path\nif ($file.PSIsContainer -or $file.LinkType -or $file.Length -eq 0 -or $file.Length -gt 64 * 1024) {\n  throw 'The agent-authored localization summary must be a non-empty regular Markdown file at most 64 KiB.'\n}\n"
         shell: pwsh
       - if: always()
         name: Upload agent-authored localization summary
@@ -1408,6 +1443,14 @@ jobs:
           if-no-files-found: error
           name: localization-summary
           path: /tmp/gh-aw/agent/localization-summary.md
+          retention-days: 7
+      - if: always()
+        name: Upload independent localization judgment
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          if-no-files-found: ignore
+          name: localization-independent-review
+          path: /tmp/gh-aw/localization-review.json
           retention-days: 7
 
       # Small dedicated copy of the agent output so safe-output processing

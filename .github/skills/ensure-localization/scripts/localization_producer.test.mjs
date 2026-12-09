@@ -2,25 +2,28 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { runCli, runLocalizationDriver, parseTranscript, PRIMARY_TOOLS, READ_TOOLS,
   validateJudgment, verifyCheckedCandidate } from './localization_driver.mjs';
+import { invokeLocalizationTool } from './localization_tools.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repository = resolve(here, '..', '..', '..', '..');
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const load = path => JSON.parse(readFileSync(path, 'utf8'));
 const runtimeInput = process.env.LOCALIZATION_TEST_RUNTIME;
+const actions = process.env.LOCALIZATION_TEST_GHAW_ACTIONS;
 const pins = {
   schema: 'c1b43f27c015b87bbb74072c6591227e860d6b1862aed9edecfe5aacd29a16c3',
   wrapper: '4024a75c37693740f8456e32ce5b5ba0f556a79c35bc49165646554be2540b51',
+  pushHandler: '9b59060b83de9f1032f8a47fd028d63b619dbb31ec265a014f8ace08facc0f1c',
 };
 
-test('real Git -> native Prepare -> pinned gh-aw envelope -> released primary -> production driver -> separate reviewer', {
-  skip: !runtimeInput, timeout: 240000,
+for (const reviewOutcome of ['PASS', 'FIXABLE', 'BLOCKED']) test(`real native checks -> committed push transport -> released reviewer ${reviewOutcome}`, {
+  skip: !runtimeInput || !actions, timeout: 240000,
 }, async () => {
   const runtime = resolve(runtimeInput, runtimeInput.endsWith('.js') ? '' : 'index.js');
   const runtimeRoot = dirname(runtime);
@@ -29,10 +32,12 @@ test('real Git -> native Prepare -> pinned gh-aw envelope -> released primary ->
   assert.equal(load(join(runtimeRoot, 'package.json')).version, '1.0.90');
   assert.equal(sha(readFileSync(join(runtimeRoot, 'schemas', 'session-events.schema.json'))), pins.schema);
   assert.equal(sha(readFileSync(wrapper)), pins.wrapper);
+  assert.equal(sha(readFileSync(join(actions, 'safe_outputs_handlers.cjs'))), pins.pushHandler);
   const generated = join(repository, 'Generated Files', 'localization-producer');
   mkdirSync(generated, { recursive: true });
   const directory = mkdtempSync(join(generated, 'chain-'));
   const root = join(directory, 'candidate'), host = join(directory, 'host'), state = join(host, 'state');
+  const branch = `native-proof-${basename(directory)}`;
   mkdirSync(join(root, 'tools', 'wta', 'locales'), { recursive: true });
   mkdirSync(host);
   const target = 'tools/wta/locales/fr-FR.yml', source = 'tools/wta/locales/en-US.yml';
@@ -41,7 +46,7 @@ test('real Git -> native Prepare -> pinned gh-aw envelope -> released primary ->
     assert.equal(result.status, 0, result.stderr);
     return result.stdout.trim();
   };
-  git('init', '--quiet'); git('config', 'user.name', 'Local producer fixture');
+  git('init', '--quiet', '--initial-branch', branch); git('config', 'user.name', 'Local producer fixture');
   git('config', 'user.email', 'localization-producer@example.invalid');
   git('config', 'core.autocrlf', 'false');
   writeFileSync(join(root, source), 'hello: Hello %{name}\n');
@@ -53,6 +58,10 @@ test('real Git -> native Prepare -> pinned gh-aw envelope -> released primary ->
   writeFileSync(join(root, target), 'hello: Bienvenue\n');
   git('add', '.'); git('commit', '--quiet', '-m', 'Change welcome text');
   const head = git('rev-parse', 'HEAD');
+  const origin = join(directory, 'origin.git');
+  git('clone', '--quiet', '--bare', root, origin);
+  git('remote', 'add', 'origin', origin);
+  git('update-ref', `refs/remotes/origin/${branch}`, head);
   const prepared = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-File',
     join(here, 'localization_native.ps1'), '-Action', 'Prepare', '-Repository', root,
     '-Base', base, '-Head', head, '-PrivateDirectory', state], { encoding: 'utf8', timeout: 60000 });
@@ -60,6 +69,29 @@ test('real Git -> native Prepare -> pinned gh-aw envelope -> released primary ->
   const scopePath = join(state, 'scope.json'), scope = load(scopePath);
   assert.equal(scope.baseSha, base); assert.equal(scope.headSha, head);
   assert.deepEqual(scope.pairs[0].keys, ['hello']);
+  const pushArgs = { message: 'Repair scoped French welcome [localization-expert]',
+    branch, pull_request_number: 1 };
+  const pushEnv = { ...process.env, GITHUB_REPOSITORY: 'fixture/localization', GITHUB_WORKSPACE: root,
+    LOCALIZATION_TEST_GHAW_WRAPPER: wrapper,
+    GIT_CONFIG_GLOBAL: join(host, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1',
+    LOCALIZATION_TEST_HEAD: head, LOCALIZATION_TEST_PUSH_LOG: join(host, 'push-entries.jsonl'),
+    LOCALIZATION_TEST_GHAW_ACTIONS: actions, LOCALIZATION_TEST_PUSH_ARGS: JSON.stringify(pushArgs),
+    GH_AW_PR_HEAD_BASE_BRANCH: branch, GH_AW_PR_HEAD_BASE_REPO: 'fixture/localization',
+    GH_AW_PR_HEAD_BASE_SHA: head, GH_AW_PR_HEAD_BASE_PR_NUMBER: '1', GH_AW_PR_HEAD_REPO: 'fixture/localization' };
+  // Real pre-fix failure: protected native Patch changes bytes, but no commit
+  // exists. Exercise the exact released handler rather than a noop substitute.
+  invokeLocalizationTool('Patch', { path: target, expectedDigest: sha(readFileSync(join(root, target))),
+    edits: [{ key: 'hello', value: 'Bienvenue %{name}' }] }, { ...process.env, LOCALIZATION_NATIVE_CONFIG: scopePath });
+  const before = spawnSync(process.execPath, [join(here, 'localization_producer_mcp.mjs'), 'safeoutputs', '--push-once'],
+    { cwd: root, env: pushEnv, encoding: 'utf8', timeout: 30000 });
+  assert.equal(before.status, 0, before.stderr);
+  const rejectedPush = JSON.parse(before.stdout);
+  assert.equal(rejectedPush.isError, true);
+  assert.match(JSON.stringify(rejectedPush), /No commits|No new commits|committed/i);
+  assert.equal(existsSync(pushEnv.LOCALIZATION_TEST_PUSH_LOG), false);
+  writeFileSync(join(host, 'push-before.json'), JSON.stringify(rejectedPush));
+  invokeLocalizationTool('Patch', { path: target, expectedDigest: sha(readFileSync(join(root, target))),
+    edits: [{ key: 'hello', value: 'Bienvenue' }] }, { ...process.env, LOCALIZATION_NATIVE_CONFIG: scopePath });
   const requests = [], transcripts = [], phaseHomes = [];
   let phase, providerFailure, reviewMode = 'valid', primaryStep = 0, reviewerStep = 0;
   const advertised = (body, name) => {
@@ -100,8 +132,10 @@ test('real Git -> native Prepare -> pinned gh-aw envelope -> released primary ->
             edits_json: JSON.stringify([{ key: 'hello', value: 'Bienvenue %{name}' }]) });
         } else if (step === 3) msg = toolReply(body, 'mcpscripts-write_localization_summary',
           { markdown: '# Local native producer\nFrench welcome repaired; real placeholder parity rerun follows.\n' });
-        else if (step === 4) msg = toolReply(body, 'safeoutputs-noop', {});
-        else if (step === 5) msg = toolReply(body, 'mcpscripts-check_localization', {});
+        else if (step === 4) msg = toolReply(body, 'mcpscripts-check_localization', {});
+        else if (step === 5) msg = toolReply(body, 'mcpscripts-finalize_localization',
+          { candidate_digest: verifyCheckedCandidate(scope).candidateDigest });
+        else if (step === 6) msg = toolReply(body, 'safeoutputs-push_to_pull_request_branch', pushArgs);
         else msg = { role: 'assistant', content: 'Native repair completed. This prose is not authorization.' };
       } else {
         assert(!names.some(n => /mcpscripts|safeoutputs|task|powershell|patch/.test(n)));
@@ -113,7 +147,8 @@ test('real Git -> native Prepare -> pinned gh-aw envelope -> released primary ->
             'Reviewer must receive actual French file bytes through its readonly tool');
           const checked = verifyCheckedCandidate(scope);
           const value = { version: 1, scopeId: scope.scopeId, candidateDigest: checked.candidateDigest,
-            status: 'PASS', findings: [] };
+            status: reviewOutcome, findings: reviewOutcome === 'PASS' ? [] :
+              ['tools/wta/locales/fr-FR.yml:hello — use the established French welcome terminology.'] };
           if (reviewMode === 'wrong-scope') value.scopeId = '0'.repeat(64);
           if (reviewMode === 'wrong-digest') value.candidateDigest = '0'.repeat(64);
           msg = { role: 'assistant', content: reviewMode === 'prose' ? 'PASS: checks and independent review succeeded'
@@ -146,7 +181,9 @@ test('real Git -> native Prepare -> pinned gh-aw envelope -> released primary ->
   const serverConfig = name => ({ type: 'stdio', command: process.execPath,
     args: [join(here, 'localization_producer_mcp.mjs'), name], tools: ['*'],
     env: { LOCALIZATION_NATIVE_CONFIG: scopePath, LOCALIZATION_TEST_GHAW_WRAPPER: wrapper,
-      LOCALIZATION_TEST_MCP_LOG: log } });
+      LOCALIZATION_TEST_MCP_LOG: log,
+      ...Object.fromEntries(Object.entries(pushEnv).filter(([key]) => key.startsWith('GH_AW_') ||
+        key.startsWith('GITHUB_') || key.startsWith('GIT_CONFIG_') || key.startsWith('LOCALIZATION_TEST_'))) } });
   writeFileSync(configPath, JSON.stringify({ mcpServers: {
     mcpscripts: serverConfig('mcpscripts'), safeoutputs: serverConfig('safeoutputs'),
   } }));
@@ -161,7 +198,8 @@ test('real Git -> native Prepare -> pinned gh-aw envelope -> released primary ->
   try {
     const version = await runCli(process.execPath, [runtime, '--version'], { cwd: root, env, timeout: 20000 });
     assert.match(version, /1\.0\.90/);
-    const output = await runLocalizationDriver({ binary: process.execPath, environment: env,
+    let output, failure;
+    try { output = await runLocalizationDriver({ binary: process.execPath, environment: env,
       argv: [runtime, '--allow-all-tools', '--prompt', 'Run the bounded native localization repair.'],
       completionPath, timeoutMs: 150000, invoke: async (binary, args, options) => {
         phase = transcripts.length ? 'reviewer' : 'primary';
@@ -170,28 +208,70 @@ test('real Git -> native Prepare -> pinned gh-aw envelope -> released primary ->
         transcripts.push(text);
         writeFileSync(join(host, `${phase}.jsonl`), text);
         return text;
-      } });
+      } }); } catch (error) { failure = error; }
     assert.ifError(providerFailure);
-    const completion = load(completionPath);
-    assert.equal(completion.reviewerStatus, 'PASS');
-    assert.equal(completion.candidateDigest, verifyCheckedCandidate(scope).candidateDigest);
+    const checkedCandidate = verifyCheckedCandidate(scope);
+    const finalization = load(join(state, 'finalization.json'));
+    const retainedReviewPath = join(host, 'localization-review.json'), retainedReview = load(retainedReviewPath);
+    assert.equal(retainedReview.status, reviewOutcome);
+    assert.equal(retainedReview.scopeId, scope.scopeId);
+    assert.equal(retainedReview.candidateDigest, checkedCandidate.candidateDigest);
+    assert(Buffer.byteLength(readFileSync(retainedReviewPath)) <= 65536);
+    if (reviewOutcome === 'PASS') {
+      assert.ifError(failure);
+      const completion = load(completionPath);
+      assert.equal(completion.reviewerStatus, 'PASS');
+      assert.equal(completion.candidateDigest, checkedCandidate.candidateDigest);
+      assert.equal(completion.commitSha, finalization.commitSha);
+    } else {
+      assert.match(failure?.message ?? '', /independent review did not approve/);
+      assert.equal(existsSync(completionPath), false);
+      assert(retainedReview.findings[0].includes('fr-FR.yml:hello'));
+    }
     assert.notEqual(phaseHomes[0], phaseHomes[1]);
     assert(existsSync(join(phaseHomes[0], 'mcp-config.json')));
     assert(!existsSync(join(phaseHomes[1], 'mcp-config.json')));
     const primary = parseTranscript(transcripts[0], PRIMARY_TOOLS);
     assert.deepEqual(primary.calls.filter(x => x.name.startsWith('mcpscripts-')).map(x => x.name), [
       'mcpscripts-check_localization', 'mcpscripts-patch_localized_keys',
-      'mcpscripts-write_localization_summary', 'mcpscripts-check_localization',
+      'mcpscripts-write_localization_summary', 'mcpscripts-check_localization', 'mcpscripts-finalize_localization',
     ]);
     assert(primary.calls.every(x => x.success));
     const receipt = load(join(state, 'latest-check.json')), artifact = load(receipt.artifact);
     assert.equal(artifact.native.executions.length, 7);
     assert(artifact.native.executions.every(x => x.bundle.status === 'PASS'));
     assert.equal(readFileSync(join(root, target), 'utf8'), 'hello: "Bienvenue %{name}"\n');
-    assert.equal(git('diff', '--name-only'), target);
+    assert.equal(git('status', '--porcelain'), '');
+    assert.equal(git('rev-parse', 'HEAD^'), head);
+    assert.equal(finalization.commitSha, git('rev-parse', 'HEAD'));
+    const queued = readFileSync(pushEnv.LOCALIZATION_TEST_PUSH_LOG, 'utf8').trim().split('\n').map(JSON.parse);
+    assert.equal(queued.length, 1);
+    assert.equal(queued[0].base_commit, head);
+    assert.equal(queued[0].branch, branch);
+    const calls = readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
+    const pushed = calls.find(x => x.name === 'push_to_pull_request_branch');
+    assert(!pushed.value.isError, JSON.stringify(pushed.value));
+    const transport = JSON.parse(pushed.value.content[0].text);
+    assert.equal(transport.result, 'success');
+    const bundlePath = join(host, 'native.bundle'), patchPath = join(host, 'native.patch');
+    copyFileSync(transport.bundle.path, bundlePath);
+    copyFileSync(transport.patch.path, patchPath);
+    // Verify the real bundle identifies the exact reviewed commit, not merely
+    // that a fabricated queue entry or an unrelated commit exists.
+    assert.match(git('bundle', 'list-heads', bundlePath), new RegExp(`^${finalization.commitSha} `));
+    assert.match(readFileSync(patchPath, 'utf8'), /Bienvenue %\{name\}/);
+    const receiver = join(directory, 'receiver');
+    git('clone', '--quiet', origin, receiver);
+    git('-C', receiver, 'fetch', '--quiet', bundlePath, branch);
+    assert.equal(git('-C', receiver, 'rev-parse', 'FETCH_HEAD'), finalization.commitSha);
+    assert.equal(git('-C', receiver, 'rev-parse', 'FETCH_HEAD^{tree}'), git('rev-parse', 'HEAD^{tree}'));
+    assert.equal(spawnSync('git', ['--git-dir', origin, 'rev-parse', `refs/heads/${branch}`],
+      { encoding: 'utf8' }).stdout.trim(), head, 'No remote write is permitted');
+    rmSync(transport.bundle.path);
+    rmSync(transport.patch.path);
     assert(readFileSync(join(state, 'summary.md'), 'utf8').includes('French welcome'));
     // These negatives are also released CLI output, not hand-authored event fixtures.
-    for (reviewMode of ['bad-json', 'wrong-scope', 'wrong-digest', 'prose']) {
+    for (reviewMode of reviewOutcome === 'PASS' ? ['bad-json', 'wrong-scope', 'wrong-digest', 'prose'] : []) {
       reviewerStep = 0; phase = 'reviewer';
       const { buildPhaseArguments } = await import('./localization_driver.mjs');
       const text = await runCli(process.execPath, [runtime, ...buildPhaseArguments(
@@ -200,15 +280,20 @@ test('real Git -> native Prepare -> pinned gh-aw envelope -> released primary ->
         COPILOT_HOME: phaseHomes[1], GH_AW_MCP_CONFIG: '' }, timeout: 30000 });
       writeFileSync(join(host, `negative-${reviewMode}.jsonl`), text);
       assert.throws(() => validateJudgment(parseTranscript(text, READ_TOOLS),
-        scope.scopeId, completion.candidateDigest));
+        scope.scopeId, checkedCandidate.candidateDigest));
     }
-    writeFileSync(join(host, 'driver.jsonl'), output);
+    if (output) writeFileSync(join(host, 'driver.jsonl'), output);
     writeFileSync(join(host, 'provider-requests.json'), JSON.stringify(requests, null, 2));
     writeFileSync(join(host, 'proof.json'), JSON.stringify({ runtime: version.trim(), pins, base, head,
-      completion, nativeExecutions: artifact.native.executions.length,
-      negativeControls: ['bad-json', 'wrong-scope', 'wrong-digest', 'prose'],
+      checkerStatus: artifact.native.status, reviewOutcome, finalization,
+      completion: existsSync(completionPath) ? load(completionPath) : null,
+      retainedReview, nativeExecutions: artifact.native.executions.length,
+      pushBefore: rejectedPush, transport: { patchSha256: sha(readFileSync(patchPath)),
+        bundleSha256: sha(readFileSync(bundlePath)), receivedCommit: git('-C', receiver, 'rev-parse', 'FETCH_HEAD') },
+      remoteHeadBeforeAndAfter: head, publicationPerformed: false,
+      negativeControls: reviewOutcome === 'PASS' ? ['bad-json', 'wrong-scope', 'wrong-digest', 'prose'] : [],
       limitations: ['Scripted localhost provider: no paid model reasoning or hosted gateway proof.',
-        'Safe-output noop is a local queued-request fixture, never publication.',
+        'Real pinned push handler, patch, bundle and local receiver; logging/queue sinks are fixture-owned. No GitHub publication.',
         'OS readonly mounts are not emulated; CLI tool surface and artifact binding are exercised.'] }, null, 2));
     console.log(`Native producer proof: ${directory}`);
   } finally {

@@ -2,18 +2,20 @@
 // Host contract: copy this module, fixed profiles, and native scope outside the
 // workspace, bind them read-only in AWF, and keep the MCP server host-side.
 import { createHash } from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 
 const MAX_OUTPUT = 16 * 1024 * 1024;
+const MAX_REVIEW_BYTES = 64 * 1024;
 const COMPLETION = '/tmp/gh-aw/localization-completion.json';
 export const READ_TOOLS = ['view', 'grep', 'glob'];
 export const PRIMARY_TOOLS = [...READ_TOOLS, 'skill', 'mcpscripts-patch_localized_keys',
   'mcpscripts-check_localization', 'mcpscripts-snapshot_localization',
-  'mcpscripts-write_localization_summary', 'safeoutputs-noop', 'safeoutputs-push_to_pull_request_branch',
+  'mcpscripts-write_localization_summary', 'mcpscripts-finalize_localization',
+  'safeoutputs-noop', 'safeoutputs-push_to_pull_request_branch',
   'safeoutputs-report_incomplete', 'safeoutputs-missing_tool', 'safeoutputs-missing_data'];
 const fail = message => { throw new Error(`localization driver: ${message}`); };
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -124,6 +126,32 @@ export function validateJudgment(transcript, scopeId, candidateDigest) {
   return value;
 }
 
+// Diagnostics only: this application judgment never substitutes for completion.
+function reviewArtifact(judgment, sessionId) {
+  const perFindingBytes = Math.floor(60000 / Math.max(1, judgment.findings.length));
+  let truncatedFindings = 0;
+  const findings = judgment.findings.map(finding => {
+    if (Buffer.byteLength(JSON.stringify(finding)) <= perFindingBytes) return finding;
+    truncatedFindings++;
+    let prefix = '';
+    for (const character of finding) {
+      if (Buffer.byteLength(JSON.stringify(prefix + character + '…')) > perFindingBytes) break;
+      prefix += character;
+    }
+    return prefix + '…';
+  });
+  const artifact = { version: 1, kind: 'localization.review',
+    scopeId: judgment.scopeId, candidateDigest: judgment.candidateDigest,
+    reviewerSessionDigest: hash(sessionId), status: judgment.status, findings,
+    truncation: { truncated: truncatedFindings > 0, truncatedFindings,
+      originalFindings: judgment.findings.length, retainedFindings: findings.length, omittedFindings: 0,
+      originalFindingsUtf8Bytes: Buffer.byteLength(JSON.stringify(judgment.findings)),
+      retainedFindingsUtf8Bytes: Buffer.byteLength(JSON.stringify(findings)) } };
+  const serialized = JSON.stringify(artifact);
+  if (Buffer.byteLength(serialized) > MAX_REVIEW_BYTES) fail('review artifact exceeds bound');
+  return serialized;
+}
+
 export function verifyCheckedCandidate(scope) {
   const receipt = json(join(scope.directory, 'latest-check.json'));
   if (receipt.version !== 1 || receipt.kind !== 'localization.checks' || receipt.scopeId !== scope.scopeId ||
@@ -147,6 +175,34 @@ export function verifyCheckedCandidate(scope) {
     if (actual !== snapshot.files[path]) fail('candidate differs from checked snapshot');
   }
   return { candidateDigest: snapshot.digest, artifactSha256: receipt.artifactSha256 };
+}
+
+export function verifyFinalizedCandidate(scope, checked) {
+  const receipt = json(join(scope.directory, 'latest-check.json'));
+  const snapshot = json(receipt.artifact).snapshot;
+  const changedPaths = Object.keys(snapshot.files).filter(path =>
+    snapshot.files[path] !== (scope.records[path]?.head ?? null)).sort();
+  const path = join(scope.directory, 'finalization.json');
+  if (!changedPaths.length && !existsSync(path)) return {};
+  const finalization = json(path);
+  if (finalization.version !== 1 || finalization.kind !== 'localization.finalization' ||
+      finalization.scopeId !== scope.scopeId || finalization.candidateDigest !== checked.candidateDigest ||
+      finalization.headSha !== scope.headSha || finalization.branch !== scope.headRef ||
+      !/^[a-f0-9]{40}$/.test(finalization.commitSha ?? '') ||
+      finalization.outcome !== (changedPaths.length ? 'push' : 'noop') ||
+      finalization.parentSha !== (changedPaths.length ? scope.headSha : null) ||
+      !isDeepStrictEqual(finalization.changedPaths, changedPaths)) fail('invalid native commit finalization');
+  const environment = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith('GIT_')));
+  const git = args => {
+    const result = spawnSync('git', ['--no-pager', '--no-replace-objects',
+      '-c', `safe.directory=${scope.root}`, ...args], { cwd: scope.root, env: environment,
+      encoding: 'utf8', shell: false, timeout: 10000, maxBuffer: 8192 });
+    if (result.error || result.status !== 0) fail('cannot verify finalized Git identity');
+    return result.stdout.trim();
+  };
+  if (git(['rev-parse', '--verify', 'HEAD']) !== finalization.commitSha ||
+      git(['symbolic-ref', '--quiet', 'HEAD']) !== `refs/heads/${scope.headRef}`) fail('finalized Git identity changed');
+  return { commitSha: finalization.commitSha, branch: finalization.branch };
 }
 
 export async function runCli(binary, argv, options) {
@@ -178,6 +234,8 @@ export async function runCli(binary, argv, options) {
 export async function runLocalizationDriver({ binary, argv = [], environment = process.env,
   completionPath = COMPLETION, invoke = runCli, timeoutMs = Number(environment.LOCALIZATION_TIMEOUT_MS) }) {
   rmSync(completionPath, { force: true });
+  const reviewPath = join(dirname(completionPath), 'localization-review.json');
+  rmSync(reviewPath, { force: true });
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) fail('remaining AWF timeout required');
   const deadline = Date.now() + timeoutMs;
   const scopePath = regular(environment.LOCALIZATION_NATIVE_CONFIG);
@@ -221,6 +279,7 @@ export async function runLocalizationDriver({ binary, argv = [], environment = p
   const operations = primary.calls.filter(x => ['mcpscripts-patch_localized_keys', 'mcpscripts-check_localization'].includes(x.name));
   if (operations.at(-1)?.name !== 'mcpscripts-check_localization' || !operations.at(-1).success) fail('final native check required');
   const checked = verifyCheckedCandidate(scope);
+  const finalized = verifyFinalizedCandidate(scope, checked);
   const reviewer = await phaseRun('reviewer', `Independently review every scoped localization candidate using only view, grep, glob.
 Read trusted skill ${join(dirname(scope.directory), 'SKILL.md')}, scope ${scopePath}, its original.patch and source/target files. Reuse protected checker receipt ${latest}.
 Assess actual target-language quality, terminology, locks, scope coverage, and deletion cleanup. Do not repair or publish.
@@ -228,8 +287,11 @@ Return exactly one JSON object with ONLY these keys:
 {"version":1,"scopeId":"${scope.scopeId}","candidateDigest":"${checked.candidateDigest}","status":"PASS|FIXABLE|BLOCKED|INVALID_INPUT","findings":[]}
 Use bounded string findings (at most 100, each 2000 characters). PASS requires no findings. This is a declared application judgment, not a vendor attestation.`);
   const judgment = validateJudgment(reviewer, scope.scopeId, checked.candidateDigest);
-  if (judgment.status !== 'PASS' || !isDeepStrictEqual(checked, verifyCheckedCandidate(scope))) fail('independent review did not approve unchanged candidate');
-  const completion = { version: 1, kind: 'localization.completion', scopeId: scope.scopeId, ...checked,
+  if (!isDeepStrictEqual(checked, verifyCheckedCandidate(scope)) ||
+      !isDeepStrictEqual(finalized, verifyFinalizedCandidate(scope, checked))) fail('independent review did not approve unchanged candidate');
+  writeFileSync(reviewPath, reviewArtifact(judgment, reviewer.terminal.sessionId), { flag: 'wx', mode: 0o600 });
+  if (judgment.status !== 'PASS') fail('independent review did not approve unchanged candidate');
+  const completion = { version: 1, kind: 'localization.completion', scopeId: scope.scopeId, ...checked, ...finalized,
     checkerStatus: scope.pairs.some(x => x.repair && x.keys.length) ? 'PASS' : 'NOT_APPLICABLE', reviewerStatus: judgment.status,
     reviewerSessionDigest: hash(reviewer.terminal.sessionId) };
   writeFileSync(completionPath, JSON.stringify(completion), { flag: 'wx', mode: 0o600 });
@@ -245,10 +307,10 @@ Use bounded string findings (at most 100, each 2000 characters). PASS requires n
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.argv.includes('--help')) {
-    console.log('Usage: node localization_driver.mjs <protected-copilot-binary> <compiler arguments...>\nRequired env: LOCALIZATION_NATIVE_CONFIG, LOCALIZATION_PROFILE_DIR, LOCALIZATION_TIMEOUT_MS. Optional: GH_AW_MCP_CONFIG (generated primary transport). Host must require /tmp/gh-aw/localization-completion.json and its candidate digest after the harness.');
+    console.log('Usage: node localization_driver.mjs <protected-copilot-binary> <compiler arguments...>\nRequired env: LOCALIZATION_NATIVE_CONFIG, LOCALIZATION_PROFILE_DIR, LOCALIZATION_TIMEOUT_MS. Optional: GH_AW_MCP_CONFIG (generated primary transport). Host must require /tmp/gh-aw/localization-completion.json and its candidate digest after the harness. Sibling localization-review.json is a bounded application judgment for diagnostics only, never authorization or completion.');
   } else {
     runLocalizationDriver({ binary: process.argv[2], argv: process.argv.slice(3) })
       .then(output => process.stdout.write(output))
-      .catch(() => { console.error('localization driver: validation or runtime failure; no completion'); process.exitCode = 1; });
+      .catch(() => { console.error('localization driver: validation or runtime failure; no completion. Inspect localization-independent-review artifact when present.'); process.exitCode = 1; });
   }
 }

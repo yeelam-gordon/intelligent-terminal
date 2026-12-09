@@ -20,7 +20,7 @@ function boundedSummary(value) {
 
 // This module and scope.json must be copied to protected storage before agents run.
 export function invokeLocalizationTool(action, data = {}, environment = process.env) {
-  if (!["Patch", "Check", "Snapshot", "Summary"].includes(action)) throw new Error("Unsupported action");
+  if (!["Patch", "Check", "Snapshot", "Summary", "Finalize"].includes(action)) throw new Error("Unsupported action");
   const config = environment.LOCALIZATION_NATIVE_CONFIG;
   if (!config) throw new Error("Missing protected localization config");
   const scope = JSON.parse(readFileSync(config, "utf8"));
@@ -49,6 +49,12 @@ export function invokeLocalizationTool(action, data = {}, environment = process.
   const artifact = join(scope.directory, `native-${action.toLowerCase()}-${randomUUID()}.json`);
   writeFileSync(artifact, result.stdout, { flag: "wx" });
   const artifactSha256 = createHash("sha256").update(result.stdout).digest("hex");
+  if (action === "Finalize") return {
+    version: native.version, kind: native.kind, scopeId: native.scopeId,
+    candidateDigest: native.candidateDigest, outcome: native.outcome,
+    branch: native.branch, commitSha: native.commitSha, parentSha: native.parentSha,
+    artifact, artifactSha256,
+  };
   if (action !== "Check") return boundedSummary({
     version: 1, kind: "localization.snapshot", ...compactSnapshot(native),
     artifact, artifactSha256, detailTruncated: true,

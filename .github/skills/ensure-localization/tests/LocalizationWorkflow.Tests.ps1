@@ -44,6 +44,7 @@ Describe 'Localization workflow contracts' -Tag 'Unit' {
                     [object[]]$Errors = @(),
                     [switch]$MissingSummary,
                     [switch]$Repaired,
+                    [switch]$MissingFinalization,
                     [switch]$RetainOnly,
                     [switch]$MissingCompletion,
                     [hashtable]$CompletionOverrides = @{},
@@ -56,11 +57,12 @@ Describe 'Localization workflow contracts' -Tag 'Unit' {
                 [IO.Directory]::CreateDirectory((Join-Path $root 'agent')) | Out-Null
                 $state = Join-Path $root 'gh-aw\localization-native\state'
                 [IO.Directory]::CreateDirectory($state) | Out-Null
-                @{ scopeId = 'a' * 64; records = @{ 'fr.yml' = @{ head = 'original' } } } | ConvertTo-Json -Depth 5 |
+                @{ scopeId = 'a' * 64; headSha = 'd' * 40; records = @{ 'fr.yml' = @{ head = 'original' } } } | ConvertTo-Json -Depth 5 |
                     Set-Content -LiteralPath (Join-Path $state 'scope.json')
                 $completion = @{
                     version = 1; kind = 'localization.completion'; scopeId = 'a' * 64
                     candidateDigest = 'b' * 64; reviewerStatus = 'PASS'; reviewerSessionDigest = 'c' * 64
+                    commitSha = 'e' * 40; branch = 'fixture-localization'
                 }
                 foreach ($key in $CompletionOverrides.Keys) { $completion[$key] = $CompletionOverrides[$key] }
                 if (-not $MissingCompletion) {
@@ -68,6 +70,10 @@ Describe 'Localization workflow contracts' -Tag 'Unit' {
                 }
                 $snapshot = @{ scopeId = 'a' * 64; digest = 'b' * 64
                     files = @{ 'fr.yml' = $(if ($Repaired) { 'repaired' } else { 'original' }) } }
+                if ($Repaired -and -not $MissingFinalization) {
+                    $snapshot.finalization = @{ outcome = 'push'; scopeId = 'a' * 64; candidateDigest = 'b' * 64
+                        commitSha = 'e' * 40; branch = 'fixture-localization' }
+                }
                 foreach ($key in $SnapshotOverrides.Keys) { $snapshot[$key] = $SnapshotOverrides[$key] }
                 @{ items = $Items; errors = $Errors } | ConvertTo-Json -Depth 10 |
                     Set-Content -LiteralPath (Join-Path $root 'agent_output.json')
@@ -80,7 +86,7 @@ Describe 'Localization workflow contracts' -Tag 'Unit' {
                         $File -cne (Join-Path $root 'gh-aw/localization-native/localization_native.ps1') -or
                         $Config -cne (Join-Path $state 'scope.json')) { throw 'Unexpected native producer call in unit fixture.' }
                     $global:LASTEXITCODE = $SnapshotExitCode
-                    $snapshot | ConvertTo-Json -Compress
+                    $snapshot | ConvertTo-Json -Depth 10 -Compress
                 }
                 $template = Get-Content -LiteralPath (Join-Path $script:workflowRoot 'shared\localization-summary.md') -Raw
                 $match = [regex]::Match($template, '(?s)- name: Require complete localization outcome before publication.*?run: \|\r?\n(?<script>.*?)  - name: Upload agent-authored')
@@ -228,7 +234,7 @@ run(github, context, { warning: () => {} }).then(() => {
 
     It 'accepts only unambiguous successful native outcomes with bound native completion (unit fixture)' {
         { Invoke-CompletionGate } | Should -Not -Throw
-        { Invoke-CompletionGate -Repaired -Items @(@{ type = 'push_to_pull_request_branch' }) } | Should -Not -Throw
+        { Invoke-CompletionGate -Repaired -Items @(@{ type = 'push_to_pull_request_branch'; branch = 'fixture-localization'; base_commit = 'd' * 40 }) } | Should -Not -Throw
         foreach ($type in @('report_incomplete', 'missing_tool', 'missing_data', 'unknown')) {
             { Invoke-CompletionGate -Items @(@{ type = $type }) } | Should -Throw '*Localization did not complete*'
         }
@@ -264,6 +270,20 @@ run(github, context, { warning: () => {} }).then(() => {
         Invoke-CompletionGate -Summary $diagnostic -MissingCompletion -RetainOnly | Should -BeExactly $diagnostic
         $template = Get-Content -LiteralPath (Join-Path $script:workflowRoot 'shared\localization-summary.md') -Raw
         $template | Should -Match '(?s)name: Retain submitted localization diagnostics\s+if: always\(\).*name: Require complete localization'
+    }
+
+    It 'rejects missing or mismatched native commit and push transport identities' {
+        $push = @{ type = 'push_to_pull_request_branch'; branch = 'fixture-localization'; base_commit = 'd' * 40 }
+        { Invoke-CompletionGate -Repaired -MissingFinalization -Items @($push) } | Should -Throw '*not bound*'
+        { Invoke-CompletionGate -Repaired -Items @($push) -CompletionOverrides @{ commitSha = 'f' * 40 } } | Should -Throw '*not bound*'
+        { Invoke-CompletionGate -Repaired -Items @(@{ type = 'push_to_pull_request_branch'; branch = 'wrong'; base_commit = 'd' * 40 }) } | Should -Throw '*not bound*'
+        { Invoke-CompletionGate -Repaired -Items @(@{ type = 'push_to_pull_request_branch'; branch = 'fixture-localization'; base_commit = 'f' * 40 }) } | Should -Throw '*not bound*'
+    }
+
+    It 'collects the separate bounded reviewer diagnostic on failed jobs without authorizing it' {
+        $template = Get-Content -LiteralPath (Join-Path $script:workflowRoot 'shared\localization-summary.md') -Raw
+        $template | Should -Match '(?s)name: Upload independent localization judgment\s+if: always\(\).*name: localization-independent-review.*path: /tmp/gh-aw/localization-review\.json'
+        $template | Should -Not -Match 'Get-Content.*localization-review\.json'
     }
 
     It 'rejects wrong scope, candidate, reviewer state, and failed native snapshot (unit fixture)' {

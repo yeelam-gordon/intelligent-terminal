@@ -224,6 +224,7 @@ steps:
       TRUSTED_SHA: ${{ github.workflow_sha }}
       COMPARISON_BASE_SHA: ${{ github.event.inputs.comparison_base_sha }}
       EXPECTED_HEAD_SHA: ${{ github.event.inputs.expected_head_sha }}
+      EXPECTED_HEAD_REF: ${{ github.event.inputs.head_ref }}
     run: |
       set -euo pipefail
       [[ "$TRUSTED_SHA" =~ ^[0-9a-f]{40}$ ]]
@@ -238,7 +239,8 @@ steps:
       done
       pwsh -NoProfile -NonInteractive -File "$native/localization_native.ps1" \
         -Action Prepare -Repository "$GITHUB_WORKSPACE" \
-        -Base "$COMPARISON_BASE_SHA" -Head "$EXPECTED_HEAD_SHA" -PrivateDirectory "$native/state"
+        -Base "$COMPARISON_BASE_SHA" -Head "$EXPECTED_HEAD_SHA" \
+        -HeadRef "$EXPECTED_HEAD_REF" -PrivateDirectory "$native/state"
       echo "LOCALIZATION_NATIVE_CONFIG=$native/state/scope.json" >> "$GITHUB_ENV"
       echo "LOCALIZATION_PROFILE_DIR=$native/profiles" >> "$GITHUB_ENV"
       echo "LOCALIZATION_TIMEOUT_MS=2400000" >> "$GITHUB_ENV"
@@ -357,8 +359,13 @@ quality. Native receipts are written by the protected producer, not by you.
   and GitHub cancellation/publication remain asynchronous.
 - No edit: queue one `noop` after native mechanical success or explicit
   NOT_APPLICABLE; no-work still requires the separate reviewer.
-- Edited: queue one `push-to-pull-request-branch` whose focused commit subject
-  ends with `[localization-expert]`.
+- Edited: after final native checks PASS, call `finalize_localization` with
+  the exact checked candidate digest. It freezes the bytes and creates the
+  resource-only local commit; no generic Git access is granted. Then queue one
+  `push-to-pull-request-branch`, explicitly supplying its returned branch and
+  a message ending with `[localization-expert]`. This existing tool generates
+  transport from committed history during the call, not from uncommitted edits.
+  Finalization alone never authorizes publication.
   Do not discard working localization repairs through a `noop`.
 
 Do not claim success for source-only, blocked, invalid, or excluded changes.
