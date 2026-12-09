@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { runCli, runLocalizationDriver, parseTranscript, PRIMARY_TOOLS, READ_TOOLS,
@@ -20,6 +20,8 @@ const pins = {
   schema: 'c1b43f27c015b87bbb74072c6591227e860d6b1862aed9edecfe5aacd29a16c3',
   wrapper: '4024a75c37693740f8456e32ce5b5ba0f556a79c35bc49165646554be2540b51',
   pushHandler: '9b59060b83de9f1032f8a47fd028d63b619dbb31ec265a014f8ace08facc0f1c',
+  saveSetup: 'e97c4a04a1a87f4646adedaaf43feb53d5f0388f7c007d6ddcdd5f79b1aa4c1a',
+  restoreSetup: '2db03def920cc82639ce849a5c0297765739a5f37ed1ed9a30156153d629125b',
 };
 
 for (const reviewOutcome of ['PASS', 'FIXABLE', 'BLOCKED']) test(`real native checks -> committed push transport -> released reviewer ${reviewOutcome}`, {
@@ -41,6 +43,7 @@ for (const reviewOutcome of ['PASS', 'FIXABLE', 'BLOCKED']) test(`real native ch
   mkdirSync(join(root, 'tools', 'wta', 'locales'), { recursive: true });
   mkdirSync(host);
   const target = 'tools/wta/locales/fr-FR.yml', source = 'tools/wta/locales/en-US.yml';
+  const setupFile = '.github/setup.txt', trustedOnly = '.github/trusted-only.txt';
   const git = (...args) => {
     const result = spawnSync('git', ['--no-pager', ...args], { cwd: root, encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
@@ -49,19 +52,55 @@ for (const reviewOutcome of ['PASS', 'FIXABLE', 'BLOCKED']) test(`real native ch
   git('init', '--quiet', '--initial-branch', branch); git('config', 'user.name', 'Local producer fixture');
   git('config', 'user.email', 'localization-producer@example.invalid');
   git('config', 'core.autocrlf', 'false');
+  mkdirSync(join(root, '.github'));
+  writeFileSync(join(root, setupFile), 'Trusted base setup\n');
+  writeFileSync(join(root, trustedOnly), 'Trusted base-only setup\n');
+  writeFileSync(join(root, 'AGENTS.md'), 'Fixture base instructions: use the supplied bounded task.\n');
   writeFileSync(join(root, source), 'hello: Hello %{name}\n');
   writeFileSync(join(root, target), 'hello: Bonjour %{name}\n');
   git('add', '.'); git('commit', '--quiet', '-m', 'English and French baseline');
   const base = git('rev-parse', 'HEAD');
+  // Execute the unmodified pinned producers in a private Git Bash /tmp.
+  // Fail before invoking them if /tmp did not map into this owned fixture.
+  const setupTmp = join(host, 'setup-tmp');
+  mkdirSync(setupTmp);
+  const setupEnv = { ...process.env, TMP: setupTmp, TEMP: setupTmp,
+    GITHUB_WORKSPACE: root, GH_AW_AGENT_FOLDERS: '.agents .github', GH_AW_AGENT_FILES: 'AGENTS.md' };
+  const bash = process.env.LOCALIZATION_TEST_BASH ??
+    (process.platform === 'win32' ? 'C:/Program Files/Git/bin/bash.exe' : 'bash');
+  setupEnv.PATH = `${dirname(bash)}${delimiter}${process.env.PATH ?? ''}`;
+  const tmpMapping = spawnSync(bash, ['--noprofile', '--norc', '-c', 'cygpath -w /tmp'],
+    { env: setupEnv, encoding: 'utf8' });
+  assert.equal(tmpMapping.status, 0, 'This local fixture requires Git Bash with a private /tmp mapping');
+  assert.equal(resolve(tmpMapping.stdout.trim()), resolve(setupTmp), 'Refuse shared /tmp mutation');
+  const setupScript = name => join(actions, '..', 'sh', `${name}_base_github_folders.sh`);
+  assert.equal(sha(readFileSync(setupScript('save'))), pins.saveSetup);
+  assert.equal(sha(readFileSync(setupScript('restore'))), pins.restoreSetup);
+  const runSetup = name => {
+    const result = spawnSync(bash, ['--noprofile', '--norc', setupScript(name)],
+      { cwd: root, env: setupEnv, encoding: 'utf8', timeout: 30000 });
+    assert.equal(result.status, 0, result.stderr);
+    writeFileSync(join(host, `${name}-setup.txt`), result.stdout);
+  };
+  runSetup('save');
   writeFileSync(join(root, source), 'hello: Welcome %{name}\n');
   // Deliberate real placeholder mismatch in the immutable authored patch.
   writeFileSync(join(root, target), 'hello: Bienvenue\n');
+  writeFileSync(join(root, setupFile), 'PR-authored setup\n');
+  rmSync(join(root, trustedOnly));
+  writeFileSync(join(root, 'AGENTS.md'), 'Fixture PR-authored instructions.\n');
+  writeFileSync(join(root, '.mcp.json'), '{}\n');
   git('add', '.'); git('commit', '--quiet', '-m', 'Change welcome text');
   const head = git('rev-parse', 'HEAD');
   const origin = join(directory, 'origin.git');
   git('clone', '--quiet', '--bare', root, origin);
   git('remote', 'add', 'origin', origin);
   git('update-ref', `refs/remotes/origin/${branch}`, head);
+  runSetup('restore');
+  const restoredStatus = git('status', '--porcelain');
+  assert(restoredStatus.includes(setupFile) && restoredStatus.includes('AGENTS.md'));
+  assert(restoredStatus.includes(trustedOnly) && restoredStatus.includes('.mcp.json'));
+  assert.equal(git('diff', '--cached', '--name-only'), '');
   const prepared = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-File',
     join(here, 'localization_native.ps1'), '-Action', 'Prepare', '-Repository', root,
     '-Base', base, '-Head', head, '-PrivateDirectory', state], { encoding: 'utf8', timeout: 60000 });
@@ -82,6 +121,36 @@ for (const reviewOutcome of ['PASS', 'FIXABLE', 'BLOCKED']) test(`real native ch
   // exists. Exercise the exact released handler rather than a noop substitute.
   invokeLocalizationTool('Patch', { path: target, expectedDigest: sha(readFileSync(join(root, target))),
     edits: [{ key: 'hello', value: 'Bienvenue %{name}' }] }, { ...process.env, LOCALIZATION_NATIVE_CONFIG: scopePath });
+  // Replay the exact reviewed pre-fix native finalizer against real restored
+  // setup and a genuinely successful checker receipt; no invented dirty state.
+  let setupBefore;
+  if (reviewOutcome === 'PASS') {
+    const check = invokeLocalizationTool('Check', {}, { ...process.env, LOCALIZATION_NATIVE_CONFIG: scopePath });
+    assert.equal(check.status, 'PASS');
+    const oldDirectory = join(host, 'before-native');
+    mkdirSync(oldDirectory);
+    for (const file of readdirSync(here).filter(name => name.endsWith('.ps1'))) {
+      copyFileSync(join(here, file), join(oldDirectory, file));
+    }
+    const oldSource = spawnSync('git', ['show',
+      'db68faab64b1341e645fd75e0fd4984f7d28451c:.github/skills/ensure-localization/scripts/localization_native.ps1'],
+    { cwd: repository });
+    assert.equal(oldSource.status, 0);
+    writeFileSync(join(oldDirectory, 'localization_native.ps1'), oldSource.stdout);
+    const oldFinalize = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-File',
+      join(oldDirectory, 'localization_native.ps1'), '-Action', 'Finalize', '-Config', scopePath],
+    { input: JSON.stringify({ candidateDigest: check.snapshot.digest }), encoding: 'utf8', timeout: 30000 });
+    assert.equal(oldFinalize.status, 1);
+    assert.match(oldFinalize.stderr, /Unrelated tracked or untracked work is forbidden/);
+    assert.equal(existsSync(join(state, 'finalization.json')), false);
+    assert.equal(git('rev-parse', 'HEAD'), head);
+    setupBefore = { nativeCommit: 'db68faab64b1341e645fd75e0fd4984f7d28451c',
+      exitCode: oldFinalize.status, error: oldFinalize.stderr.trim(), restoredStatus };
+    writeFileSync(join(host, 'trusted-setup-before.json'), JSON.stringify(setupBefore, null, 2));
+    // The following production-driver chain starts fresh; retain the genuine
+    // regression artifact, not its latest-receipt pointer from this preflight.
+    rmSync(join(state, 'latest-check.json'));
+  }
   const before = spawnSync(process.execPath, [join(here, 'localization_producer_mcp.mjs'), 'safeoutputs', '--push-once'],
     { cwd: root, env: pushEnv, encoding: 'utf8', timeout: 30000 });
   assert.equal(before.status, 0, before.stderr);
@@ -241,7 +310,9 @@ for (const reviewOutcome of ['PASS', 'FIXABLE', 'BLOCKED']) test(`real native ch
     assert.equal(artifact.native.executions.length, 7);
     assert(artifact.native.executions.every(x => x.bundle.status === 'PASS'));
     assert.equal(readFileSync(join(root, target), 'utf8'), 'hello: "Bienvenue %{name}"\n');
-    assert.equal(git('status', '--porcelain'), '');
+    assert.equal(git('status', '--porcelain'), restoredStatus, 'Trusted setup remains unchanged and unstaged');
+    assert.equal(git('diff', '--cached', '--name-only'), '');
+    assert.equal(git('diff', '--name-only', 'HEAD^', 'HEAD'), target, 'Commit contains only checked resource repair');
     assert.equal(git('rev-parse', 'HEAD^'), head);
     assert.equal(finalization.commitSha, git('rev-parse', 'HEAD'));
     const queued = readFileSync(pushEnv.LOCALIZATION_TEST_PUSH_LOG, 'utf8').trim().split('\n').map(JSON.parse);
@@ -269,6 +340,19 @@ for (const reviewOutcome of ['PASS', 'FIXABLE', 'BLOCKED']) test(`real native ch
       { encoding: 'utf8' }).stdout.trim(), head, 'No remote write is permitted');
     rmSync(transport.bundle.path);
     rmSync(transport.patch.path);
+    // Baseline preservation is exact, not a dirty-path whitelist.
+    const baselineBytes = readFileSync(join(root, setupFile));
+    writeFileSync(join(root, setupFile), 'Unauthorized later setup change\n');
+    assert.throws(() => invokeLocalizationTool('Snapshot', {},
+      { ...process.env, LOCALIZATION_NATIVE_CONFIG: scopePath }));
+    writeFileSync(join(root, setupFile), baselineBytes);
+    const newPath = join(root, '.github', 'later.txt');
+    writeFileSync(newPath, 'Unauthorized added setup\n');
+    assert.throws(() => invokeLocalizationTool('Snapshot', {},
+      { ...process.env, LOCALIZATION_NATIVE_CONFIG: scopePath }));
+    rmSync(newPath);
+    assert.equal(invokeLocalizationTool('Snapshot', {},
+      { ...process.env, LOCALIZATION_NATIVE_CONFIG: scopePath }).digest, checkedCandidate.candidateDigest);
     assert(readFileSync(join(state, 'summary.md'), 'utf8').includes('French welcome'));
     // These negatives are also released CLI output, not hand-authored event fixtures.
     for (reviewMode of reviewOutcome === 'PASS' ? ['bad-json', 'wrong-scope', 'wrong-digest', 'prose'] : []) {
@@ -288,6 +372,9 @@ for (const reviewOutcome of ['PASS', 'FIXABLE', 'BLOCKED']) test(`real native ch
       checkerStatus: artifact.native.status, reviewOutcome, finalization,
       completion: existsSync(completionPath) ? load(completionPath) : null,
       retainedReview, nativeExecutions: artifact.native.executions.length,
+      trustedSetup: { before: setupBefore ?? null, restoredStatus,
+        preservedStatus: git('status', '--porcelain'), baseline: scope.nonResourceBaseline,
+        laterMutationRejected: true, newPathRejected: true },
       pushBefore: rejectedPush, transport: { patchSha256: sha(readFileSync(patchPath)),
         bundleSha256: sha(readFileSync(bundlePath)), receivedCommit: git('-C', receiver, 'rev-parse', 'FETCH_HEAD') },
       remoteHeadBeforeAndAfter: head, publicationPerformed: false,

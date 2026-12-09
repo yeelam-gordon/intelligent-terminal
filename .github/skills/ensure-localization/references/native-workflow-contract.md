@@ -28,7 +28,15 @@ is explicit `NOT_APPLICABLE`, not invented checker success.
 
 The primary requests native finalization only after final checks. It creates a
 local resource-only commit before the existing push tool generates transport
-from committed history. It rejects unrelated/staged work, byte-transforming
+from committed history. Preparation runs after trusted agent-configuration
+restoration, which can deliberately leave non-resource working files different
+from the PR's index. The protected scope binds that exact post-setup baseline.
+Every snapshot and finalization requires its non-resource paths, types, bytes
+and executable state to remain unchanged; new non-resource work and staged or
+hidden-index work reject. Restored configuration is never staged or committed.
+Resource paths cannot receive a baseline exemption.
+
+Finalization rejects unrelated/staged work, byte-transforming
 filters and foreign history, disables hooks, and freezes further repairs.
 The commit must have the original immutable head as its sole parent.
 
@@ -88,3 +96,15 @@ The fixture supplies logging/queue sinks but does not replace Git/transport
 implementation; a local origin's branch remains unchanged. It does not perform
 model inference, GitHub branch publication or hosted-gateway E2E validation.
 Without supplied runtime artifacts the corresponding producer tests skip.
+
+The local producer fixture also hash-verifies and runs the unmodified pinned
+save/restore setup scripts. A mixed resource/configuration PR creates genuine
+restoration dirtiness: changed tracked instructions, a removed PR MCP file and
+an untracked restored base-only file. Replaying the previous native finalizer
+rejects it; the corrected path commits only the resource repair and keeps all
+setup changes unstaged. Later setup mutation or an added path rejects.
+This fixture requires Git Bash with a private `/tmp` mapping (Windows default
+`C:/Program Files/Git/bin/bash.exe`, or `LOCALIZATION_TEST_BASH`); it refuses
+shared `/tmp` mutation. Run it without concurrent Git Bash/MSYS processes that
+can retain a different temporary-directory mapping. This is local producer
+proof, not a Linux hosted-run claim.

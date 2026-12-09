@@ -177,6 +177,11 @@ function New-LocalizationNativeScope {
         baseSha = $BaseSha; headSha = $HeadSha; headRef = $HeadRef; records = $records; pairs = @($pairs.ToArray())
         resources = $resourceChanges; patchDigest = Get-NativeDigest ([Text.Encoding]::UTF8.GetBytes($patch))
     }
+    Assert-NativeIndex $state
+    if ((Invoke-NativeGit $Root @('rev-parse', '--verify', 'HEAD')).Trim() -cne $HeadSha) { throw 'Prepare requires the immutable scope HEAD.' }
+    # Prepare runs after trusted setup; only its exact non-resource working state may survive finalization.
+    $state.nonResourceBaseline = Get-NativeNonResourceWork $state
+    $state.nonResourceBaselineDigest = Get-NativeBaselineDigest $state.nonResourceBaseline
     $state.scopeId = Get-NativeDigest ([Text.Encoding]::UTF8.GetBytes(($state | ConvertTo-Json -Depth 50 -Compress)))
     $state | ConvertTo-Json -Depth 50 | Set-Content -LiteralPath (Join-Path $Directory 'scope.json') -Encoding utf8NoBOM
     $state
@@ -196,7 +201,7 @@ function Assert-NativeOriginals($Scope) {
     }
 }
 
-function Get-LocalizationNativeSnapshot($Scope) {
+function Get-LocalizationNativeSnapshot($Scope, [string[]]$StagedPaths = @()) {
     Assert-NativeOriginals $Scope
     $hashes = [ordered]@{}
     foreach ($path in @(@($Scope.records.Keys) + @($Scope.pairs.target) | Sort-Object -Unique)) {
@@ -217,6 +222,7 @@ function Get-LocalizationNativeSnapshot($Scope) {
         }
     }
     $snapshot = @{ scopeId = $Scope.scopeId; files = $hashes; digest = Get-NativeDigest ([Text.Encoding]::UTF8.GetBytes(($hashes | ConvertTo-Json -Compress))) }
+    Assert-NativeGitWork $Scope @(Get-NativeChangedPaths $Scope $snapshot) -StagedPaths $StagedPaths
     if (Test-Path -LiteralPath (Join-Path $Scope.directory 'finalization.json')) {
         $snapshot.finalization = Test-LocalizationNativeFinalization $Scope $snapshot
     }
@@ -387,17 +393,105 @@ function Get-NativeGitPaths($Scope, [string[]]$Arguments) {
     @((Invoke-NativeGit $Scope.root $Arguments).Split([char]0) | Where-Object { $_ -cne '' })
 }
 
-function Assert-NativeGitWork($Scope, [string[]]$AllowedPaths) {
+function Test-NativeResourcePath([string]$Path) {
+    $Path -match '^(src/cascadia/.+/Resources/(?:[^/]+/)?[^/]+\.resw|tools/wta/locales/[^/]+\.yml)$'
+}
+
+function Get-NativeWorkEntry([string]$Root, [string]$Path) {
+    if (-not $Path -or $Path -match '(^|/)\.\.?(/|$)|[:\\\x00-\x1f]' -or $Path.StartsWith('/')) {
+        throw 'Invalid non-resource baseline path.'
+    }
+    $full = [IO.Path]::GetFullPath((Join-Path $Root $Path))
+    $prefix = [IO.Path]::GetFullPath($Root).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    if (-not $full.StartsWith($prefix, [StringComparison]::Ordinal)) { throw 'Non-resource baseline path escape.' }
+    $ancestor = [IO.Path]::GetDirectoryName($full)
+    while ($ancestor -and $ancestor.StartsWith($prefix, [StringComparison]::Ordinal)) {
+        if ((Get-Item -Force -LiteralPath $ancestor -ErrorAction Ignore).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Linked non-resource baseline ancestors are forbidden.'
+        }
+        $ancestor = [IO.Path]::GetDirectoryName($ancestor)
+    }
+    try { $item = Get-Item -Force -LiteralPath $full -ErrorAction Stop }
+    catch [Management.Automation.ItemNotFoundException] { $item = $null }
+    $entry = [ordered]@{ kind = 'missing'; digest = $null; executable = $null }
+    if ($null -eq $item) {
+        if ([IO.File]::Exists($full) -or [IO.Directory]::Exists($full)) { throw 'Unreadable non-resource baseline path.' }
+        return $entry
+    }
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        if (-not $item.LinkTarget) { throw 'Unsupported non-resource reparse point.' }
+        $entry.kind = if ($item.PSIsContainer) { 'directory-link' } else { 'file-link' }
+        $entry.digest = Get-NativeDigest ([Text.Encoding]::UTF8.GetBytes($item.LinkTarget))
+    } elseif ($item.PSIsContainer) {
+        $entry.kind = 'directory'
+    } else {
+        $entry.kind = 'file'
+        $entry.digest = Get-NativeDigest ([IO.File]::ReadAllBytes($full))
+        if (-not $IsWindows) { $entry.executable = ([int][IO.File]::GetUnixFileMode($full) -band 73) -ne 0 }
+    }
+    $entry
+}
+
+function Get-NativeBaselineDigest($Baseline) {
+    if ($Baseline -isnot [Collections.IDictionary]) { throw 'Missing or malformed non-resource baseline.' }
+    $canonical = [ordered]@{}
+    foreach ($path in @($Baseline.Keys | Sort-Object -CaseSensitive)) {
+        if ($path -isnot [string] -or (Test-NativeResourcePath $path)) { throw 'Resources cannot enter the non-resource baseline.' }
+        $entry = $Baseline[$path]
+        if ($entry -isnot [Collections.IDictionary] -or $entry.Count -ne 3 -or
+            -not $entry.Contains('kind') -or -not $entry.Contains('digest') -or -not $entry.Contains('executable') -or
+            $entry.kind -cnotin @('missing', 'file', 'directory', 'file-link', 'directory-link') -or
+            ($null -ne $entry.executable -and $entry.executable -isnot [bool]) -or
+            ($entry.kind -ceq 'file' -and -not $IsWindows -and $null -eq $entry.executable) -or
+            ($entry.kind -cne 'file' -and $null -ne $entry.executable)) {
+            throw 'Malformed non-resource baseline entry.'
+        }
+        if ($entry.kind -cin @('file', 'file-link', 'directory-link')) {
+            if ($entry.digest -isnot [string] -or $entry.digest -cnotmatch '^[a-f0-9]{64}$') { throw 'Malformed non-resource baseline digest.' }
+        } elseif ($null -ne $entry.digest) { throw 'Malformed non-resource baseline digest.' }
+        $canonical[$path] = [ordered]@{ kind = $entry.kind; digest = $entry.digest; executable = $entry.executable }
+    }
+    Get-NativeDigest ([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $canonical -Depth 10 -Compress)))
+}
+
+function Get-NativeNonResourceWork($Scope) {
+    $dirty = @(Get-NativeGitPaths $Scope @('diff', '--no-ext-diff', '--no-textconv', '--name-only', '--no-renames', '-z', 'HEAD', '--'))
+    $untracked = @(Get-NativeGitPaths $Scope @('ls-files', '--others', '-z', '--'))
+    $entries = [ordered]@{}
+    foreach ($path in @(@($dirty + $untracked) | Sort-Object -Unique -CaseSensitive)) {
+        if (-not (Test-NativeResourcePath $path)) { $entries[$path] = Get-NativeWorkEntry $Scope.root $path }
+    }
+    $entries
+}
+
+function Assert-NativeIndex($Scope, [string[]]$StagedPaths = @()) {
     $flags = @(Get-NativeGitPaths $Scope @('ls-files', '-v', '-z', '--'))
     if (@($flags | Where-Object { $_ -cmatch '^[a-zS] ' }).Count) {
         throw 'Hidden index work (assume-unchanged or skip-worktree) is forbidden.'
     }
-    if ((Invoke-NativeGit $Scope.root @('diff', '--cached', '--no-ext-diff', '--no-textconv', '--raw', '-z', 'HEAD', '--')).Length) {
-        throw 'Preexisting staged work is forbidden.'
+    if ((Invoke-NativeGit $Scope.root @('diff', '--cached', '--ita-visible-in-index', '--no-ext-diff', '--no-textconv', '--raw', '-z', 'HEAD', '--')).Length) {
+        if (-not $StagedPaths.Count) { throw 'Preexisting staged work is forbidden.' }
+        $staged = @(Get-NativeGitPaths $Scope @('diff', '--cached', '--ita-visible-in-index', '--no-ext-diff', '--no-textconv', '--name-only', '--no-renames', '-z', 'HEAD', '--'))
+        Assert-NativePathSet $staged $StagedPaths
     }
+}
+
+function Assert-NativeGitWork($Scope, [string[]]$AllowedPaths, [string[]]$StagedPaths = @()) {
+    Assert-NativeIndex $Scope $StagedPaths
+    if ($Scope.nonResourceBaselineDigest -isnot [string] -or $Scope.nonResourceBaselineDigest -cnotmatch '^[a-f0-9]{64}$' -or
+        (Get-NativeBaselineDigest $Scope.nonResourceBaseline) -cne $Scope.nonResourceBaselineDigest) {
+        throw 'Missing or malformed non-resource baseline binding.'
+    }
+    $actual = Get-NativeNonResourceWork $Scope
+    if ((Get-NativeBaselineDigest $actual) -cne $Scope.nonResourceBaselineDigest) { throw 'Non-resource working state changed after Prepare.' }
+    # Inspect baseline paths directly too: Git's stat cache and filters are not a byte/type attestation.
+    foreach ($path in $Scope.nonResourceBaseline.Keys) {
+        $actual[$path] = Get-NativeWorkEntry $Scope.root $path
+    }
+    if ((Get-NativeBaselineDigest $actual) -cne $Scope.nonResourceBaselineDigest) { throw 'Non-resource baseline bytes or type changed.' }
     $dirty = @(Get-NativeGitPaths $Scope @('diff', '--no-ext-diff', '--no-textconv', '--name-only', '--no-renames', '-z', 'HEAD', '--'))
     $untracked = @(Get-NativeGitPaths $Scope @('ls-files', '--others', '-z', '--'))
-    if (@(@($dirty + $untracked) | Where-Object { $AllowedPaths -cnotcontains $_ }).Count) {
+    if (@(@($dirty + $untracked) | Where-Object { (Test-NativeResourcePath $_) -and $AllowedPaths -cnotcontains $_ }).Count) {
         throw 'Unrelated tracked or untracked work is forbidden.'
     }
 }
@@ -512,7 +606,7 @@ function Complete-LocalizationNativeCandidate {
         $staged = @(Get-NativeGitPaths $Scope @('diff', '--cached', '--no-ext-diff', '--no-textconv', '--name-only', '--no-renames', '-z', '--'))
         Assert-NativePathSet $staged $paths
         Assert-NativeGitBlobs $Scope $snapshot $paths -Staged
-        if ((Get-LocalizationNativeSnapshot $Scope).digest -cne $CandidateDigest) { throw 'Candidate changed before commit.' }
+        if ((Get-LocalizationNativeSnapshot $Scope -StagedPaths $paths).digest -cne $CandidateDigest) { throw 'Candidate changed before commit.' }
         $null = Invoke-NativeGit $Scope.root @('commit', '--no-verify', '--no-gpg-sign', '-m', 'Repair scoped localization resources [localization-expert]')
     }
     $record = [ordered]@{

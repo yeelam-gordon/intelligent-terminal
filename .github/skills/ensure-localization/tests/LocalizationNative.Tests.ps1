@@ -4,7 +4,8 @@ Describe 'Bounded native Git finalization with real repositories' {
     BeforeAll {
         . (Join-Path $PSScriptRoot '..\scripts\localization_native.ps1')
         function New-RealNativeCandidate {
-            param([switch]$Noop, [switch]$Detached, [switch]$Normalize, [string]$Controller = 'controller')
+            param([switch]$Noop, [switch]$Detached, [switch]$Normalize, [string]$Controller = 'controller',
+                [switch]$SetupBaseline, [scriptblock]$BeforePrepare)
             $fixture = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
             $script:root = Join-Path $fixture 'repo'
             $script:private = Join-Path $fixture 'protected'
@@ -16,6 +17,10 @@ Describe 'Bounded native Git finalization with real repositories' {
             [IO.File]::WriteAllText((Join-Path $script:root $script:source), "greeting: `"Hello`"`nother: `"Other`"`n")
             [IO.File]::WriteAllText((Join-Path $script:root $script:target), "greeting: `"Bonjour`"`nother: `"Autre`"`n")
             [IO.File]::WriteAllText((Join-Path $script:root 'unrelated.txt'), "original`n")
+            if ($SetupBaseline) {
+                $null = [IO.Directory]::CreateDirectory((Join-Path $script:root '.github'))
+                [IO.File]::WriteAllText((Join-Path $script:root '.github\AGENTS.md'), "PR instructions`n")
+            }
             if ($Normalize) { [IO.File]::WriteAllText((Join-Path $script:root '.gitattributes'), '*.yml text eol=lf') }
             $null = Invoke-NativeGit $script:root @('add', '--all')
             $null = Invoke-NativeGit $script:root @('commit', '-m', 'fixture base')
@@ -26,6 +31,12 @@ Describe 'Bounded native Git finalization with real repositories' {
             $null = Invoke-NativeGit $script:root @('commit', '-m', 'fixture source change')
             $headSha = (Invoke-NativeGit $script:root @('rev-parse', 'HEAD')).Trim()
             if ($Detached) { $null = Invoke-NativeGit $script:root @('checkout', '--detach', $headSha) }
+            if ($SetupBaseline) {
+                [IO.File]::WriteAllText((Join-Path $script:root '.github\AGENTS.md'), "trusted restored instructions`n")
+                Remove-Item -LiteralPath (Join-Path $script:root 'unrelated.txt')
+                [IO.File]::WriteAllText((Join-Path $script:root '.github\setup.yml'), "trusted: setup`n")
+            }
+            if ($BeforePrepare) { & $BeforePrepare }
             $script:scope = New-LocalizationNativeScope $script:root $baseSha $headSha $script:private $Controller
             if (-not $Noop) {
                 $snapshot = Get-LocalizationNativeSnapshot $script:scope
@@ -94,6 +105,92 @@ Describe 'Bounded native Git finalization with real repositories' {
         $result.parentSha | Should -BeNullOrEmpty
         $result.changedPaths.Count | Should -Be 0
         (Get-LocalizationNativeSnapshot $script:scope).finalization.outcome | Should -BeExactly 'noop'
+    }
+
+    It 'preserves exact post-setup tracked modifications, deletion and untracked config without staging them (<Noop>)' -ForEach @(
+        @{ Noop = $false }, @{ Noop = $true }
+    ) {
+        New-RealNativeCandidate -SetupBaseline -Detached -Noop:$Noop
+        $script:scope.nonResourceBaseline.Count | Should -Be 3
+        $script:scope.nonResourceBaseline['unrelated.txt'].kind | Should -BeExactly 'missing'
+        $script:scope.nonResourceBaseline.Contains($script:target) | Should -BeFalse
+        $baseline = Get-NativeBaselineDigest $script:scope.nonResourceBaseline
+        $result = Complete-LocalizationNativeCandidate $script:scope $script:digest
+        $result.outcome | Should -BeExactly $(if ($Noop) { 'noop' } else { 'push' })
+        (Get-NativeBaselineDigest (Get-NativeNonResourceWork $script:scope)) | Should -BeExactly $baseline
+        (Invoke-NativeGit $script:root @('diff', '--cached', '--raw', 'HEAD', '--')) | Should -BeNullOrEmpty
+        (Invoke-NativeGit $script:root @('show', 'HEAD:.github/AGENTS.md')).Trim() | Should -BeExactly 'PR instructions'
+        (Invoke-NativeGit $script:root @('show', 'HEAD:unrelated.txt')).Trim() | Should -BeExactly 'original'
+        (Invoke-NativeGit $script:root @('ls-tree', 'HEAD', '--', '.github/setup.yml')) | Should -BeNullOrEmpty
+        (Get-LocalizationNativeSnapshot $script:scope).finalization.commitSha | Should -BeExactly $result.commitSha
+        (Complete-LocalizationNativeCandidate $script:scope $script:digest).commitSha | Should -BeExactly $result.commitSha
+    }
+
+    It 'rejects changed setup state <Mutation> both before and after finalization (<Finalized>)' -ForEach @(
+        foreach ($finalized in @($false, $true)) {
+            foreach ($mutation in @('modified', 'removed', 'untracked-modified', 'untracked-removed', 'reintroduced', 'new-path',
+                'staged-config', 'staged-resource', 'intent-to-add', 'assume-unchanged', 'skip-worktree', 'resource', 'resource-new', 'type')) {
+                @{ Finalized = $finalized; Mutation = $mutation }
+            }
+        }
+    ) {
+        New-RealNativeCandidate -SetupBaseline
+        if ($Finalized) { $null = Complete-LocalizationNativeCandidate $script:scope $script:digest }
+        switch ($Mutation) {
+            'modified' { [IO.File]::AppendAllText((Join-Path $script:root '.github\AGENTS.md'), 'changed') }
+            'removed' { Remove-Item -LiteralPath (Join-Path $script:root '.github\AGENTS.md') }
+            'untracked-modified' { [IO.File]::AppendAllText((Join-Path $script:root '.github\setup.yml'), 'changed') }
+            'untracked-removed' { Remove-Item -LiteralPath (Join-Path $script:root '.github\setup.yml') }
+            'reintroduced' { [IO.File]::WriteAllText((Join-Path $script:root 'unrelated.txt'), "original`n") }
+            'new-path' { [IO.File]::WriteAllText((Join-Path $script:root '.github\new.yml'), 'new') }
+            'staged-config' { $null = Invoke-NativeGit $script:root @('add', '--', '.github/AGENTS.md') }
+            'intent-to-add' { $null = Invoke-NativeGit $script:root @('add', '-N', '--', '.github/setup.yml') }
+            'staged-resource' {
+                [IO.File]::AppendAllText((Join-Path $script:root $script:target), "# changed`n")
+                $null = Invoke-NativeGit $script:root @('add', '--', $script:target)
+            }
+            'assume-unchanged' { $null = Invoke-NativeGit $script:root @('update-index', '--assume-unchanged', '--', '.github/AGENTS.md') }
+            'skip-worktree' { $null = Invoke-NativeGit $script:root @('update-index', '--skip-worktree', '--', '.github/AGENTS.md') }
+            'resource' { [IO.File]::WriteAllText((Join-Path $script:root $script:source), "greeting: `"Changed`"`n") }
+            'resource-new' { [IO.File]::WriteAllText((Join-Path $script:root 'tools\wta\locales\de-DE.yml'), "greeting: `"Neu`"`n") }
+            'type' {
+                Remove-Item -LiteralPath (Join-Path $script:root '.github\setup.yml')
+                $null = [IO.Directory]::CreateDirectory((Join-Path $script:root '.github\setup.yml'))
+            }
+        }
+        { Get-LocalizationNativeSnapshot $script:scope } | Should -Throw
+        { Complete-LocalizationNativeCandidate $script:scope $script:digest } | Should -Throw
+    }
+
+    It 'fails closed for missing or malformed protected baselines (<Fault>)' -ForEach @(
+        @{ Fault = 'missing' }, @{ Fault = 'digest' }, @{ Fault = 'entry' }, @{ Fault = 'resource' }
+    ) {
+        New-RealNativeCandidate -SetupBaseline
+        switch ($Fault) {
+            'missing' { $script:scope.Remove('nonResourceBaseline') }
+            'digest' { $script:scope.nonResourceBaselineDigest = '0' * 64 }
+            'entry' { $script:scope.nonResourceBaseline['unrelated.txt'].kind = 'invented' }
+            'resource' { $script:scope.nonResourceBaseline[$script:target] = @{ kind = 'missing'; digest = $null; executable = $null } }
+        }
+        { Complete-LocalizationNativeCandidate $script:scope $script:digest } | Should -Throw
+    }
+
+    It 'never exempts a resource changed before Prepare' {
+        { New-RealNativeCandidate -SetupBaseline -BeforePrepare {
+            [IO.File]::WriteAllText((Join-Path $script:root $script:source), "greeting: `"Unauthorized`"`n")
+        } } | Should -Throw '*Read-only resource changed*'
+        $prepared = Get-Content -Raw (Join-Path $script:private 'scope.json') | ConvertFrom-Json -AsHashtable
+        $prepared.nonResourceBaseline.ContainsKey($script:source) | Should -BeFalse
+    }
+
+    It 'rejects pre-Prepare staged or hidden-index setup work (<Fault>)' -ForEach @(
+        @{ Fault = 'staged' }, @{ Fault = 'intent-to-add' }, @{ Fault = 'assume-unchanged' }, @{ Fault = 'skip-worktree' }
+    ) {
+        { New-RealNativeCandidate -SetupBaseline -BeforePrepare {
+            if ($Fault -eq 'staged') { $null = Invoke-NativeGit $script:root @('add', '--', '.github/AGENTS.md') }
+            elseif ($Fault -eq 'intent-to-add') { $null = Invoke-NativeGit $script:root @('add', '-N', '--', '.github/setup.yml') }
+            else { $null = Invoke-NativeGit $script:root @('update-index', "--$Fault", '--', '.github/AGENTS.md') }
+        } } | Should -Throw
     }
 
     It 'dispatches Finalize with only candidateDigest over stdin and exposes finalization through Snapshot' {
@@ -282,11 +379,14 @@ Describe 'Native immutable localization scope and repair' {
             switch ($Arguments[0]) {
                 'symbolic-ref' { return "refs/heads/fixture`n" }
                 'check-ref-format' { return $Arguments[2] }
+                'rev-parse' { return ('b' * 40) + "`n" }
+                'ls-files' { return '' }
                 'ls-tree' {
                     $dictionary = if ($Arguments[3] -eq ('a' * 40)) { $script:old } else { $script:new }
                     return (($dictionary.Keys | Sort-Object) -join "`n") + "`n"
                 }
                 'diff' {
+                    if ($Arguments -contains '--cached' -or $Arguments -contains 'HEAD') { return '' }
                     if ($Arguments -contains '--name-only') { return ($script:changed -join "`n") + "`n" }
                     return "@@ immutable fixture @@`n-greeting: `"Hello`"`n+greeting: `"Hello {0}`"`n"
                 }
