@@ -78,6 +78,7 @@ engine:
     max-retries: 0
     watchdog-timeout: 600
 imports:
+  - shared/review-evidence.md
   - .github/agents/ghaw-pr-security.agent.md
   - shared/ghaw-pr-security-tools.md
 

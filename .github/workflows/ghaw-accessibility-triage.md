@@ -17,6 +17,9 @@ checkout:
   fetch-depth: 0
   fetch:
     - refs/pulls/open/*
+imports:
+  - shared/review-evidence.md
+
 tools:
   bash:
     - 'git diff:*'

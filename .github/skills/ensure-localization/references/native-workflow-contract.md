@@ -1,0 +1,70 @@
+# Hosted localization evidence boundary
+
+The reusable localization skill still supports local/manual callers. The hosted
+`ensure-localization` workflow uses a protected native adapter so the repair
+agent cannot authorize its own checker or independent-review completion.
+
+## Native facts and model judgments
+
+The workflow prepares trusted code, fixed profiles, exact original Git inputs
+and `scope.json` before inference. The agent sees that directory read-only.
+The host-native tool server alone can write checker receipts and apply permitted
+localized key edits. Sources, unrelated keys, control files and stale inputs are
+rejected. Serialized native operations prevent patch/check races.
+
+`localization_native.ps1` derives the checker plan from original English changes,
+all implicated counterparts and final comparable keys. It invokes the existing
+six checker APIs directly. Deleted inputs use separately identified historical
+snapshots; target-only review does not grant repair authority. Empty repair scope
+is explicit `NOT_APPLICABLE`, not invented checker success.
+
+| Record | Producer and binding |
+|---|---|
+| `scope.json`, version1 | Protected preparation; exact base/head, original patch, file hashes, keys and counterparts; `scopeId` binds the descriptor. |
+| `localization.checks`, version1 | Native tool server after real checks; scope, exact candidate snapshot digest, status/exit code and full artifact SHA-256. |
+| Reviewer judgment, version1 | Separately invoked read-only reviewer; exact `scopeId` and `candidateDigest`, status and bounded findings. This is AI-authored application JSON, not a native language-correctness certificate. |
+| `localization.completion`, version1 | Protected driver after actual primary/reviewer processes and native candidate verification; checker artifact identity and reviewer session digest. |
+
+The driver validates the actual checker artifact and rehashes candidate bytes
+before and after independent review. The host checks the same snapshot again,
+requires a fresh PR head and one native publication outcome, and rejects `noop`
+when repairs would otherwise remain unpublished. Human Markdown is copied
+unchanged, including submitted blocked diagnostics, but never parsed to
+authorize execution or approval.
+
+## Transport and runtime
+
+The primary has read/search, scoped native localization tools and queued safe
+outputs, but no generic execution, writing or delegation. The separate reviewer
+has only read/search; it cannot repair, execute, delegate or publish. They use
+fresh profiles/homes and remain inside the same existing AWF proxy, credit cap
+and deadline. Raw source-bearing transcripts are not forwarded into job output.
+
+Native tool summaries are capped at8192 serialized UTF-8 bytes and identify the
+complete native artifact for normal ranged reads. Omitted details, CLI spill
+notices and first pages do not establish complete model input. The common
+`shared/review-evidence.md` contract applies to all six review workflows without
+replacing advisory sampling with exhaustive security coverage.
+
+Only this workflow's new machine-event consumer needs its tested CLI1.0.90 pin.
+Version1 above is the repository's record schema, not a CLI event-schema version.
+The CLI's shipped session-event schema defines tool and assistant events; the
+pinned headless CLI execution also supplies the validated terminal result.
+Neither establishes reasoning quality.
+
+## Producer-compatible proof
+
+For the opt-in released-producer tests, set `LOCALIZATION_TEST_RUNTIME` to the
+verified CLI1.0.90 runtime `index.js` and `LOCALIZATION_TEST_GHAW_WRAPPER` to
+gh-aw-actions v0.87.10's `setup/js/mcp_handler_process.cjs`, then run:
+
+```powershell
+node --test .github/skills/ensure-localization/scripts/localization_driver.test.mjs .github/skills/ensure-localization/scripts/localization_producer.test.mjs
+```
+
+The integration test verifies package/schema/wrapper identity, runs actual Git,
+native PowerShell checks/repairs, the released CLI and independent reviewer
+against a credential-free scripted localhost provider. It checks real tool
+delivery and rejects malformed/unbound judgments. It does not perform model
+inference, GitHub branch publication or hosted-gateway E2E validation.
+Without supplied runtime artifacts the corresponding producer tests skip.

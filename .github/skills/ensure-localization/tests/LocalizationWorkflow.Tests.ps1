@@ -40,24 +40,67 @@ Describe 'Localization workflow contracts' -Tag 'Unit' {
             function Invoke-CompletionGate {
                 param(
                     [object[]]$Items = @(@{ type = 'noop' }),
-                    [string]$Checks = 'PASS',
-                    [string]$Review = 'PASS',
+                    [AllowEmptyString()][string]$Summary = "**Final checks:** PASS`n**Independent review:** PASS",
                     [object[]]$Errors = @(),
-                    [switch]$MissingSummary
+                    [switch]$MissingSummary,
+                    [switch]$Repaired,
+                    [switch]$RetainOnly,
+                    [switch]$MissingCompletion,
+                    [hashtable]$CompletionOverrides = @{},
+                    [hashtable]$SnapshotOverrides = @{},
+                    [int]$SnapshotExitCode = 0
                 )
+                # Unit fixture only: completion is synthetic and Snapshot is the sole
+                # native-producer seam. This does not prove producer or CLI execution.
                 $root = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
                 [IO.Directory]::CreateDirectory((Join-Path $root 'agent')) | Out-Null
+                $state = Join-Path $root 'gh-aw\localization-native\state'
+                [IO.Directory]::CreateDirectory($state) | Out-Null
+                @{ scopeId = 'a' * 64; records = @{ 'fr.yml' = @{ head = 'original' } } } | ConvertTo-Json -Depth 5 |
+                    Set-Content -LiteralPath (Join-Path $state 'scope.json')
+                $completion = @{
+                    version = 1; kind = 'localization.completion'; scopeId = 'a' * 64
+                    candidateDigest = 'b' * 64; reviewerStatus = 'PASS'; reviewerSessionDigest = 'c' * 64
+                }
+                foreach ($key in $CompletionOverrides.Keys) { $completion[$key] = $CompletionOverrides[$key] }
+                if (-not $MissingCompletion) {
+                    $completion | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'localization-completion.json')
+                }
+                $snapshot = @{ scopeId = 'a' * 64; digest = 'b' * 64
+                    files = @{ 'fr.yml' = $(if ($Repaired) { 'repaired' } else { 'original' }) } }
+                foreach ($key in $SnapshotOverrides.Keys) { $snapshot[$key] = $SnapshotOverrides[$key] }
                 @{ items = $Items; errors = $Errors } | ConvertTo-Json -Depth 10 |
                     Set-Content -LiteralPath (Join-Path $root 'agent_output.json')
                 if (-not $MissingSummary) {
-                    "**Final checks:** $Checks`n**Independent review:** $Review" |
-                        Set-Content -LiteralPath (Join-Path $root 'agent/localization-summary.md')
+                    [IO.File]::WriteAllText((Join-Path $state 'summary.md'), $Summary)
                 }
-                $template = Get-Content -LiteralPath (Join-Path $script:workflowRoot 'shared/localization-summary.md') -Raw
+                function pwsh {
+                    param([switch]$NoProfile, [switch]$NonInteractive, [string]$File, [string]$Action, [string]$Config)
+                    if ($Action -cne 'Snapshot' -or
+                        $File -cne (Join-Path $root 'gh-aw/localization-native/localization_native.ps1') -or
+                        $Config -cne (Join-Path $state 'scope.json')) { throw 'Unexpected native producer call in unit fixture.' }
+                    $global:LASTEXITCODE = $SnapshotExitCode
+                    $snapshot | ConvertTo-Json -Compress
+                }
+                $template = Get-Content -LiteralPath (Join-Path $script:workflowRoot 'shared\localization-summary.md') -Raw
                 $match = [regex]::Match($template, '(?s)- name: Require complete localization outcome before publication.*?run: \|\r?\n(?<script>.*?)  - name: Upload agent-authored')
                 if (-not $match.Success) { throw 'Cannot locate the native completion gate.' }
                 $body = ($match.Groups['script'].Value -replace '(?m)^      ', '').Replace('/tmp/gh-aw', $root.Replace('\', '/'))
-                & ([scriptblock]::Create($body))
+                $originalTemp = $env:RUNNER_TEMP
+                $previousExitCode = $global:LASTEXITCODE
+                try {
+                    $env:RUNNER_TEMP = $root
+                    $retention = [regex]::Match($template, '(?s)- name: Retain submitted localization diagnostics.*?run: \|\r?\n(?<script>.*?)  - name: Require complete localization')
+                    if (-not $retention.Success) { throw 'Cannot locate always-run diagnostic retention.' }
+                    $copy = ($retention.Groups['script'].Value -replace '(?m)^      ', '').Replace('/tmp/gh-aw', $root.Replace('\', '/'))
+                    & ([scriptblock]::Create($copy))
+                    if ($RetainOnly) { return [IO.File]::ReadAllText((Join-Path $root 'agent\localization-summary.md')) }
+                    & ([scriptblock]::Create($body))
+                    [IO.File]::ReadAllText((Join-Path $root 'agent\localization-summary.md'))
+                } finally {
+                    $env:RUNNER_TEMP = $originalTemp
+                    $global:LASTEXITCODE = $previousExitCode
+                }
             }
 
             function Invoke-WorkerCancellation {
@@ -134,19 +177,24 @@ run(github, context, { warning: () => {} }).then(() => {
         $repair = Get-Content -LiteralPath $script:repairPath -Raw
         $lock = Get-Content -LiteralPath (Join-Path $script:workflowRoot 'ensure-localization.lock.yml') -Raw
         $repair | Should -Match '\.github/skills/ensure-localization/SKILL\.md'
-        $repair | Should -Match 'Do not create an aggregate checker-report file'
+        $repair | Should -Match 'Do not create your own\s+aggregate checker report'
         $repair | Should -Match 'appropriate native incomplete outcome'
         $repair | Should -Match 'shared/localization-summary\.md'
         $repair | Should -Match 'independent review'
-        $repair | Should -Match 'actual returned `PASS` before requesting any branch write'
-        $repair | Should -Match 'agent_type: "Localization Reviewer"'
-        $repair | Should -Match '## agent: `localization-reviewer`'
+        $repair | Should -Match 'native checker execution and separate read-only reviewer completion'
+        $repair | Should -Match 'localization_driver\.mjs'
+        $repair | Should -Match 'patch_localized_keys'
+        $repair | Should -Match 'Generic shell execution, file mutation and task delegation are intentionally\s+unavailable'
         $repair | Should -Not -Match 'localization-review-gate'
         $repair | Should -Match '(?s)allowed-files:.*src/cascadia/\*\*/Resources/\*\.resw.*tools/wta/locales/\*\.yml'
         $repair | Should -Match 'protected-files: blocked'
         $repair | Should -Match 'fallback-as-pull-request: false'
         $repair | Should -Match 'needs\.agent\.result == ''success'''
-        $lock | Should -Match '(?ms)safe_outputs:.*?permissions:\s+contents:\s+write\s+issues:\s+write\s+pull-requests:\s+read'
+        $permissions = [regex]::Match($lock, '(?ms)^  safe_outputs:.*?^    permissions:\r?\n(?<permissions>(?:^      [^\r\n]+\r?\n)+)').Groups['permissions'].Value
+        $permissions | Should -Match '(?m)^      contents: write$'
+        $permissions | Should -Match '(?m)^      pull-requests: read$'
+        $permissions | Should -Not -Match '(?m)^      issues: write$'
+        @($permissions.Trim() -split '\r?\n').Count | Should -Be 2
     }
 
     It 'retains same-repository dispatch and does not restore fork workers' {
@@ -173,14 +221,14 @@ run(github, context, { warning: () => {} }).then(() => {
     It 'retains deletion-only historical evidence without expanding localized-only scope' {
         $repair = Get-Content -LiteralPath $script:repairPath -Raw
         $repair | Should -Match 'no English-derived scope'
-        $repair | Should -Match 'historical evidence only'
-        $repair | Should -Match 'pre-deletion snapshots'
+        $repair | Should -Match 'deletions with separately identified historical checks'
+        $repair | Should -Match 'no English-derived scope, keep the run\s+read-only'
         $repair | Should -Match 'Localized-only edits or deletions do not independently create'
     }
 
-    It 'accepts only unambiguous successful native outcomes with both required PASS attestations' {
+    It 'accepts only unambiguous successful native outcomes with bound native completion (unit fixture)' {
         { Invoke-CompletionGate } | Should -Not -Throw
-        { Invoke-CompletionGate -Items @(@{ type = 'push_to_pull_request_branch' }) } | Should -Not -Throw
+        { Invoke-CompletionGate -Repaired -Items @(@{ type = 'push_to_pull_request_branch' }) } | Should -Not -Throw
         foreach ($type in @('report_incomplete', 'missing_tool', 'missing_data', 'unknown')) {
             { Invoke-CompletionGate -Items @(@{ type = $type }) } | Should -Throw '*Localization did not complete*'
         }
@@ -190,28 +238,77 @@ run(github, context, { warning: () => {} }).then(() => {
         { Invoke-CompletionGate -Errors @('tool failed') } | Should -Throw '*Localization did not complete*'
     }
 
-    It 'rejects denied or failed checks, unrun reviews, and missing summaries rather than promoting prose to PASS' {
-        foreach ($status in @('BLOCKED', 'FIXABLE', 'INVALID_INPUT', '', 'PASS but not executed')) {
-            { Invoke-CompletionGate -Checks $status } | Should -Throw '*Final checks must explicitly be PASS*'
-            { Invoke-CompletionGate -Review $status } | Should -Throw '*Independent review must explicitly be PASS*'
-        }
-        { Invoke-CompletionGate -MissingSummary } | Should -Throw
+    It 'rejects missing native completion even when the old prose-only gate would accept PASS' {
+        $prose = "**Final checks:** PASS`n**Independent review:** PASS"
+        # Historical authorization predicate copied from the pre-change gate.
+        # This fixture deliberately has no native checks or reviewer execution.
+        {
+            foreach ($field in @('Final checks', 'Independent review')) {
+                $verdicts = [regex]::Matches($prose, "(?m)^\*\*$field`:\*\* (.+?)\r?$")
+                if ($verdicts.Count -ne 1 -or $verdicts[0].Groups[1].Value -cne 'PASS') {
+                    throw "Localization is incomplete: $field must explicitly be PASS, based on actual execution."
+                }
+
+            }
+        } | Should -Not -Throw
+        { Invoke-CompletionGate -Summary $prose -MissingCompletion } | Should -Throw
     }
 
-    It 'executes the documented preflight and fails on unavailable PowerShell cmdlets' {
+    It 'rejects repaired noop and unchanged push without discarding native publication requirements' {
+        { Invoke-CompletionGate -Repaired } | Should -Throw '*repairs cannot complete as noop*'
+        { Invoke-CompletionGate -Items @(@{ type = 'push_to_pull_request_branch' }) } | Should -Throw '*without repairs must use noop*'
+    }
+
+    It 'retains submitted blocked diagnostics before missing completion can reject publication' {
+        $diagnostic = "**Final checks:** BLOCKED`nReviewer could not complete."
+        Invoke-CompletionGate -Summary $diagnostic -MissingCompletion -RetainOnly | Should -BeExactly $diagnostic
+        $template = Get-Content -LiteralPath (Join-Path $script:workflowRoot 'shared\localization-summary.md') -Raw
+        $template | Should -Match '(?s)name: Retain submitted localization diagnostics\s+if: always\(\).*name: Require complete localization'
+    }
+
+    It 'rejects wrong scope, candidate, reviewer state, and failed native snapshot (unit fixture)' {
+        foreach ($overrides in @(
+            @{ scopeId = 'd' * 64 }, @{ version = 2 }, @{ kind = 'invented' },
+            @{ reviewerSessionDigest = '' }, @{ reviewerSessionDigest = 'not-a-digest' }
+        )) {
+            { Invoke-CompletionGate -CompletionOverrides $overrides } | Should -Throw '*did not authorize this exact scope*'
+        }
+        foreach ($status in @('BLOCKED', 'FIXABLE', 'INVALID_INPUT', '', 'PASS but not executed', 'pass')) {
+            { Invoke-CompletionGate -CompletionOverrides @{ reviewerStatus = $status } } | Should -Throw '*did not authorize this exact scope*'
+        }
+        { Invoke-CompletionGate -CompletionOverrides @{ candidateDigest = 'd' * 64 } } | Should -Throw '*Candidate changed*'
+        { Invoke-CompletionGate -SnapshotOverrides @{ scopeId = 'd' * 64 } } | Should -Throw '*Candidate changed*'
+        { Invoke-CompletionGate -SnapshotOverrides @{ digest = 'd' * 64 } } | Should -Throw '*Candidate changed*'
+        { Invoke-CompletionGate -SnapshotExitCode 1 } | Should -Throw '*Native final candidate verification failed*'
+    }
+
+    It 'never uses arbitrary prose or blocked text as authority and preserves it verbatim (unit fixture)' {
+        foreach ($content in @('Arbitrary human explanation', "**Final checks:** BLOCKED`n**Independent review:** PASS", "**Final checks:** PASS`n**Independent review:** PASS")) {
+            { Invoke-CompletionGate -Summary $content -MissingCompletion } | Should -Throw
+            { Invoke-CompletionGate -Summary $content -CompletionOverrides @{ reviewerStatus = 'BLOCKED' } } | Should -Throw
+            Invoke-CompletionGate -Summary $content | Should -BeExactly $content
+        }
+        { Invoke-CompletionGate -MissingSummary } | Should -Throw
+        { Invoke-CompletionGate -Summary '' } | Should -Throw '*non-empty regular Markdown*'
+        { Invoke-CompletionGate -Summary ('x' * (64 * 1024 + 1)) } | Should -Throw '*non-empty regular Markdown*'
+    }
+
+    It 'installs trusted native checker inputs and uses fixed read-only and scoped repair profiles' {
         $repair = Get-Content -LiteralPath $script:repairPath -Raw
-        $match = [regex]::Match($repair, '(?m)^pwsh -NoProfile -NonInteractive -Command ''(?<command>.*)''$')
-        $match.Success | Should -BeTrue
-        $repoRoot = (Resolve-Path (Join-Path $script:workflowRoot '../..')).Path
-        Push-Location $repoRoot
-        try {
-            $output = & pwsh -NoProfile -NonInteractive -Command $match.Groups['command'].Value 2>&1
-            $LASTEXITCODE | Should -Be 0
-            ($output | Out-String) | Should -Match '"check":"Test-ResourceSyntax".*"status":"PASS"'
-            $output = & pwsh -NoProfile -NonInteractive -Command ('$PSModuleAutoLoadingPreference = "None"; ' + $match.Groups['command'].Value) 2>&1
-            $LASTEXITCODE | Should -Not -Be 0
-            ($output | Out-String) | Should -Match 'Get-ChildItem'
-        } finally { Pop-Location }
+        $repair | Should -Match 'git show "\$TRUSTED_SHA:'
+        $repair | Should -Match 'localization_native\.ps1.*localization_check_batch\.ps1.*localization_checks\.ps1'
+        $repair | Should -Match '(?s)pwsh -NoProfile -NonInteractive -File.*?-Action Prepare'
+        $agentRoot = Join-Path $script:workflowRoot '..\agents'
+        $reviewer = Get-Content -LiteralPath (Join-Path $agentRoot 'ghaw-localization-reviewer.agent.md') -Raw
+        $toolBlock = [regex]::Match($reviewer, '(?s)tools:\r?\n(?<tools>.*?)---').Groups['tools'].Value
+        @($toolBlock.Trim() -split '\r?\n' | ForEach-Object { $_.Trim() }) | Should -Be @('- view', '- grep', '- glob')
+        $reviewer | Should -Match 'scopeId, candidateDigest'
+        $primary = Get-Content -LiteralPath (Join-Path $agentRoot 'ghaw-localization-primary.agent.md') -Raw
+        $primary | Should -Match 'mcpscripts/patch_localized_keys'
+        $primary | Should -Not -Match '(?m)^  - (shell|write|task)$'
+        $tools = Get-Content -LiteralPath (Join-Path $script:workflowRoot 'shared\localization-tools.md') -Raw
+        $tools | Should -Match 'native\.invokeLocalizationTool\("Check"\)'
+        $tools | Should -Match 'no model-supplied plan accepted'
     }
 
     It 'cancels only the correlated detached run, including delayed dispatch and completion races' {
