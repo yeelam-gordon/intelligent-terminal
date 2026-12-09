@@ -31,6 +31,9 @@ local resource-only commit before the existing push tool generates transport
 from committed history. Preparation runs after trusted agent-configuration
 restoration, which can deliberately leave non-resource working files different
 from the PR's index. The protected scope binds that exact post-setup baseline.
+Trusted code extraction stays in the early setup steps. Scope preparation is a
+separate late pre-agent step; the compiled agent job places it after base-agent,
+inline-agent and inline-skill restoration and before CLI inference.
 Every snapshot and finalization requires its non-resource paths, types, bytes
 and executable state to remain unchanged; new non-resource work and staged or
 hidden-index work reject. Restored configuration is never staged or committed.
@@ -108,3 +111,11 @@ This fixture requires Git Bash with a private `/tmp` mapping (Windows default
 shared `/tmp` mutation. Run it without concurrent Git Bash/MSYS processes that
 can retain a different temporary-directory mapping. This is local producer
 proof, not a Linux hosted-run claim.
+
+The fixture parses the actual compiled agent steps with Python/PyYAML, validates
+their setup order and executes their unchanged extraction, three restoration and
+scope-preparation bodies in that order. Controller expressions receive explicit
+fixture values; the conditional base restore assumes successful PR checkout.
+It verifies protected code extracted from the immutable trusted Git revision.
+The order regression also rejects moving the actual compiled Prepare step ahead
+of restoration. It does not emulate unrelated runner steps or the hosted job.

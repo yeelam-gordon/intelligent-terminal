@@ -9,6 +9,7 @@ import test from 'node:test';
 import { runCli, runLocalizationDriver, parseTranscript, PRIMARY_TOOLS, READ_TOOLS,
   validateJudgment, verifyCheckedCandidate } from './localization_driver.mjs';
 import { invokeLocalizationTool } from './localization_tools.mjs';
+import { compiledLocalizationSteps, assertLocalizationSetupOrder } from './localization_workflow_fixture.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repository = resolve(here, '..', '..', '..', '..');
@@ -22,6 +23,8 @@ const pins = {
   pushHandler: '9b59060b83de9f1032f8a47fd028d63b619dbb31ec265a014f8ace08facc0f1c',
   saveSetup: 'e97c4a04a1a87f4646adedaaf43feb53d5f0388f7c007d6ddcdd5f79b1aa4c1a',
   restoreSetup: '2db03def920cc82639ce849a5c0297765739a5f37ed1ed9a30156153d629125b',
+  restoreAgents: 'afc82926f00dff1738640ef962b27f2139a5b8c04045d179609aa9678d9e6443',
+  restoreSkills: 'd5a9cf2e5c0a79b907eae5c0b7afeba37f682488a804c5dd9d654cf212398360',
 };
 
 for (const reviewOutcome of ['PASS', 'FIXABLE', 'BLOCKED']) test(`real native checks -> committed push transport -> released reviewer ${reviewOutcome}`, {
@@ -38,7 +41,11 @@ for (const reviewOutcome of ['PASS', 'FIXABLE', 'BLOCKED']) test(`real native ch
   const generated = join(repository, 'Generated Files', 'localization-producer');
   mkdirSync(generated, { recursive: true });
   const directory = mkdtempSync(join(generated, 'chain-'));
-  const root = join(directory, 'candidate'), host = join(directory, 'host'), state = join(host, 'state');
+  const root = join(directory, 'candidate'), host = join(directory, 'host');
+  const native = join(host, 'gh-aw', 'localization-native'), state = join(native, 'state');
+  const compiledYaml = readFileSync(join(repository, '.github/workflows/ensure-localization.lock.yml'), 'utf8');
+  const compiledSteps = compiledLocalizationSteps(compiledYaml);
+  const compiledOrder = assertLocalizationSetupOrder(compiledSteps);
   const branch = `native-proof-${basename(directory)}`;
   mkdirSync(join(root, 'tools', 'wta', 'locales'), { recursive: true });
   mkdirSync(host);
@@ -76,6 +83,17 @@ for (const reviewOutcome of ['PASS', 'FIXABLE', 'BLOCKED']) test(`real native ch
   const setupScript = name => join(actions, '..', 'sh', `${name}_base_github_folders.sh`);
   assert.equal(sha(readFileSync(setupScript('save'))), pins.saveSetup);
   assert.equal(sha(readFileSync(setupScript('restore'))), pins.restoreSetup);
+  const actionsDirectory = join(host, 'gh-aw', 'actions');
+  mkdirSync(actionsDirectory, { recursive: true });
+  for (const [file, digest] of [
+    ['restore_base_github_folders.sh', pins.restoreSetup],
+    ['restore_inline_sub_agents.sh', pins.restoreAgents],
+    ['restore_inline_skills.sh', pins.restoreSkills],
+  ]) {
+    const path = join(actions, '..', 'sh', file);
+    assert.equal(sha(readFileSync(path)), digest);
+    copyFileSync(path, join(actionsDirectory, file));
+  }
   const runSetup = name => {
     const result = spawnSync(bash, ['--noprofile', '--norc', setupScript(name)],
       { cwd: root, env: setupEnv, encoding: 'utf8', timeout: 30000 });
@@ -96,15 +114,54 @@ for (const reviewOutcome of ['PASS', 'FIXABLE', 'BLOCKED']) test(`real native ch
   git('clone', '--quiet', '--bare', root, origin);
   git('remote', 'add', 'origin', origin);
   git('update-ref', `refs/remotes/origin/${branch}`, head);
-  runSetup('restore');
+  const sourceGit = (...args) => {
+    const result = spawnSync('git', args, { cwd: repository, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  const trustedSha = sourceGit('rev-parse', 'HEAD');
+  const bindings = {
+    '${{ github.workflow_sha }}': trustedSha,
+    '${{ github.event.inputs.comparison_base_sha }}': base,
+    '${{ github.event.inputs.expected_head_sha }}': head,
+    '${{ github.event.inputs.head_ref }}': branch,
+  };
+  // Populate real activation-artifact inputs for both always-run inline restores.
+  const inlineRoot = join(setupTmp, 'gh-aw', '.github');
+  mkdirSync(join(inlineRoot, 'agents'), { recursive: true });
+  writeFileSync(join(inlineRoot, 'agents', 'fixture-inline.agent.md'),
+    '---\nname: Fixture Inline\ndescription: Local fixture only\n---\nFollow the supplied bounded task.\n');
+  mkdirSync(join(inlineRoot, 'skills', 'fixture-inline'), { recursive: true });
+  writeFileSync(join(inlineRoot, 'skills', 'fixture-inline', 'SKILL.md'),
+    '---\nname: fixture-inline\ndescription: Local fixture only\n---\nNo extra action.\n');
+  const selected = [compiledOrder.extraction, ...compiledOrder.restores, compiledOrder.preparation]
+    .sort((left, right) => left.index - right.index);
+  for (const { step, index } of selected) {
+    const variables = Object.fromEntries(Object.entries(step.env ?? {}).map(([key, value]) => {
+      if (value.includes('${{')) assert(Object.hasOwn(bindings, value), `Unbound compiled input ${key}`);
+      return [key, bindings[value] ?? value];
+    }));
+    const result = spawnSync(bash, ['--noprofile', '--norc', '-c', step.run], {
+      cwd: root, encoding: 'utf8', timeout: 60000,
+      env: { ...setupEnv, RUNNER_TEMP: host.replaceAll('\\', '/'),
+        GITHUB_ENV: join(host, 'github-env.txt').replaceAll('\\', '/'), ...variables,
+        // The fixture PR has its own tiny history. Expose trusted source objects
+        // for the unchanged early git-show extraction, without a remote fetch.
+        ...(index === compiledOrder.extraction.index ? {
+          GIT_ALTERNATE_OBJECT_DIRECTORIES: sourceGit('rev-parse', '--path-format=absolute', '--git-path', 'objects'),
+        } : {}) },
+    });
+    assert.equal(result.status, 0, `${step.name}: ${result.stderr}`);
+    writeFileSync(join(host, `compiled-step-${index}.txt`), result.stdout);
+  }
+  assert.equal(sha(readFileSync(join(native, 'localization_native.ps1'))),
+    sha(readFileSync(join(here, 'localization_native.ps1'))), 'Extracted immutable native code must equal tested source');
   const restoredStatus = git('status', '--porcelain');
   assert(restoredStatus.includes(setupFile) && restoredStatus.includes('AGENTS.md'));
   assert(restoredStatus.includes(trustedOnly) && restoredStatus.includes('.mcp.json'));
+  assert(existsSync(join(root, '.github/agents/fixture-inline.agent.md')));
+  assert(existsSync(join(root, '.github/skills/fixture-inline/SKILL.md')));
   assert.equal(git('diff', '--cached', '--name-only'), '');
-  const prepared = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-File',
-    join(here, 'localization_native.ps1'), '-Action', 'Prepare', '-Repository', root,
-    '-Base', base, '-Head', head, '-PrivateDirectory', state], { encoding: 'utf8', timeout: 60000 });
-  assert.equal(prepared.status, 0, prepared.stderr);
   const scopePath = join(state, 'scope.json'), scope = load(scopePath);
   assert.equal(scope.baseSha, base); assert.equal(scope.headSha, head);
   assert.deepEqual(scope.pairs[0].keys, ['hello']);
@@ -257,7 +314,7 @@ for (const reviewOutcome of ['PASS', 'FIXABLE', 'BLOCKED']) test(`real native ch
     mcpscripts: serverConfig('mcpscripts'), safeoutputs: serverConfig('safeoutputs'),
   } }));
   Object.assign(env, { LOCALIZATION_NATIVE_CONFIG: scopePath, GH_AW_MCP_CONFIG: configPath,
-    LOCALIZATION_PROFILE_DIR: join(repository, '.github', 'agents'),
+    LOCALIZATION_PROFILE_DIR: join(native, 'profiles'),
     COPILOT_PROVIDER_TYPE: 'openai', COPILOT_PROVIDER_WIRE_API: 'completions',
     COPILOT_PROVIDER_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`,
     COPILOT_MODEL: 'boundary-fixture', COPILOT_AUTO_UPDATE: 'false', DO_NOT_TRACK: '1',
@@ -375,6 +432,9 @@ for (const reviewOutcome of ['PASS', 'FIXABLE', 'BLOCKED']) test(`real native ch
       trustedSetup: { before: setupBefore ?? null, restoredStatus,
         preservedStatus: git('status', '--porcelain'), baseline: scope.nonResourceBaseline,
         laterMutationRejected: true, newPathRejected: true },
+      compiledSetup: { workflowSha256: sha(compiledYaml), trustedSha,
+        executed: selected.map(({ step, index }) => ({ index, name: step.name, run: step.run, env: step.env })),
+        inferenceIndex: compiledOrder.inference.index, checkoutPrSuccessAssumed: true },
       pushBefore: rejectedPush, transport: { patchSha256: sha(readFileSync(patchPath)),
         bundleSha256: sha(readFileSync(bundlePath)), receivedCommit: git('-C', receiver, 'rev-parse', 'FETCH_HEAD') },
       remoteHeadBeforeAndAfter: head, publicationPerformed: false,

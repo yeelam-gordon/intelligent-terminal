@@ -218,13 +218,10 @@ steps:
       cp "$binary" "$RUNNER_TEMP/gh-aw/bin/copilot"
       chmod 755 "$RUNNER_TEMP/gh-aw/bin/copilot"
 
-  - name: Prepare protected localization code and immutable inputs
+  - name: Extract protected localization code
     shell: bash
     env:
       TRUSTED_SHA: ${{ github.workflow_sha }}
-      COMPARISON_BASE_SHA: ${{ github.event.inputs.comparison_base_sha }}
-      EXPECTED_HEAD_SHA: ${{ github.event.inputs.expected_head_sha }}
-      EXPECTED_HEAD_REF: ${{ github.event.inputs.head_ref }}
     run: |
       set -euo pipefail
       [[ "$TRUSTED_SHA" =~ ^[0-9a-f]{40}$ ]]
@@ -237,6 +234,17 @@ steps:
       for phase in primary reviewer; do
         git show "$TRUSTED_SHA:.github/agents/ghaw-localization-$phase.agent.md" > "$native/profiles/ghaw-localization-$phase.agent.md"
       done
+
+pre-agent-steps:
+  - name: Prepare protected localization scope after trusted setup
+    shell: bash
+    env:
+      COMPARISON_BASE_SHA: ${{ github.event.inputs.comparison_base_sha }}
+      EXPECTED_HEAD_SHA: ${{ github.event.inputs.expected_head_sha }}
+      EXPECTED_HEAD_REF: ${{ github.event.inputs.head_ref }}
+    run: |
+      set -euo pipefail
+      native="$RUNNER_TEMP/gh-aw/localization-native"
       pwsh -NoProfile -NonInteractive -File "$native/localization_native.ps1" \
         -Action Prepare -Repository "$GITHUB_WORKSPACE" \
         -Base "$COMPARISON_BASE_SHA" -Head "$EXPECTED_HEAD_SHA" \
