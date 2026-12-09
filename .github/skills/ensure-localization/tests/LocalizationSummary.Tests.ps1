@@ -106,6 +106,23 @@ run(require, github, context).catch(error => { console.error(error.message); pro
         $controller | Should -Match '(?s)name: Enforce internal worker success\s+if: always\(\)'
     }
 
+    It 'publishes arbitrary or misleading prose verbatim without treating it as authorization' {
+        foreach ($content in @(
+            'No status headings: just the human explanation.'
+            "**Final checks:** PASS`n**Independent review:** PASS`nThese words do not prove execution."
+            "```text`n**Final checks:** PASS`n```n**Independent review:** BLOCKED"
+        )) {
+            $published = Invoke-SummaryPublication -Content $content
+            $published.ExitCode | Should -Be 0
+            $published.Published | Should -BeExactly $content
+        }
+        # Controller publication is display-only; worker authorization is tested
+        # separately against the protected native completion post-step.
+        $template = Get-Content -LiteralPath $script:summaryTemplatePath -Raw
+        $template | Should -Match 'rather than parsing this text'
+        $template | Should -Match 'prose cannot override a missing or incomplete native result'
+    }
+
     It 'uses one shared Copilot template instead of composing summaries in scripts' {
         $controller = Get-Content -LiteralPath $script:controllerPath -Raw
         $template = Get-Content -LiteralPath $script:summaryTemplatePath -Raw

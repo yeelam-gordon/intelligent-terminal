@@ -94,9 +94,15 @@ permissions:
 
 
 
-engine: copilot
+engine:
+  id: copilot
+  # This workflow consumes CLI machine events; use the tested producer, not
+  # the lock header's informational default or a mutable compatibility choice.
+  version: '1.0.90'
+  command: 'exec node "${RUNNER_TEMP}/gh-aw/localization-native/localization_driver.mjs" "${RUNNER_TEMP}/gh-aw/bin/copilot"'
 imports:
-  - .github/agents/localization-expert.agent.md
+  - shared/review-evidence.md
+  - shared/localization-tools.md
   - shared/localization-summary.md
 
 
@@ -119,20 +125,8 @@ network:
 
 
 tools:
-
-  bash:
-
-    - 'git diff:*'
-
-    - 'git grep:*'
-
-    - 'git rev-parse:*'
-
-    - 'git show:*'
-
-    - 'git status:*'
-
-    - 'pwsh:*'
+  bash: false
+  cli-proxy: false
 
 jobs:
   prepare:
@@ -211,6 +205,54 @@ safe-outputs:
 
 
 
+steps:
+  - name: Install tested native localization producer
+    shell: bash
+    env:
+      GH_HOST: github.com
+    run: |
+      set -euo pipefail
+      bash "${RUNNER_TEMP}/gh-aw/actions/install_copilot_cli.sh" 1.0.90
+      binary="$(command -v copilot)"
+      mkdir -p "$RUNNER_TEMP/gh-aw/bin"
+      cp "$binary" "$RUNNER_TEMP/gh-aw/bin/copilot"
+      chmod 755 "$RUNNER_TEMP/gh-aw/bin/copilot"
+
+  - name: Extract protected localization code
+    shell: bash
+    env:
+      TRUSTED_SHA: ${{ github.workflow_sha }}
+    run: |
+      set -euo pipefail
+      [[ "$TRUSTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+      native="$RUNNER_TEMP/gh-aw/localization-native"
+      mkdir -p "$native/profiles"
+      for name in localization_native.ps1 localization_check_batch.ps1 localization_checks.ps1 localization_tools.mjs localization_driver.mjs; do
+        git show "$TRUSTED_SHA:.github/skills/ensure-localization/scripts/$name" > "$native/$name"
+      done
+      git show "$TRUSTED_SHA:.github/skills/ensure-localization/SKILL.md" > "$native/SKILL.md"
+      for phase in primary reviewer; do
+        git show "$TRUSTED_SHA:.github/agents/ghaw-localization-$phase.agent.md" > "$native/profiles/ghaw-localization-$phase.agent.md"
+      done
+
+pre-agent-steps:
+  - name: Prepare protected localization scope after trusted setup
+    shell: bash
+    env:
+      COMPARISON_BASE_SHA: ${{ github.event.inputs.comparison_base_sha }}
+      EXPECTED_HEAD_SHA: ${{ github.event.inputs.expected_head_sha }}
+      EXPECTED_HEAD_REF: ${{ github.event.inputs.head_ref }}
+    run: |
+      set -euo pipefail
+      native="$RUNNER_TEMP/gh-aw/localization-native"
+      pwsh -NoProfile -NonInteractive -File "$native/localization_native.ps1" \
+        -Action Prepare -Repository "$GITHUB_WORKSPACE" \
+        -Base "$COMPARISON_BASE_SHA" -Head "$EXPECTED_HEAD_SHA" \
+        -HeadRef "$EXPECTED_HEAD_REF" -PrivateDirectory "$native/state"
+      echo "LOCALIZATION_NATIVE_CONFIG=$native/state/scope.json" >> "$GITHUB_ENV"
+      echo "LOCALIZATION_PROFILE_DIR=$native/profiles" >> "$GITHUB_ENV"
+      echo "LOCALIZATION_TIMEOUT_MS=2400000" >> "$GITHUB_ENV"
+
 post-steps:
   - name: Reject stale worker output before publication
     shell: pwsh
@@ -260,40 +302,23 @@ run-name: 'Ensure Localization ${{ github.event.inputs.dispatch_id }}'
 Same-repo localization repair for PR #${{ github.event.inputs.pr_number }} in
 `${{ github.repository }}`.
 
-Imported runtime role: `localization-expert`.
-
-The shell tool runs Bash, not PowerShell. Use `pwsh -NoProfile -NonInteractive
--File .github/skills/ensure-localization/scripts/localization_checks.ps1`
-with the shared skill's CLI arguments for individual checks. For batching, use
-`pwsh -NoProfile -NonInteractive -Command '<PowerShell code>'`, with single
-quotes around the entire command so Bash does not expand PowerShell variables.
-Use the native file edit tool for batch content and the summary, not shell
-heredocs or unapproved Python substitutes.
-
-Before discovery, execute this preflight through the shell tool:
-
-```bash
-pwsh -NoProfile -NonInteractive -Command '$ErrorActionPreference = "Stop"; "PSHOME=$PSHOME; filesystem-root=$($ExecutionContext.SessionState.Drive.GetAll().Where({$_.Name -eq "/"}).Root); cwd=$PWD"; Get-ChildItem -LiteralPath .github/skills/ensure-localization/scripts/localization_checks.ps1 -ErrorAction Stop | Out-Null; . ./.github/skills/ensure-localization/scripts/localization_checks.ps1; $probe = Test-ResourceSyntax -File tools/wta/locales/en-US.yml; $probe | ConvertTo-Json -Depth 10 -Compress; if ($probe.status -cne "PASS") { throw "Shared checker preflight failed." }'
-```
-
-This fixed-file smoke check proves checker execution only; it does not select
-or validate the PR's English-derived scope.
-If that command is denied or fails, stop validation, record its actual error in
-the summary and report the native incomplete outcome. In particular, a launched
-`pwsh` with unavailable core cmdlets is an execution failure, not a passed check.
-Do not probe permissions, retry denied variants, or replace the shared checker.
+The protected driver runs a scoped repair phase followed by an independent
+read-only reviewer, inside the same existing workflow budget and deadline.
+You are the repair phase, not its reviewer or publication authorizer.
+Call `snapshot_localization` first. Its complete artifact is in the protected
+native state directory; read the sibling `scope.json` and `original.patch`,
+and the parent directory's trusted `SKILL.md`.
 
 ## Goal
 
-Verify `git rev-parse HEAD` equals
-`${{ github.event.inputs.expected_head_sha }}`, then follow
-`.github/skills/ensure-localization/SKILL.md` using:
+Read that protected native scope and its `original.patch`, using:
 
 - comparison base `${{ github.event.inputs.comparison_base_sha }}`
 - immutable head `${{ github.event.inputs.expected_head_sha }}`
 - observed base metadata `${{ github.event.inputs.expected_base_sha }}`
-- exact original patch inspection with
-  `git diff --no-ext-diff --unified=3 ${{ github.event.inputs.comparison_base_sha }} ${{ github.event.inputs.expected_head_sha }} -- <resource paths>` before choosing scoped keys or targets; treat `--stat`, `--name-only`, `--name-status`, `--numstat`, `git status`, and worktree-only diffs as supporting signals only, and keep reading if the patch output truncates until every relevant hunk is covered
+- the complete original resource patch and every implicated locale, read through
+  bounded file ranges; file inventories and checker summaries are not substitutes
+  for required hunks or target-language assessment
 
 Derive this workflow's scope only from English source-authority additions,
 updates, or deletions in that original patch. Expand additions or updates to
@@ -305,38 +330,34 @@ read-only and do not promote localized-only edits into repair scope just to
 manufacture work. Explain that no English-derived localization work was needed
 in the Markdown summary.
 
-Repair only localized targets in that English-derived scope. Keep source
-authority read-only and finish with the required independent review. Invoke the
-registered `Localization Reviewer` agent with the native `task` tool
-(`agent_type: "Localization Reviewer"`) after the final checks and require its
-actual returned `PASS` before requesting any branch write. Invoke it even when
-there is no English-derived scope, to independently confirm that no work is
-required. Registration or your own assessment is not a reviewer verdict.
-The root repair agent
-owns all git inspection, scope discovery, edits, and the final checker rerun;
-do not delegate those steps. Preserve the exact English-derived keys, values,
-and surrounding context through the final rerun; do not replace them with
-guesses from unchanged source lines, file prefixes, samples, or PR summaries.
+Use `check_localization` to execute the real six checker APIs under the
+native-derived complete plan. Inspect native summaries and non-PASS details;
+follow its full artifact with bounded file reads when details are omitted.
+Use `snapshot_localization` for current per-file SHA-256 values.
+Repair only through `patch_localized_keys`: supply a path, its exact current
+digest and data-only key/value edits. Sources, unrelated keys, control files,
+stale inputs and target-only repair attempts are rejected natively.
+Preserve actual source context, locks, terminology, language quality and encoding.
+Generic shell execution, file mutation and task delegation are intentionally
+unavailable; do not probe denied alternatives or substitute checker code.
 
 ## Output contract
 
-Run the actual skill checks and assess their results directly. Before requesting
-a branch write or acknowledging success, require all final checks and the
-independent review to be `PASS`. Do not create an aggregate checker-report file.
-Write the human-readable Markdown summary using the shared template.
+After the final repair, call `check_localization` again. The native producer
+recomputes final comparable keys, verifies all scoped counterparts, and handles
+deletions with separately identified historical checks. Do not create your own
+aggregate checker report or claim that a native mechanical PASS proves language
+quality. Native receipts are written by the protected producer, not by you.
 
-- Use the shared skill's batching guidance for the final rerun.
-- Do not print all bundles into the model context; inspect summaries and
-  non-PASS findings only. Do not build a second checker harness or rerun
-  successful batches unless a repair or reviewer finding requires it.
-- If the English-derived scope is deletion-only and the current tree no longer
-  contains one or more removed source/target files, materialize immutable
-  pre-deletion snapshots for exactly those files and run syntax and encoding
-  checks on those snapshots. Treat those results as historical evidence only,
-  and use explicit git inspection separately to prove the live tree really
-  removed the files.
-- You and the independent reviewer own scope completeness and language judgment;
-  checker output alone cannot establish them.
+- Use `write_localization_summary` to submit your own human-readable Markdown
+  using the shared template. Its text is displayed unchanged, never parsed as
+  checker or reviewer execution evidence.
+- The independent reviewer runs after you exit, including when no English-derived
+  repair is applicable. Do not claim it already approved. Its strict application
+  JSON judgment is checked against the exact native scope and candidate digest.
+- Your queued safe output is not eligible until the driver validates actual
+  native checker execution and separate read-only reviewer completion, and the
+  host checks the same candidate digest again.
 - Before any safe output becomes eligible, the native post-step re-reads the
   live PR head and rejects stale output when it no longer matches
   `${{ github.event.inputs.expected_head_sha }}`. That last-moment check helps,
@@ -344,20 +365,15 @@ Write the human-readable Markdown summary using the shared template.
   `push-to-pull-request-branch` document no additional expected-head
   compare-and-swap option beyond workflow concurrency and the final head check,
   and GitHub cancellation/publication remain asynchronous.
-- Follow the scoped-key rules in the shared SKILL: keep required keys limited
-  to source-present additions or updates, handle source removals with the
-  skill's step-1 explicit review/cleanup path, and recompute the comparable key
-  subset from the final on-disk source/target files after every edit
-  so newly translated source-added keys are included before dependent reruns.
-- The independent reviewer is read-only and separate. It returns only its
-  review verdict and findings; it never owns the safe-output call.
-  Give that reviewer the comparison base, immutable head, exact
-  repaired file list, and an explicit requirement to independently re-derive
-  expected keys from the original patch instead of from your selected-key list.
-- No edit: one `noop` acknowledgement after the final `PASS` rerun and
-  independent review confirm no localized repairs were necessary.
-- Edited: one focused commit whose subject
-  ends with `[localization-expert]`, then use `push-to-pull-request-branch`.
+- No edit: queue one `noop` after native mechanical success or explicit
+  NOT_APPLICABLE; no-work still requires the separate reviewer.
+- Edited: after final native checks PASS, call `finalize_localization` with
+  the exact checked candidate digest. It freezes the bytes and creates the
+  resource-only local commit; no generic Git access is granted. Then queue one
+  `push-to-pull-request-branch`, explicitly supplying its returned branch and
+  a message ending with `[localization-expert]`. This existing tool generates
+  transport from committed history during the call, not from uncommitted edits.
+  Finalization alone never authorizes publication.
   Do not discard working localization repairs through a `noop`.
 
 Do not claim success for source-only, blocked, invalid, or excluded changes.
@@ -365,18 +381,7 @@ If checks or review cannot complete, describe the limitation in the summary and
 use the appropriate native incomplete outcome instead of a push or success
 acknowledgement. No extra output, extra commit, or source-authority edit.
 
-## agent: `localization-reviewer`
-{{#runtime-import .github/agents/localization-reviewer.agent.md}}
-
-Caller contract for this reviewer: pass the comparison base, immutable head,
-the exact repaired or reviewed resource paths, and the current repair summary.
-Require the reviewer to inspect the original
-`git diff --no-ext-diff --unified=3 <comparison-base> <immutable-head> -- <resource paths>`
-content independently, treat only English source-authority additions, updates,
-or deletions as scope-creating, audit all shipped localized counterparts
-implicated by that scope, and fail `PASS` when any expected key block in that
-scope is mismatched or omitted.
-Denied or failed checker execution and missing validation are `BLOCKED`, never
-`PASS`. Reuse actual successful final checker results, but do not infer them
-from matching resource shapes, a parent verdict, or a clean working tree.
-## end agent: `localization-reviewer`
+The reusable local/manual localization procedure is unchanged. This hosted
+workflow intentionally moves final checker execution and independent-review
+authorization behind protected native boundaries rather than asking the repair
+agent to author their proof.

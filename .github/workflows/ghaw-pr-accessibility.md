@@ -45,6 +45,7 @@ timeout-minutes: 15
 max-ai-credits: 500
 max-daily-ai-credits: 100000
 imports:
+  - shared/review-evidence.md
   - .github/agents/pr-accessibility.agent.md
 
 env:

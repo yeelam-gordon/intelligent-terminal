@@ -26,6 +26,7 @@ engine:
     max-retries: 0
 
 imports:
+  - shared/review-evidence.md
   - .github/agents/architecture-design-reviewer.agent.md
 skills:
   - .github/skills/architecture-design-review
