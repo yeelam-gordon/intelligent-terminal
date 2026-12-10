@@ -7,6 +7,8 @@
     <TerminalUpdateCargoProfile Condition="'$(Configuration)'=='Debug'">debug</TerminalUpdateCargoProfile>
     <TerminalUpdateCargoProfile Condition="'$(Configuration)'!='Debug'">release</TerminalUpdateCargoProfile>
     <TerminalUpdateCargoFlag Condition="'$(Configuration)'!='Debug'">--release</TerminalUpdateCargoFlag>
+    <TerminalUpdateCargoLockFlag Condition="'$(WindowsTerminalOfficialBuild)'=='true'">--frozen</TerminalUpdateCargoLockFlag>
+    <TerminalUpdateCargoLockFlag Condition="'$(WindowsTerminalOfficialBuild)'!='true'">--locked</TerminalUpdateCargoLockFlag>
     <TerminalUpdateTargetDir>$(OpenConsoleDir)Generated Files\TerminalUpdate\cargo</TerminalUpdateTargetDir>
     <TerminalUpdateOutput>$(TerminalUpdateTargetDir)\$(TerminalUpdateRustTarget)\$(TerminalUpdateCargoProfile)\</TerminalUpdateOutput>
   </PropertyGroup>
@@ -27,6 +29,6 @@
     <Error Condition="'$(TerminalUpdateRustTarget)'==''" Text="Unsupported updater platform: $(Platform)" />
     <Exec WorkingDirectory="$(MSBuildThisFileDirectory)"
           EnvironmentVariables="CARGO_TARGET_DIR=$(TerminalUpdateTargetDir);RUSTFLAGS=$(RUSTFLAGS) -C target-feature=+crt-static"
-          Command="cargo build --locked --target $(TerminalUpdateRustTarget) --manifest-path Cargo.toml $(TerminalUpdateCargoFlag)" />
+          Command="cargo build $(TerminalUpdateCargoLockFlag) --target $(TerminalUpdateRustTarget) --manifest-path Cargo.toml $(TerminalUpdateCargoFlag)" />
   </Target>
 </Project>
