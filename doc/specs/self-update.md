@@ -61,8 +61,8 @@ insufficient: the copied EXE must independently pass trusted Authenticode.
 
 | Installation | Behavior |
 |---|---|
-| Stable official identity, no App Installer association, non-Store origin | GitHub stable MSIX self-update, only to the same identity/publisher and a strictly newer version. |
-| Store origin | Keep Store servicing; do not silently substitute GitHub deployment. The existing Store/About update route remains available. |
+| Stable official identity, no App Installer association, supported signed origin | Explicit opt-in installation of the official GitHub stable MSIX bundle, only to the same identity/publisher and a strictly newer compatible version. |
+| Store origin | Same-family manual update is allowed only with a trusted Microsoft Store-signed bundle (Store EKU required). Do not alter Store registration, license, policy or automatic servicing. |
 | Associated `.appinstaller` | Keep that association and existing update mechanism; do not replace its feed with GitHub. |
 | Dev, Preview, Canary, loose/development registration, unpackaged, unknown origin/identity | Do not offer a stable GitHub install. Do not downgrade, change family, or guess an EXE. |
 
@@ -72,10 +72,21 @@ and
 [`GetAppInstallerInfo`](https://learn.microsoft.com/en-us/uwp/api/windows.applicationmodel.package.getappinstallerinfo),
 not the presence of files or
 [`SignatureKind`](https://learn.microsoft.com/en-us/uwp/api/windows.applicationmodel.package.signaturekind)
-as a claim about acquisition. The exact origin reported for a Store-signed
-GitHub sideload is not established by source research. If Windows reports Store,
-preserve Store behavior conservatively. This may limit the GitHub offer on such
-installs; record this compatibility limit rather than claiming verified coverage.
+as a claim about acquisition. Read-only inspection of the actual GitHub bundle
+returned a valid timestamped Microsoft signature, issuer Microsoft Marketplace
+CA G 026, with Code Signing and Microsoft Store (`1.3.6.1.4.1.311.76.3.1`) EKUs.
+Excluding all Store-origin packages could therefore exclude the requested users.
+The [documented update model](https://learn.microsoft.com/en-us/windows/msix/app-package-updates)
+uses the same family (name + publisher), requires newer versions by default,
+and retains OS servicing of Store apps after manual deployment. This design
+performs a manual same-family update, not a feed/channel conversion.
+
+The exact origin reported for a Store-signed GitHub sideload and continued Store
+servicing have not been runtime-tested here. Windows Sandbox is unavailable, and
+installing the actual family on the host would risk the regular installation.
+Keep that proof limitation explicit. A valid Store EKU is artifact provenance,
+not proof of original acquisition or a license/policy override. Unknown,
+unsigned and developer origins remain excluded.
 
 ## Research: PowerToys is a reference, not the architecture
 
@@ -131,11 +142,14 @@ while sessions continue. The notice exposes a non-interactive preparing state.
 Dismissal during preparation must prevent its late completion from reopening
 the notice or asking to close sessions.
 
-After preparation succeeds, show **Install update?** explaining that all windows
-and their running sessions will close, and asking the user to save work.
+After preparation succeeds, show **Install update?** explaining that this installs
+the official GitHub release, all windows and their running sessions will close,
+and the user should save work.
 **Cancel** is the default. Escape, cancellation, dialog failure, window disposal,
 helper startup failure, and trust failures leave sessions running. Retry remains
-possible unless the user dismissed the notice. This confirmation is required
+possible unless the user dismissed the notice. A preparation/startup error is
+visible localized feedback saying sessions were not closed, not a silent failure.
+This confirmation is required
 even if the ordinary `confirmOnClose` setting is disabled.
 
 Only after explicit confirmation and a successful external-helper ready
@@ -160,6 +174,10 @@ flowchart LR
     Helper --> OS
 ```
 
+The native owner is one process-lifetime shared UI session. It owns the ABI
+session, presentation state and observer notifications; windows hold weak UI
+subscriptions, not independent checking/dismissal lifetimes.
+
 Use a small independent Cargo crate, not WTA: the update must not initialize ACP,
 agent pools, hooks, terminals, settings writers, or the coordinator. Produce an
 `rlib` for shared/tested policy, a `cdylib` for the native ABI, and a standalone
@@ -183,7 +201,8 @@ and package identities are not configurable through the ABI.
 The pure Rust core represents versions as four bounded numeric components;
 selects exactly one stable official bundle; rejects draft/prerelease releases,
 missing/ambiguous assets, stale versions, arbitrary hosts/repos and identity
-mismatches. Query the official latest release during checking and revalidate
+mismatches, including applicable payload architecture and OS `MinVersion` before
+shutdown. Query the official latest release during checking and revalidate
 selection before preparation. GitHub hashes/HTTPS are transport evidence, not a
 replacement for trusted signatures.
 
@@ -210,8 +229,9 @@ Before any copied-updater launch or installer invocation:
    policy, and the expected Microsoft publisher. Do not trust a subject string
    alone, silently accept revocation errors, or import certificates.
 3. Check helper product identity as well as signer; check bundle manifest name,
-   publisher, version, and applicable payload against the selected release and
-   installed family through Windows Appx packaging APIs.
+   publisher, version, and applicable payload/OS against the selected release and
+   installed family through Windows Appx packaging APIs. Store-origin updates
+   additionally require the validated signer's Microsoft Store EKU.
 4. Keep file/path guards alive through helper creation and deployment reading
    the bundle. Recheck in the external helper using its inherited handles.
    A closed validation handle followed by reopening a pathname is not sufficient.
@@ -223,7 +243,9 @@ The copy validates its inputs and signals ready before the native app can quit.
 It deploys only after **both commit and actual parent exit**, within a bounded
 wait; parent death without commitment, cancellation, invalid handles, timeout or
 handshake failure means no installation. A committed session's destructor must
-not accidentally cancel the accepted update during normal CRT shutdown.
+not accidentally cancel the accepted update during shutdown. The existing
+WindowEmperor path can terminate the process without CRT teardown: correctness
+must depend on explicit commitment and kernel handles, never destructor execution.
 
 Invoke the downloaded bundle using
 [`PackageManager.AddPackageAsync`](https://learn.microsoft.com/en-us/uwp/api/windows.management.deployment.packagemanager.addpackageasync)
@@ -274,13 +296,13 @@ refactor results. Do not describe a test added after working code as TDD.
 
 | ID | Test-first boundary and decisive oracle |
 |---|---|
-| U1 | Eligibility matrix: supported stable sideload only; Store/AppInstaller/dev/preview/unpackaged/unknown never converted. |
-| U2 | Strict numeric versions and stable asset selection; malformed, old/equal, ambiguous, wrong architecture/product/repo rejected. |
+| U1 | Eligibility matrix: same stable family only; Store origin additionally requires Store-signed bundle; AppInstaller/dev/preview/unpackaged/unknown never converted. |
+| U2 | Strict numeric versions and stable asset selection; malformed, old/equal, ambiguous, wrong architecture/product/repo or unsupported OS minimum rejected. |
 | U3 | Process-wide notice state: late check/download cannot undo dismissal; new window/layout does not reset it; only one preparation. |
 | U4 | Preparation failures never call quit, commit or deployment; cancel/default dialog leaves sessions alone. |
 | U5 | Both artifact trust calls required before start; trusted but wrong signer/product, unsigned, modified/truncated artifacts rejected. |
 | U6 | Real Windows adapter negative controls: file replacement, write, rename and ancestor redirection attempts fail or are detected. |
-| U7 | Real isolated child orchestration: commit alone does not deploy; exit alone does not deploy; both do; cancel/timeout/failed ready never deploy. |
+| U7 | Real isolated child orchestration: commit alone does not deploy; abrupt exit alone does not deploy; commit plus normal or abrupt exit does; cancel/timeout/failed ready never deploy. |
 | U8 | Deployment seam receives exactly the selected bundle, same family, no removal/force flags; failures are not reported as success. |
 | U9 | C ABI buffer/version/ownership/error/cancel behavior; external EXE has no installed-payload DLL dependency. |
 | U10 | Fresh XAML/native/package build; isolated sidebar consent/dismissal/keyboard/theme/RTL evidence; no regular package replaced. |
