@@ -263,6 +263,16 @@ Use a restricted inherited-handle list, not named globally discoverable control
 files or PID polling. Pass the exact parent process synchronization handle,
 read-only artifact/path guards, and commit/cancel/ready control handles.
 The copy validates its inputs and signals ready before the native app can quit.
+Readiness also requires that the external process has **no package identity**
+(`GetCurrentPackageFullName` returns `APPMODEL_ERROR_NO_PACKAGE`), so it cannot
+keep the installed package in use. An external executable path alone does not
+establish that property. The launcher must account for the packaged parent's
+desktop-app runtime policy; the documented
+[`PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY`](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute)
+distinguishes policies affecting the created process from policies affecting its
+descendants. Fail before shutdown if the copy still has package identity.
+Do not pass installed-payload source handles into the helper: retain only the
+external artifacts and their path guards after checking/copying the source.
 It deploys only after **both commit and actual parent exit**, within a bounded
 wait; parent death without commitment, cancellation, invalid handles, timeout or
 handshake failure means no installation. A committed session's destructor must
