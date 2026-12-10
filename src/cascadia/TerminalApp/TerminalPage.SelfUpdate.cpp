@@ -240,7 +240,7 @@ namespace winrt::TerminalApp::implementation
             message.Text(RS_(L"SelfUpdateConfirmMessage"));
             message.TextWrapping(TextWrapping::Wrap);
             confirmation.Content(message);
-            confirmation.PrimaryButtonText(RS_(L"AboutDialog_InstallUpdateButton.Content"));
+            confirmation.PrimaryButtonText(RS_(L"AboutDialog_InstallUpdateButton/Content"));
             confirmation.CloseButtonText(RS_(L"ConfirmCloseDialog_Cancel"));
             confirmation.DefaultButton(ContentDialogButton::Close);
             const auto result = co_await presenter.ShowDialog(confirmation);
@@ -284,7 +284,7 @@ namespace winrt::TerminalApp::implementation
                         ContentDialog error;
                         error.Title(box_value(RS_(L"NoticeError")));
                         error.Content(box_value(RS_(L"SelfUpdateFailed")));
-                        error.CloseButtonText(RS_(L"AboutDialog.CloseButtonText"));
+                        error.CloseButtonText(RS_(L"AboutDialog/CloseButtonText"));
                         co_await presenter.ShowDialog(error);
                     }
                 }
