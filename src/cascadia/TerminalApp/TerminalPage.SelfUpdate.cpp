@@ -8,9 +8,8 @@
 #include "../inc/TerminalUpdateClient.h"
 
 using namespace winrt;
-using namespace Windows::Foundation;
-using namespace Windows::UI::Xaml;
-using namespace Windows::UI::Xaml::Controls;
+using namespace winrt::Windows::UI::Xaml;
+using namespace winrt::Windows::UI::Xaml::Controls;
 
 namespace
 {
@@ -21,7 +20,7 @@ namespace
         std::mutex mutex;
         std::shared_ptr<::TerminalApp::SelfUpdate::Client> client;
         std::wstring version;
-        winrt::event<EventHandler<IInspectable>> changed;
+        winrt::event<winrt::Windows::Foundation::EventHandler<winrt::Windows::Foundation::IInspectable>> changed;
 
         void Notify() noexcept
         {
