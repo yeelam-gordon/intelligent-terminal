@@ -194,7 +194,9 @@ namespace winrt::TerminalApp::implementation
         std::shared_ptr<::TerminalApp::SelfUpdate::Client> client;
         {
             std::lock_guard lock{ session.mutex };
-            client = session.client;
+            // A Rust context is one workflow. Consume it so cancellation or
+            // failure cannot leave a terminal context cached for the next click.
+            client = std::move(session.client);
         }
         auto cancel = wil::scope_exit([&] {
             if (client && !committed)
@@ -207,7 +209,17 @@ namespace winrt::TerminalApp::implementation
         try
         {
             co_await winrt::resume_background();
-            THROW_HR_IF(E_UNEXPECTED, !client);
+            if (!client)
+            {
+                client = std::make_shared<::TerminalApp::SelfUpdate::Client>();
+                auto version = client->Check();
+                THROW_HR_IF(E_UNEXPECTED, !version);
+                {
+                    std::lock_guard lock{ session.mutex };
+                    session.version = std::move(*version);
+                }
+                session.Notify();
+            }
             client->Prepare();
             co_await wil::resume_foreground(dispatcher);
             const auto page = weak.get();

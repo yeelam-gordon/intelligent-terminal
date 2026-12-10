@@ -1,0 +1,84 @@
+# Intelligent Terminal updater
+
+The [self-update specification](../../doc/specs/self-update.md) defines consent,
+channel and trust policy. This crate is independent of WTA. It produces the
+installed `terminal_update.dll` C ABI and the standalone `TerminalUpdater.exe`.
+Native code only adapts the ABI to the existing UI and normal quit path.
+
+The packaging project imports `TerminalUpdate.targets`; both Rust artifacts
+are in the explicit ESRP constituent signing list. The copied helper must have
+its own trusted Microsoft Authenticode signature and matching product resource.
+An unsigned developer build intentionally cannot prepare a production update.
+Package signing alone does not sign the embedded executable.
+
+## Build and isolated tests
+
+Run from the repository root, using an installed Windows SDK/MSVC toolchain:
+
+```powershell
+$env:CARGO_TARGET_DIR = "$PWD\Generated Files\TerminalUpdate\cargo"
+$env:RUSTFLAGS = "-C target-feature=+crt-static"
+cargo build --locked --release --target x86_64-pc-windows-msvc --manifest-path installer\updater\Cargo.toml
+cargo test --locked --target x86_64-pc-windows-msvc --manifest-path installer\updater\Cargo.toml
+```
+
+Tests create files only under the repository's `Generated Files`. They exercise
+real Windows trust rejection, file/ancestor locks and junction rejection, real
+Appx readers with generated **never-installed** packages, and isolated exact-handle
+parent/helper processes including abrupt exits. Deployment is replaced only at
+the test seam; tests never update a real app or import certificates. The generic
+trust controls use signed Windows SDK SignTool and a trusted, differently signed
+Git executable (`ITU_WRONG_SIGNER` can specify that test fixture's path).
+
+For the separately downloaded official v0.3.3301 bundle:
+
+```powershell
+$env:ITU_OFFICIAL_BUNDLE = "<absolute path to the official msixbundle>"
+cargo test --locked --target x86_64-pc-windows-msvc --manifest-path installer\updater\Cargo.toml --test windows_requirements u2_u5_official -- --ignored
+```
+
+This verifies trusted Store-signing and actual payload identity, not installation.
+Its wrapper version is `3000.3.3301.0`, independently of payload `0.3.3301.0`.
+Run the bundle fixture test on `i686-pc-windows-msvc` too when validating a
+32-bit updater on 64-bit Windows: payload selection must use the native OS
+architecture, not the helper's emulated architecture.
+
+After building the cdylib, its actual exported ABI and context ownership can
+also be exercised without checking releases or preparing an update:
+
+```powershell
+$env:ITU_TEST_LIBRARY = "$env:CARGO_TARGET_DIR\x86_64-pc-windows-msvc\release\terminal_update.dll"
+cargo test --locked --target x86_64-pc-windows-msvc --manifest-path installer\updater\Cargo.toml --test abi_library -- --ignored
+```
+
+Use the matching target/path to repeat on x86.
+
+## Handoff and limits
+
+`start` verifies readiness synchronously; `commit` is separate and must occur
+only after the final quit acceptance. Destruction cancels uncommitted work, but
+commit survives abrupt parent exit without relying on CRT destruction.
+Each context is one workflow: recreate/check a new client for an explicit retry
+after cancellation or failure; do not reuse a cancelled context.
+Only exact synchronization/file/directory handles are explicitly inherited.
+The helper proves it has **no package identity** before ready, and inherits no
+installed-payload file handles. Original-source digest binding and independent
+copied-helper trust are both required.
+
+Normal package deployment uses `DeploymentOptions::None`; another process,
+missing dependency, Windows policy, or license can still prevent installation.
+No uninstall, downgrade/force flag, feed change, certificate installation,
+process-name termination or automatic relaunch is used. Outcome diagnostics
+remain in the unique package-private cache staging directory. Completed
+attempts are cleaned best-effort on a later preparation.
+
+Jobs that allow breakaway are escaped when needed. A restrictive host-owned job
+may remain inherited; exact-parent-exit survival is tested, but the updater
+cannot override an external job owner's later decision to terminate that job.
+Actual packaged-parent breakaway, signed-helper launch and continued Store
+servicing need isolated signed-release validation; unit tests do not establish
+those servicing guarantees.
+
+ARM64 cross-builds also require the MSVC ARM64 toolset/CRT, not just the Rust
+target. The CI dependency-prefetch step includes this crate before the native
+package build so its locked dependencies are available in offline build phases.

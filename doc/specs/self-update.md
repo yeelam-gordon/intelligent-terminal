@@ -200,6 +200,10 @@ flowchart LR
 The native owner is one process-lifetime shared UI session. It owns the ABI
 session, presentation state and observer notifications; windows hold weak UI
 subscriptions, not independent checking/dismissal lifetimes.
+Each Rust context is one workflow: the first preparation consumes the checked
+context; cancellation/failure discards it. A retry creates and checks a new
+context rather than reusing a terminal cancelled context. The process-wide
+notice policy still permits only one attempt at a time.
 
 Use a small independent Cargo crate, not WTA: the update must not initialize ACP,
 agent pools, hooks, terminals, settings writers, or the coordinator. Produce an
