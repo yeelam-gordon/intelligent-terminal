@@ -170,6 +170,21 @@ success. Other processes holding the package may prevent deployment; never use
 
 ## Layers and interfaces
 
+### Before
+
+```mermaid
+flowchart LR
+    About["Native About dialog (availability check only)"] --> Existing["Windows Store / App Installer availability"]
+    User["User outside the app"] --> Browser["GitHub release download"]
+    Browser --> Bundle["MSIX bundle"] --> Installer["Windows package installer"]
+```
+
+There is no existing GitHub self-update owner or external handoff. The About
+dialog's install action is commented out; its availability check is not an
+installer. This proposal leaves that ordinary check intact.
+
+### After
+
 ```mermaid
 flowchart LR
     UI["Existing native sidebar / ContentDialog / normal quit"]
