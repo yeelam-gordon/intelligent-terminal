@@ -4,6 +4,7 @@
 pub mod deployment;
 pub mod engine;
 pub mod ffi;
+pub mod isolation;
 mod network;
 pub mod package;
 pub mod policy;

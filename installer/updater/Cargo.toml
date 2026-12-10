@@ -21,7 +21,7 @@ windows = { version = "0.62", features = [
     "ApplicationModel", "Foundation", "Foundation_Collections",
     "Management_Deployment", "Storage", "Storage_Search",
     "Win32_Foundation", "Win32_Networking_WinHttp",
-    "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_WinTrust",
+    "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Security_WinTrust",
     "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip",
     "Win32_System_SystemInformation",
     "Win32_System_WindowsProgramming",

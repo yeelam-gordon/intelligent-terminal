@@ -32,6 +32,12 @@ use windows::{
 
 pub const HELPER_PRODUCT: &str = "Intelligent Terminal Updater";
 
+// DWORD64 process-creation mitigation fields from the Windows SDK winbase.h.
+const IMAGE_LOAD_PREFER_SYSTEM32_ALWAYS_ON: u64 = 1 << 60;
+const BLOCK_NON_MICROSOFT_BINARIES_ALWAYS_ON: u64 = 1 << 44;
+const IMAGE_LOAD_NO_REMOTE_ALWAYS_ON: u64 = 1 << 52;
+const IMAGE_LOAD_NO_LOW_LABEL_ALWAYS_ON: u64 = 1 << 56;
+
 pub fn spawn_with_handles(
     application: &std::path::Path,
     arguments: &str,
@@ -238,12 +244,12 @@ impl Platform for WindowsPlatform {
         // SAFETY: CoCreateGuid returns a new GUID without retained pointers.
         let id = unsafe { CoCreateGuid().map_err(|e| e.to_string())? };
         let directory = root.join(format!("{id:?}"));
-        fs::create_dir(&directory).map_err(|e| e.to_string())?;
         let mut cleanup = CacheCleanup {
             directory: directory.clone(),
-            armed: true,
+            armed: false,
         };
-        let directory_guards = pin_ancestors(&directory)?;
+        let directory_guards = crate::isolation::create_private_directory(&directory)?;
+        cleanup.armed = true;
         let helper_path = directory.join("TerminalUpdater.exe");
         let bundle_path = directory.join("update.msixbundle");
         let package = windows::ApplicationModel::Package::Current().map_err(|e| e.to_string())?;
@@ -397,6 +403,7 @@ fn duplicate(source: HANDLE, keep: &mut Vec<OwnedHandle>) -> Result<usize> {
 struct Attributes {
     storage: Vec<usize>,
     policy: Box<u32>,
+    mitigations: Box<u64>,
     list: LPPROC_THREAD_ATTRIBUTE_LIST,
 }
 impl Attributes {
@@ -404,16 +411,34 @@ impl Attributes {
         // SAFETY: buffers are aligned, sized by Windows, and retained through CreateProcess.
         unsafe {
             let mut size = 0;
-            let _ = InitializeProcThreadAttributeList(None, 2, None, &mut size);
+            let _ = InitializeProcThreadAttributeList(None, 3, None, &mut size);
             let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
             let list = LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr() as _);
-            InitializeProcThreadAttributeList(Some(list), 2, None, &mut size)
+            InitializeProcThreadAttributeList(Some(list), 3, None, &mut size)
                 .map_err(|e| e.to_string())?;
             let attributes = Self {
                 storage,
                 policy: Box::new(PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_ENABLE_PROCESS_TREE),
+                // Creation-time image policy precedes all imported DLLs/main:
+                // PREFER_SYSTEM32, Microsoft-only DLLs, no remote/low-label images.
+                mitigations: Box::new(
+                    IMAGE_LOAD_PREFER_SYSTEM32_ALWAYS_ON
+                        | BLOCK_NON_MICROSOFT_BINARIES_ALWAYS_ON
+                        | IMAGE_LOAD_NO_REMOTE_ALWAYS_ON
+                        | IMAGE_LOAD_NO_LOW_LABEL_ALWAYS_ON,
+                ),
                 list,
             };
+            UpdateProcThreadAttribute(
+                list,
+                0,
+                PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY as usize,
+                Some(&*attributes.mitigations as *const _ as _),
+                size_of::<u64>(),
+                None,
+                None,
+            )
+            .map_err(|e| e.to_string())?;
             UpdateProcThreadAttribute(
                 list,
                 0,
