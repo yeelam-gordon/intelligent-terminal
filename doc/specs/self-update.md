@@ -248,6 +248,14 @@ before copying; the unpackaged external copy must not guess another package.
 Create a fresh unique staging directory, reject reparse points, and pin relevant
 path ancestors without delete sharing so path-based consumers cannot be redirected.
 
+At directory creation, establish a protected DACL granting access to the current
+token's user and SYSTEM, together with an inheritable no-write-up mandatory
+label matching that token's integrity level; verify the opened directory's
+descriptor before writing artifacts. Helper process-creation attributes apply
+Microsoft-signed-only image loading, prefer System32, and reject remote or
+low-integrity images before imports execute. These controls are token-relative;
+they do not establish that an elevated packaged-parent launch has been tested.
+
 Before any copied-updater launch or installer invocation:
 
 1. Open the **actual copied EXE** and downloaded bundle for read, denying
