@@ -33,6 +33,14 @@ is `v0.3.3301` (published 2026-12-01), containing
 templates, **not an EXE installer**. The multi-architecture MSIX bundle is the
 installer for this channel; Windows chooses its applicable architecture.
 
+Read-only inspection of that downloaded, signature-verified bundle established
+an important distinction: its **bundle wrapper version is `3000.3.3301.0`**,
+while all three application payload identities are **`0.3.3301.0`** (x64, x86,
+arm64), requiring Windows.Desktop `10.0.19041.0`. Release selection and downgrade
+checks compare the installed application with the applicable **payload** version,
+not the wrapper's independent version. Do not reject the real installer merely
+because wrapper and application versions differ.
+
 The stable [manifest](../../src/cascadia/CascadiaPackage/Package.appxmanifest)
 uses name `Microsoft.IntelligentTerminal` and Microsoft Corporation's publisher.
 The [Dev manifest](../../src/cascadia/CascadiaPackage/Package-Dev.appxmanifest)
@@ -229,7 +237,7 @@ Before any copied-updater launch or installer invocation:
    policy, and the expected Microsoft publisher. Do not trust a subject string
    alone, silently accept revocation errors, or import certificates.
 3. Check helper product identity as well as signer; check bundle manifest name,
-   publisher, version, and applicable payload/OS against the selected release and
+   publisher and applicable payload version/OS against the selected release and
    installed family through Windows Appx packaging APIs. Store-origin updates
    additionally require the validated signer's Microsoft Store EKU.
 4. Keep file/path guards alive through helper creation and deployment reading
@@ -297,7 +305,7 @@ refactor results. Do not describe a test added after working code as TDD.
 | ID | Test-first boundary and decisive oracle |
 |---|---|
 | U1 | Eligibility matrix: same stable family only; Store origin additionally requires Store-signed bundle; AppInstaller/dev/preview/unpackaged/unknown never converted. |
-| U2 | Strict numeric versions and stable asset selection; malformed, old/equal, ambiguous, wrong architecture/product/repo or unsupported OS minimum rejected. |
+| U2 | Strict numeric versions and stable asset selection; real differing wrapper/payload version accepted; malformed, old/equal, ambiguous, wrong architecture/product/repo or unsupported OS minimum rejected. |
 | U3 | Process-wide notice state: late check/download cannot undo dismissal; new window/layout does not reset it; only one preparation. |
 | U4 | Preparation failures never call quit, commit or deployment; cancel/default dialog leaves sessions alone. |
 | U5 | Both artifact trust calls required before start; trusted but wrong signer/product, unsigned, modified/truncated artifacts rejected. |
