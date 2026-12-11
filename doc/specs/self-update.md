@@ -62,8 +62,9 @@ Reuse Windows in-place package deployment, not either legacy installer script.
 The existing [release build](../../build/pipelines/templates-v2/job-build-project.yml)
 unpacks the package, signs constituents, then repacks it.
 [The constituent signing list](../../build/config/esrp.build.batch.terminal_constituents.json)
-must include the Rust DLL **and standalone EXE**. Package signing alone is
-insufficient: the copied EXE must independently pass trusted Authenticode.
+must include the Rust DLL **and standalone EXE**. Local helper trust is relative
+to the installed caller as specified below; package signing does not substitute
+for validating an embedded signature when one is present.
 
 ### Channel policy
 
@@ -260,10 +261,38 @@ Before any copied-updater launch or installer invocation:
 
 1. Open the **actual copied EXE** and downloaded bundle for read, denying
    write/delete sharing. Use these held handles for trust/identity checks.
-2. Require successful Windows trusted Authenticode validation, code-signing
-   policy, and the expected Microsoft publisher. Do not trust a subject string
-   alone, silently accept revocation errors, or import certificates.
-3. Check helper product identity as well as signer; check bundle manifest name,
+2. Keep **local helper trust separate from downloaded installer trust**:
+   * Derive the caller's signature state from the actual running process image,
+     opened and identity-locked, never a setting or command-line assertion.
+     States are genuinely unsigned, valid trusted code-signing signature, or
+     invalid/untrusted/error. Invalid states always fail closed.
+   * For a signed caller, require the bundled source and copied helper to have
+     valid signatures from the **same leaf signing certificate**, compared by
+     SHA-256 of DER, not publisher text or a hardcoded Microsoft signer.
+     Different signing certificates (including certificate rotation) require a
+     coherently signed caller/helper build; do not silently widen this rule.
+   * For a genuinely unsigned caller, permit its own bundled unsigned helper
+     or a valid-signed bundled helper. Invalid/untrusted helper signatures are
+     never treated as unsigned. Product-name resources alone confer no trust.
+   * An unsigned classification requires both the Windows no-signature result
+     and an independently well-formed PE with no certificate table and no
+     installed catalog signature. Malformed certificate tables, unsupported
+     catalog-only signatures, revocation/network/provider errors and bad digests
+     must not fall through to unsigned.
+   * Preserve source-root/file identity, exact copied SHA-256, locked staging,
+     reparse rejection and creation-time isolation. Revalidate the caller before
+     launch. Before Ready, the external helper derives caller trust again from
+     its **exact inherited parent process handle** and checks its own locked
+     executing image; no serialized `unsigned=true` permission is accepted.
+     Drop all installed-image validation handles before Ready so servicing
+     cannot be blocked by those handles.
+   * The **downloaded release bundle still requires** successful Windows trusted
+     Authenticode, code-signing policy and the expected Microsoft publisher
+     (plus Store EKU for Store origin). An unsigned local caller does not relax
+     this, permit an arbitrary Internet installer, or change channel eligibility.
+     Never trust a subject string alone, swallow revocation errors or import
+     certificates.
+3. Check helper product identity as well as the relative signer rule; check bundle manifest name,
    publisher and applicable payload version/OS against the selected release and
    installed family through Windows Appx packaging APIs. Store-origin updates
    additionally require the validated signer's Microsoft Store EKU.
@@ -345,7 +374,7 @@ refactor results. Do not describe a test added after working code as TDD.
 | U2 | Strict numeric versions and stable asset selection; real differing wrapper/payload version accepted; malformed, old/equal, ambiguous, wrong architecture/product/repo or unsupported OS minimum rejected. |
 | U3 | Process-wide notice state: late check/download cannot undo dismissal; new window/layout does not reset it; only one preparation. |
 | U4 | Preparation failures never call quit, commit or deployment; cancel/default dialog leaves sessions alone. |
-| U5 | Both artifact trust calls required before start; trusted but wrong signer/product, unsigned, modified/truncated artifacts rejected. |
+| U5 | Both artifact trust calls required before start. Local helper matrix: signed/matching succeeds, signed/different or unsigned fails; unsigned caller/own unsigned or valid-signed helper succeeds; invalid/untrusted caller or helper always fails. Product/source-root/digest/replacement controls remain required. Downloaded unsigned/wrong-signer/product/modified/truncated bundles remain rejected. |
 | U6 | Real Windows adapter negative controls: file replacement, write, rename and ancestor redirection attempts fail or are detected. |
 | U7 | Real isolated child orchestration: commit alone does not deploy; abrupt exit alone does not deploy; commit plus normal or abrupt exit does; cancel/timeout/failed ready never deploy. |
 | U8 | Deployment seam receives exactly the selected bundle, same family, no removal/force flags; failures are not reported as success. |
@@ -357,7 +386,9 @@ Test adapters may use isolated memory certificate stores/custom chain engines,
 but production must use Windows trust; never add a production bypass flag or
 globally trust a fixture certificate. Use the genuine downloaded official bundle
 as an additional positive trust/identity control if available. A locally unsigned
-helper must fail closed; an official signed helper/full update is release-bound
+helper is accepted only for its genuinely unsigned installed caller under the
+same production policy, not by a test bypass. A signed caller still requires a
+valid matching helper signer. Full update is additionally bound to installer trust,
 acceptance, not something a fake can certify.
 
 Run Rust tests with the explicit Windows target; direct all build/test artifacts
