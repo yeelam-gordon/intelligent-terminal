@@ -3,9 +3,13 @@
 
 use crate::{
     engine::{Artifact, Platform},
+    helper_trust::Signature,
     network, package,
     policy::{self, Installation, Origin, Update, Version},
-    windows_adapter::{pin_ancestors, verify_signature, wait_for_shutdown, wide, LockedArtifact},
+    windows_adapter::{
+        pin_ancestors, signature_status, verify_helper, verify_signature, wait_for_shutdown, wide,
+        LockedArtifact,
+    },
     Result,
 };
 use serde::{Deserialize, Serialize};
@@ -165,6 +169,7 @@ struct Staged {
     helper: LockedArtifact,
     bundle: LockedArtifact,
     source_digest: [u8; 32],
+    caller_signature: Signature,
     store: bool,
     parent_full_name: String,
     control: Option<Control>,
@@ -265,9 +270,13 @@ impl Platform for WindowsPlatform {
                 .map_err(|e| e.to_string())?
                 .to_string(),
         );
-        let source_digest = {
+        let (source_digest, caller_signature) = {
             // These source/installed-payload guards are deliberately NOT retained or inherited.
             let source = LockedArtifact::open(&source_root.join("TerminalUpdater.exe"))?;
+            // SAFETY: pseudo-handle is valid for this live process; no ownership transfer.
+            let caller_signature =
+                unsafe { process_signature(GetCurrentProcess(), &parent_full_name)? };
+            verify_helper(&source, caller_signature)?;
             if source.file.metadata().map_err(|e| e.to_string())?.len() > 16 * 1024 * 1024 {
                 return Err("installed updater exceeds size limit".into());
             }
@@ -281,7 +290,7 @@ impl Platform for WindowsPlatform {
                 .map_err(|e| e.to_string())?;
             std::io::copy(&mut reader, &mut target).map_err(|e| e.to_string())?;
             target.sync_all().map_err(|e| e.to_string())?;
-            expected
+            (expected, caller_signature)
         };
         let helper = LockedArtifact::open(&helper_path)?;
         if digest(&helper.file)? != source_digest {
@@ -308,6 +317,7 @@ impl Platform for WindowsPlatform {
             helper,
             bundle,
             source_digest,
+            caller_signature,
             store: installed.origin == Origin::Store,
             parent_full_name,
             control: None,
@@ -324,7 +334,7 @@ impl Platform for WindowsPlatform {
     fn verify(&mut self, artifact: Artifact, update: &Update) -> Result<()> {
         let stage = self.staged.as_ref().ok_or("not staged")?;
         match artifact {
-            Artifact::Helper => verify_signature(&stage.helper, Some(HELPER_PRODUCT), false),
+            Artifact::Helper => verify_helper(&stage.helper, stage.caller_signature),
             Artifact::Bundle => {
                 verify_signature(&stage.bundle, None, stage.store)?;
                 package::verify_bundle(&stage.bundle, update.version)
@@ -491,6 +501,10 @@ impl Staged {
                 )
                 .map_err(|e| e.to_string())?,
             );
+            if process_signature(raw(&parent), &self.parent_full_name)? != self.caller_signature {
+                return Err("caller trust changed during preparation".into());
+            }
+            verify_helper(&self.helper, self.caller_signature)?;
             let mut data = Handoff {
                 protocol: 1,
                 helper_path: self.helper.path.clone(),
@@ -564,6 +578,53 @@ fn process_package_name(parent: HANDLE) -> Result<String> {
             .ok()
             .map_err(|e| e.to_string())?;
         String::from_utf16(&text[..count.saturating_sub(1) as usize]).map_err(|e| e.to_string())
+    }
+}
+
+/// Read trust from the exact process image in its OS-resolved package root.
+/// All installed-payload locks are dropped on return, before Ready/shutdown.
+pub fn process_signature(parent: HANDLE, full_name: &str) -> Result<Signature> {
+    // SAFETY: parent is a retained query-capable handle; bounded owned buffers
+    // remain live through synchronous Windows queries.
+    unsafe {
+        if process_package_name(parent)? != full_name {
+            return Err("caller package identity changed".into());
+        }
+        let mut path = vec![0u16; 32768];
+        let mut count = path.len() as u32;
+        QueryFullProcessImageNameW(
+            parent,
+            PROCESS_NAME_WIN32,
+            PWSTR(path.as_mut_ptr()),
+            &mut count,
+        )
+        .map_err(|e| e.to_string())?;
+        let image =
+            PathBuf::from(String::from_utf16(&path[..count as usize]).map_err(|e| e.to_string())?);
+        let name = wide(full_name);
+        let mut length = 0;
+        if GetPackagePathByFullName(PCWSTR(name.as_ptr()), &mut length, None)
+            != ERROR_INSUFFICIENT_BUFFER
+            || length == 0
+            || length > 32768
+        {
+            return Err("caller package location unavailable".into());
+        }
+        let mut root = vec![0u16; length as usize];
+        GetPackagePathByFullName(
+            PCWSTR(name.as_ptr()),
+            &mut length,
+            Some(PWSTR(root.as_mut_ptr())),
+        )
+        .ok()
+        .map_err(|e| e.to_string())?;
+        let root = PathBuf::from(
+            String::from_utf16(&root[..length.saturating_sub(1) as usize])
+                .map_err(|e| e.to_string())?,
+        );
+        let caller = LockedArtifact::open(&image)?;
+        caller.check_other_path(&root.join(image.file_name().ok_or("caller has no filename")?))?;
+        signature_status(&caller)
     }
 }
 
@@ -660,7 +721,11 @@ fn helper_run() -> Result<()> {
     if helper.path.parent() != bundle.path.parent() || digest(&helper.file)? != data.source_digest {
         return Err("handoff artifact binding failed".into());
     }
-    verify_signature(&helper, Some(HELPER_PRODUCT), false)?;
+    // Re-derive authority; the descriptor cannot assert unsigned-caller permission.
+    verify_helper(
+        &helper,
+        process_signature(raw(&parent), &data.parent_full_name)?,
+    )?;
     verify_signature(&bundle, None, data.store)?;
     package::verify_bundle(&bundle, Version(data.version))?;
     // SAFETY: ready is a distinct inherited event retained until helper exit.

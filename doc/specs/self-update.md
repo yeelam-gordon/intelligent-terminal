@@ -388,8 +388,30 @@ globally trust a fixture certificate. Use the genuine downloaded official bundle
 as an additional positive trust/identity control if available. A locally unsigned
 helper is accepted only for its genuinely unsigned installed caller under the
 same production policy, not by a test bypass. A signed caller still requires a
-valid matching helper signer. Full update is additionally bound to installer trust,
-acceptance, not something a fake can certify.
+valid matching helper signer. Full update is additionally bound to installer
+trust, family/channel eligibility and actual servicing acceptance, not something
+a fake can certify.
+
+### Legitimate isolated full-flow proof
+
+The existing private TestHost/Dev worktree identities are deliberately ineligible
+for the stable feed. They can prove UI interaction and unsigned local helper
+trust, but replacing their manifests with the stable identity or accepting the
+stable installer for a private family is not an update test.
+
+The production-exact route is an approved normally installed stable-family
+candidate baseline in a disposable Windows VM/profile, strictly below the
+genuine latest release, with no AppInstaller association and eligible origin.
+Then use the unmodified official feed/bundle and actual consent, Ready, commit,
+parent exit and in-place servicing. Package signing/distribution authorization
+and that disposable environment remain prerequisites, independently of embedded
+caller/helper signing. Do not deploy this baseline over the regular installation.
+
+A separate private-channel equivalent would need a deliberately nonshipping
+identity/feed profile and two legitimately signed versions of the same private
+package, consistently enforced by both parent and helper. None exists today;
+do not silently introduce such a profile or weaken production trust to create
+an apparent positive. Component orchestration is not full package servicing.
 
 Run Rust tests with the explicit Windows target; direct all build/test artifacts
 to the owned worktree's `Generated Files`. Run formatting and requirement-shaped

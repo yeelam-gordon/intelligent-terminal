@@ -1,10 +1,15 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use crate::Result;
+use crate::{
+    helper_trust::{self, Signature},
+    Result,
+};
+use sha2::{Digest, Sha256};
 use std::{
     ffi::OsStr,
     fs::{File, OpenOptions},
+    io::{Read, Seek, SeekFrom},
     mem::{size_of, zeroed},
     os::windows::{
         ffi::OsStrExt,
@@ -177,6 +182,219 @@ pub fn verify_signature(
         }
     }
     artifact.check_path()
+}
+
+/// Local installed-helper policy. This does not authorize downloaded installers.
+pub fn verify_helper(artifact: &LockedArtifact, caller: Signature) -> Result<()> {
+    helper_trust::authorize(caller, signature_status(artifact)?)?;
+    if version_string(&artifact.path, "ProductName")? != crate::process::HELPER_PRODUCT
+        || version_string(&artifact.path, "OriginalFilename")? != "TerminalUpdater.exe"
+    {
+        return Err("unexpected updater product identity".into());
+    }
+    artifact.check_path()
+}
+
+pub fn signature_status(artifact: &LockedArtifact) -> Result<Signature> {
+    artifact.check_path()?;
+    let path = wide(&artifact.path);
+    // SAFETY: all buffers and the locked file live until trust state is closed.
+    let result = unsafe {
+        let mut file = WINTRUST_FILE_INFO {
+            cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
+            pcwszFilePath: PCWSTR(path.as_ptr()),
+            hFile: HANDLE(artifact.file.as_raw_handle()),
+            ..zeroed()
+        };
+        let mut data = WINTRUST_DATA {
+            cbStruct: size_of::<WINTRUST_DATA>() as u32,
+            dwUIChoice: WTD_UI_NONE,
+            fdwRevocationChecks: WTD_REVOKE_WHOLECHAIN,
+            dwUnionChoice: WTD_CHOICE_FILE,
+            Anonymous: WINTRUST_DATA_0 { pFile: &mut file },
+            dwStateAction: WTD_STATEACTION_VERIFY,
+            dwProvFlags: WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
+            ..zeroed()
+        };
+        let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        let status = WinVerifyTrust(HWND::default(), &mut action, &mut data as *mut _ as _);
+        let result = if status == 0 {
+            local_signer(&data).map(Signature::Valid)
+        } else if status as u32 == 0x800b0100 {
+            genuinely_unsigned(&artifact.file).map(|_| Signature::Unsigned)
+        } else {
+            Err(format!(
+                "local Authenticode trust failed: 0x{:08x}",
+                status as u32
+            ))
+        };
+        data.dwStateAction = WTD_STATEACTION_CLOSE;
+        WinVerifyTrust(HWND::default(), &mut action, &mut data as *mut _ as _);
+        result
+    };
+    artifact.check_path()?;
+    result
+}
+
+unsafe fn local_signer(data: &WINTRUST_DATA) -> Result<[u8; 32]> {
+    // SAFETY: the successful WinTrust state owns the provider/certificate buffers.
+    unsafe {
+        let provider = WTHelperProvDataFromStateData(data.hWVTStateData);
+        if provider.is_null() {
+            return Err("no local trust provider".into());
+        }
+        let signer = WTHelperGetProvSignerFromChain(provider, 0, false, 0);
+        if signer.is_null() || (*signer).csCertChain == 0 || (*signer).pasCertChain.is_null() {
+            return Err("no local signer chain".into());
+        }
+        let certificate = (*(*signer).pasCertChain).pCert;
+        if certificate.is_null()
+            || (*certificate).pbCertEncoded.is_null()
+            || (*certificate).cbCertEncoded == 0
+            || (*certificate).cbCertEncoded > 1024 * 1024
+        {
+            return Err("no local signer certificate".into());
+        }
+        let mut size = 0;
+        CertGetEnhancedKeyUsage(certificate, 0, None, &mut size).map_err(|e| e.to_string())?;
+        let mut storage = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
+        let usage = storage.as_mut_ptr() as *mut CTL_USAGE;
+        CertGetEnhancedKeyUsage(certificate, 0, Some(usage), &mut size)
+            .map_err(|e| e.to_string())?;
+        if (*usage).cUsageIdentifier == 0 || (*usage).rgpszUsageIdentifier.is_null() {
+            return Err("local signer lacks code-signing EKU".into());
+        }
+        let oids = std::slice::from_raw_parts(
+            (*usage).rgpszUsageIdentifier,
+            (*usage).cUsageIdentifier as usize,
+        );
+        if !oids.iter().any(|o| {
+            !o.is_null() && std::ffi::CStr::from_ptr(o.0 as _).to_bytes() == b"1.3.6.1.5.5.7.3.3"
+        }) {
+            return Err("local signer lacks code-signing EKU".into());
+        }
+        Ok(Sha256::digest(std::slice::from_raw_parts(
+            (*certificate).pbCertEncoded,
+            (*certificate).cbCertEncoded as usize,
+        ))
+        .into())
+    }
+}
+
+fn genuinely_unsigned(file: &File) -> Result<()> {
+    let mut reader = file.try_clone().map_err(|e| e.to_string())?;
+    let length = reader.metadata().map_err(|e| e.to_string())?.len();
+    let mut read = |offset: u64, count: usize| -> Result<Vec<u8>> {
+        if offset
+            .checked_add(count as u64)
+            .is_none_or(|end| end > length)
+        {
+            return Err("truncated executable is not unsigned".into());
+        }
+        let mut data = vec![0; count];
+        reader
+            .seek(SeekFrom::Start(offset))
+            .map_err(|e| e.to_string())?;
+        reader.read_exact(&mut data).map_err(|e| e.to_string())?;
+        Ok(data)
+    };
+    let dos = read(0, 64)?;
+    if &dos[..2] != b"MZ" {
+        return Err("invalid executable".into());
+    }
+    let offset = u32::from_le_bytes(dos[60..64].try_into().map_err(|_| "PE offset")?) as u64;
+    let header = read(offset, 24)?;
+    if offset < 64 || &header[..4] != b"PE\0\0" {
+        return Err("invalid PE header".into());
+    }
+    let sections = u16::from_le_bytes([header[6], header[7]]) as usize;
+    let optional_size = u16::from_le_bytes([header[20], header[21]]) as usize;
+    if !(1..=96).contains(&sections) || !(96..=4096).contains(&optional_size) {
+        return Err("invalid PE layout".into());
+    }
+    let optional = read(offset + 24, optional_size)?;
+    let directories = match u16::from_le_bytes([optional[0], optional[1]]) {
+        0x10b => 96,
+        0x20b => 112,
+        _ => return Err("unsupported PE image".into()),
+    };
+    if optional.len() < directories + 40
+        || u32::from_le_bytes(
+            optional[directories - 4..directories]
+                .try_into()
+                .map_err(|_| "PE directories")?,
+        ) < 5
+    {
+        return Err("missing PE directory metadata".into());
+    }
+    if optional[directories + 32..directories + 40]
+        .iter()
+        .any(|b| *b != 0)
+    {
+        return Err("present or malformed signature is not unsigned".into());
+    }
+    let table = read(offset + 24 + optional_size as u64, sections * 40)?;
+    for section in table.chunks_exact(40) {
+        let size = u32::from_le_bytes(section[16..20].try_into().map_err(|_| "PE section")?) as u64;
+        let start =
+            u32::from_le_bytes(section[20..24].try_into().map_err(|_| "PE section")?) as u64;
+        if start.checked_add(size).is_none_or(|end| end > length) {
+            return Err("truncated PE section is not unsigned".into());
+        }
+    }
+    no_catalog_signature(file)
+}
+
+fn no_catalog_signature(file: &File) -> Result<()> {
+    use windows::Win32::{
+        Foundation::{GetLastError, SetLastError, ERROR_NOT_FOUND, WIN32_ERROR},
+        Security::Cryptography::Catalog::*,
+    };
+    // SAFETY: catalog contexts and hash buffers are live for each synchronous query.
+    unsafe {
+        for algorithm in [w!("SHA256"), w!("SHA1")] {
+            let mut context = 0;
+            CryptCATAdminAcquireContext2(&mut context, None, algorithm, None, None)
+                .map_err(|e| e.to_string())?;
+            let result = (|| -> Result<()> {
+                let mut size = 0;
+                CryptCATAdminCalcHashFromFileHandle2(
+                    context,
+                    HANDLE(file.as_raw_handle()),
+                    &mut size,
+                    None,
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+                if size == 0 || size > 128 {
+                    return Err("invalid catalog hash length".into());
+                }
+                let mut hash = vec![0u8; size as usize];
+                CryptCATAdminCalcHashFromFileHandle2(
+                    context,
+                    HANDLE(file.as_raw_handle()),
+                    &mut size,
+                    Some(hash.as_mut_ptr()),
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+                SetLastError(WIN32_ERROR(0));
+                let catalog = CryptCATAdminEnumCatalogFromHash(context, &hash, None, None);
+                let error = GetLastError();
+                if catalog != 0 {
+                    let _ = CryptCATAdminReleaseCatalogContext(context, catalog, 0);
+                    return Err("catalog signature cannot be treated as unsigned".into());
+                }
+                if error.0 != 0 && error != ERROR_NOT_FOUND {
+                    return Err(format!("catalog lookup failed: {}", error.0));
+                }
+                Ok(())
+            })();
+            let _ = CryptCATAdminReleaseContext(context, 0);
+            result?;
+        }
+    }
+    Ok(())
 }
 
 unsafe fn signer_policy(data: &WINTRUST_DATA, store: bool) -> Result<()> {
