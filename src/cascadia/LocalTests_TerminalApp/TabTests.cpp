@@ -13764,11 +13764,15 @@ namespace TerminalAppLocalTests
         using State = winrt::Microsoft::Terminal::TerminalConnection::ConnectionState;
         for (const bool verticalLayout : { false, true })
         {
+            Log::Comment(verticalLayout ? L"Close into unread MRU owner: vertical tabs." : L"Close into unread MRU owner: horizontal tabs.");
             Grid host{ nullptr };
             TestOnUIThread([&]() { host = Grid{}; });
             const auto background = winrt::make_self<TestConnection>(Utils::CreateGuid(), State::Connected);
+            const auto otherBackground = winrt::make_self<TestConnection>(Utils::CreateGuid(), State::Connected);
             const auto foreground = winrt::make_self<TestConnection>(Utils::CreateGuid(), State::Connected);
             auto page = _commonSetup(*background, host, std::nullopt, verticalLayout);
+            const auto session = verticalLayout ? "close-vertical-session" : "close-horizontal-session";
+            const auto paneId = winrt::to_string(::Microsoft::Console::Utils::GuidToPlainString(background->SessionId()));
             winrt::com_ptr<winrt::TerminalApp::implementation::Tab> replacement;
             winrt::com_ptr<winrt::TerminalApp::implementation::Tab> closing;
             winrt::Microsoft::Terminal::Control::TermControl control{ nullptr };
@@ -13781,10 +13785,21 @@ namespace TerminalAppLocalTests
                     page = nullptr;
                 }));
             });
-            const auto foregroundInitialized = std::make_shared<::details::Event>();
+            const auto otherInitialized = std::make_shared<::details::Event>();
             TestOnUIThread([&]() {
                 replacement = page->_GetFocusedTabImpl();
                 control = replacement->GetActiveTerminalControl();
+                const auto pane = page->_MakeTerminalPane(NewTerminalArgs{}, nullptr, *otherBackground);
+                pane->GetTerminalControl().Initialized([otherInitialized](auto&&, auto&&) { otherInitialized->Set(); });
+                const auto other = page->_CreateNewTabFromPane(pane);
+                VERIFY_IS_NOT_NULL(other);
+                page->_GetTabImpl(other)->SuppressAgentPrewarm();
+                page->UpdateLayout();
+            });
+            VERIFY_ARE_EQUAL(static_cast<DWORD>(WAIT_OBJECT_0), WaitForSingleObject(otherInitialized->m_handle, 10000));
+
+            const auto foregroundInitialized = std::make_shared<::details::Event>();
+            TestOnUIThread([&]() {
                 const auto pane = page->_MakeTerminalPane(NewTerminalArgs{}, nullptr, *foreground);
                 pane->GetTerminalControl().Initialized([foregroundInitialized](auto&&, auto&&) { foregroundInitialized->Set(); });
                 const auto other = page->_CreateNewTabFromPane(pane);
@@ -13799,22 +13814,39 @@ namespace TerminalAppLocalTests
 
             const std::u16string completed{ u"\x1b]7501;state=done\x1b\\\x1b]7501;state=idle\x1b\\" };
             TestOnUIThread([&]() {
+                page->_SelectTab(0);
+                page->_SelectTab(2);
+                VERIFY_IS_TRUE(page->_GetFocusedTabImpl() == closing);
+                VERIFY_IS_TRUE(page->_mruTabs.GetAt(1) == *replacement);
+                VERIFY_IS_TRUE(page->_ApplyAgentSessionStatusDelta(session, paneId, "copilot", 1000, "Working"));
+                VERIFY_IS_TRUE(page->_ApplyAgentSessionStatusDelta(session, paneId, "copilot", 2000, "Idle"));
                 background->TerminalOutput.raise(winrt::array_view<const char16_t>{ completed.data(), completed.data() + completed.size() });
             });
             _waitForContentTransferReviewUI([&]() {
-                return replacement->_headerControl.Presentation().HasUnreadActivity();
+                Json::Value snapshot;
+                std::string errors;
+                std::istringstream stream{ winrt::to_string(control.ProgramStatusJson()) };
+                const auto manager = winrt::get_self<winrt::TerminalApp::implementation::ContentManager>(page->_manager);
+                return Json::parseFromStream(Json::CharReaderBuilder{}, stream, &snapshot, &errors) &&
+                       snapshot["unseen_done"].asUInt() == 1u &&
+                       manager->HasUnreadAgentCompletion(background->SessionId(), session, "copilot") &&
+                       replacement->_headerControl.Presentation().HasUnreadActivity();
             });
 
             TestOnUIThread([&]() {
                 page->_RemoveTab(*closing);
                 VERIFY_IS_TRUE(page->_GetFocusedTabImpl() == replacement);
                 VERIFY_IS_TRUE(replacement->IsFocused());
+                const auto manager = winrt::get_self<winrt::TerminalApp::implementation::ContentManager>(page->_manager);
+                VERIFY_IS_FALSE(manager->HasUnreadAgentCompletion(background->SessionId(), session, "copilot"));
                 Json::Value snapshot;
                 std::string errors;
                 std::istringstream stream{ winrt::to_string(control.ProgramStatusJson()) };
                 VERIFY_IS_TRUE(Json::parseFromStream(Json::CharReaderBuilder{}, stream, &snapshot, &errors));
                 VERIFY_ARE_EQUAL(0u, snapshot["unseen_done"].asUInt());
-                VERIFY_IS_FALSE(replacement->_headerControl.Presentation().HasUnreadActivity());
+            });
+            _waitForContentTransferReviewUI([&]() {
+                return !replacement->_headerControl.Presentation().HasUnreadActivity();
             });
         }
     }
