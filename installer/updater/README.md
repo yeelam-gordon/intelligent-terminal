@@ -6,10 +6,15 @@ installed `terminal_update.dll` C ABI and the standalone `TerminalUpdater.exe`.
 Native code only adapts the ABI to the existing UI and normal quit path.
 
 The packaging project imports `TerminalUpdate.targets`; both Rust artifacts
-are in the explicit ESRP constituent signing list. The copied helper must have
-its own trusted Microsoft Authenticode signature and matching product resource.
-An unsigned developer build intentionally cannot prepare a production update.
-Package signing alone does not sign the embedded executable.
+are in the explicit ESRP constituent signing list. Helper trust follows the
+actual installed caller: a signed caller requires a valid matching signing
+certificate; a genuinely unsigned caller may use its own unsigned or valid-signed
+bundled helper. Invalid/untrusted signatures never count as unsigned. Product,
+source-root, copied-digest and locked-file checks remain mandatory.
+This does not make Dev/private identities eligible for the stable feed:
+downloaded bundles still require trusted Microsoft signing and the matching
+stable family, newer version and applicable origin policy. Package signing and
+embedded-executable signing are separate checks.
 
 ## Build and isolated tests
 
@@ -75,9 +80,10 @@ attempts are cleaned best-effort on a later preparation.
 Jobs that allow breakaway are escaped when needed. A restrictive host-owned job
 may remain inherited; exact-parent-exit survival is tested, but the updater
 cannot override an external job owner's later decision to terminate that job.
-Actual packaged-parent breakaway, signed-helper launch and continued Store
-servicing need isolated signed-release validation; unit tests do not establish
-those servicing guarantees.
+Actual packaged-parent breakaway, full servicing and continued Store servicing
+need a disposable eligible installation and legitimate same-family release
+artifacts; unit tests do not establish those guarantees. An unsigned local
+helper is not itself a blocker for a genuinely unsigned caller.
 
 ARM64 cross-builds also require the MSVC ARM64 toolset/CRT, not just the Rust
 target. The CI dependency-prefetch step includes this crate before the native
@@ -92,7 +98,8 @@ The launcher therefore supplies
 at process creation: prefer System32, require Microsoft-signed DLL images,
 and reject remote/low-label images. A `main`-time DLL-search change is not a
 replacement for these pre-loader controls. Unsupported policy fails launch
-before shutdown; there is no unsigned-image fallback.
+before shutdown; there is no unsigned-DLL fallback. This imported-DLL mitigation
+is separate from the caller-relative executable trust policy.
 
 Unique stage creation passes its full security descriptor directly to
 [`CreateDirectoryW`](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createdirectoryw):
