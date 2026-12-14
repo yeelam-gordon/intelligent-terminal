@@ -44,6 +44,14 @@
             <x:Double x:Key="StandardControlMaxWidth">1000</x:Double>
             <x:Double x:Key="WelcomeContentMaxWidth">1032</x:Double>
 
+            <!--  Keep all FRE pickers aligned without clipping the restart choice.  -->
+            <Style x:Key="FreComboBoxSettingStyle"
+                   TargetType="ComboBox"
+                   BasedOn="{StaticResource ComboBoxSettingStyle}">
+                <Setter Property="Width" Value="300" />
+                <Setter Property="VerticalAlignment" Value="Center" />
+            </Style>
+
             <DataTemplate x:Key="FreErrorDetectionOptionTemplate">
                 <TextBlock Text="{Binding}"
                            TextWrapping="WrapWholeWords" />
@@ -299,7 +307,7 @@
                                           Grid.Column="1"
                                           AutomationProperties.AccessibilityView="Content"
                                           SelectionChanged="_OnAgentSelectionChanged"
-                                          Style="{StaticResource ComboBoxSettingStyle}">
+                                          Style="{StaticResource FreComboBoxSettingStyle}">
                                     <ComboBox.ItemTemplate>
                                         <DataTemplate x:DataType="local:FreAgentEntry">
                                             <TextBlock Text="{x:Bind DisplayLabel}" />
@@ -341,7 +349,7 @@
                                 <ComboBox x:Name="PanePositionComboBox"
                                           Grid.Column="1"
                                           AutomationProperties.AccessibilityView="Content"
-                                          Style="{StaticResource ComboBoxSettingStyle}" />
+                                          Style="{StaticResource FreComboBoxSettingStyle}" />
                             </Grid>
                         </Border>
 
@@ -374,8 +382,7 @@
                                 <ComboBox x:Name="ErrorDetectionComboBox"
                                           Grid.Column="1"
                                           AutomationProperties.AccessibilityView="Content"
-                                          Style="{StaticResource ComboBoxSettingStyle}"
-                                          Width="{StaticResource StandardBoxMinWidth}">
+                                          Style="{StaticResource FreComboBoxSettingStyle}">
                                     <ComboBoxItem x:Uid="FreOverlay_ErrorDetectionDetectOption"
                                                   ContentTemplate="{StaticResource FreErrorDetectionOptionTemplate}" />
                                     <ComboBoxItem x:Name="ErrorDetectionAutoFixOption"
@@ -484,10 +491,8 @@
                                 </StackPanel>
                                 <ComboBox x:Name="StartupComboBox"
                                           Grid.Column="1"
-                                          VerticalAlignment="Center"
                                           AutomationProperties.AccessibilityView="Content"
-                                          Width="{StaticResource StandardBoxMinWidth}"
-                                          Style="{StaticResource ComboBoxSettingStyle}" />
+                                          Style="{StaticResource FreComboBoxSettingStyle}" />
                             </Grid>
                         </Border>
                     </StackPanel>
