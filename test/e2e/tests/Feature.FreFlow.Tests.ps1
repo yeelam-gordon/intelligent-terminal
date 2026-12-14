@@ -147,6 +147,39 @@ Describe 'Feature §0 FRE simplified settings' -Tag 'Feature', 'FreTabMode' -Ski
             Get-WtSetting -App $script:app -Key 'firstWindowPreference' | Should -Be $Expected
             (Get-ActivePane -App $script:app).session_id | Should -Not -BeNullOrEmpty
         }
+
+        function Write-FreStartupProbe {
+            param([string]$Stage)
+            $probe = [ordered]@{
+                Stage = $Stage; Utc = [datetimeoffset]::UtcNow.ToString('o')
+                Pid = $script:app.Pid; Hwnd = $script:app.Hwnd
+            }
+            foreach ($name in @('OwnedProcess', 'OwnedLauncherProcess')) {
+                try {
+                    $process = $script:app.$name
+                    $probe[$name] = @{ Id = $process.Id; HasExited = $process.HasExited; StartUtc = $process.StartTime.ToUniversalTime().ToString('o') }
+                }
+                catch { $probe[$name] = @{ Error = $_.Exception.Message } }
+            }
+            try {
+                $window = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr][int64]$script:app.Hwnd)
+                $probe.NativeWindowPid = $window.Current.ProcessId
+                foreach ($id in @('StartupComboBox', 'SaveButton')) {
+                    $control = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants,
+                        [System.Windows.Automation.PropertyCondition]::new(
+                            [System.Windows.Automation.AutomationElement]::AutomationIdProperty, $id))
+                    $probe[$id] = if ($control) { @{ Name = $control.Current.Name; Offscreen = $control.Current.IsOffscreen; Enabled = $control.Current.IsEnabled } } else { $null }
+                }
+            }
+            catch { $probe.NativeError = $_.Exception.Message }
+            try {
+                $probe.FreCompleted = Get-FreCompleted -App $script:app
+                $probe.SavedStartupPreference = Get-WtSetting -App $script:app -Key 'firstWindowPreference'
+            }
+            catch { $probe.StateError = $_.Exception.Message }
+            $probe | ConvertTo-Json -Depth 6 |
+                Set-Content -LiteralPath (Join-Path $script:evidenceDir "startup-probe-$Stage.json") -Encoding utf8NoBOM
+        }
     }
 
     BeforeEach {
@@ -413,14 +446,17 @@ Describe 'Feature §0 FRE simplified settings' -Tag 'Feature', 'FreTabMode' -Ski
         Invoke-UiElement -App $script:app -Selector 'NextButton' | Out-Null
         Wait-UiElement -App $script:app -Selector 'SaveButton' | Out-Null
         Get-FreStartupSelection | Should -Be 'Restore window layout and content'
+        Write-FreStartupProbe -Stage 'before-screenshot'
         $screenshot = Join-Path $script:evidenceDir 'fresh-startup-default.png'
         Save-UiScreenshot -App $script:app -Path $screenshot | Out-Null
+        Write-FreStartupProbe -Stage 'after-screenshot'
         Test-Path -LiteralPath $screenshot | Should -BeTrue
         @{
             Pid = $script:app.Pid
             Hwnd = $script:app.Hwnd
             Startup = Get-UiElement -App $script:app -Selector 'StartupComboBox'
         } | ConvertTo-Json -Depth 10 | Set-Content (Join-Path $script:evidenceDir 'startup-ui.json')
+        Write-FreStartupProbe -Stage 'before-save'
         Save-FreStartupAndRestart -Expected 'persistedLayoutAndContent'
     }
 
