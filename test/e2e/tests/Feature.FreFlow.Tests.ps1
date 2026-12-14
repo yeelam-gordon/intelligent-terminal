@@ -2,7 +2,7 @@
 # Release checklist §0 FRE UI flow (the overlay click-through). Driven via winapp ui
 # (the FRE is a XAML overlay with AutomationId buttons NextButton / SaveButton).
 #   Invoke-Pester test/e2e/tests -Tag Feature
-# FreStartup selects nine hook-free startup cases; FreStartupProof also runs five display controls.
+# FreStartup selects nine hook-free startup cases; FreStartupProof adds two layout and five display controls.
 
 BeforeDiscovery { $script:Ready = [bool]((Get-AppxPackage | Where-Object { $_.Name -like '*IntelligentTerminal*' }) -and (Get-Command winapp -ErrorAction SilentlyContinue)) }
 
@@ -193,6 +193,8 @@ Describe 'Feature §0 FRE simplified settings' -Tag 'Feature', 'FreTabMode' -Ski
         $invocation = "& '$($fixture.Replace("'", "''"))' -LogPath '$($fixtureLog.Replace("'", "''"))'"
         # Isolate FRE persistence from the independent sidebar upgrade migration.
         $script:freState = @{
+            # Saved layouts can contain real shell/agent commands. Never replay them in a fixture.
+            persistedWindowLayouts = @()
             featureRolloutId = '{00000000-0000-0000-0000-000000000001}'
             sidebarRolloutVersion = 1
             sidebarRolloutAssignment = 'Sidebar'
@@ -294,7 +296,7 @@ Describe 'Feature §0 FRE simplified settings' -Tag 'Feature', 'FreTabMode' -Ski
                 Should -BeNullOrEmpty -Because "$removed must not remain in the FRE automation tree"
         }
         $previous = $null
-        foreach ($retained in @('AgentComboBox', 'PanePositionComboBox', 'ErrorDetectionComboBox', 'StartupComboBox', 'SessionManagementToggle')) {
+        foreach ($retained in @('AgentComboBox', 'PanePositionComboBox', 'ErrorDetectionComboBox', 'SessionManagementToggle', 'StartupComboBox')) {
             $control = Get-UiElement -App $script:app -Selector $retained
             $control | Should -Not -BeNullOrEmpty
             $control.name | Should -Not -BeNullOrEmpty
@@ -321,9 +323,6 @@ Describe 'Feature §0 FRE simplified settings' -Tag 'Feature', 'FreTabMode' -Ski
         [System.Windows.Automation.AutomationElement]::FocusedElement.Current.AutomationId |
             Should -Be 'ErrorDetectionComboBox'
         Send-WtWindowKey -App $script:app -Vk 0x09 -RequireForeground | Out-Null
-        [System.Windows.Automation.AutomationElement]::FocusedElement.Current.AutomationId |
-            Should -Be 'StartupComboBox'
-        Send-WtWindowKey -App $script:app -Vk 0x09 -RequireForeground | Out-Null
         $sessions = $window.FindFirst(
             [System.Windows.Automation.TreeScope]::Descendants,
             [System.Windows.Automation.PropertyCondition]::new(
@@ -345,12 +344,66 @@ Describe 'Feature §0 FRE simplified settings' -Tag 'Feature', 'FreTabMode' -Ski
             Send-WtWindowKey -App $script:app -Vk 0x09 -RequireForeground | Out-Null
         }
         [System.Windows.Automation.AutomationElement]::FocusedElement.Current.AutomationId |
+            Should -Be 'StartupComboBox' -Because 'startup restoration must be the final setup choice'
+        Send-WtWindowKey -App $script:app -Vk 0x09 -RequireForeground | Out-Null
+        [System.Windows.Automation.AutomationElement]::FocusedElement.Current.AutomationId |
             Should -Be 'SaveButton' -Because 'Tab skips the removed display toggles'
         (Get-FileHash -LiteralPath $script:app.SettingsPath -Algorithm SHA256).Hash | Should -Be $settingsHash
         Stop-Terminal -App $script:app -RestoreSettings $false
         $script:app = $null
         (Get-FileHash -LiteralPath $script:targetApp.SettingsPath -Algorithm SHA256).Hash | Should -Be $settingsHash
         Get-FreCompleted -App $script:targetApp | Should -BeFalse
+    }
+
+    It 'Fresh FRE defaults to restoring window layout and content with a final inline selector (<Language>)' -Tag 'FreStartupLayout', 'FreStartupProof' -TestCases @(
+        @{ Language = 'en-US' }
+        @{ Language = 'ar-SA' }
+    ) {
+        param($Language)
+        $script:freSettings.language = $Language
+        $script:freSettings.Remove('firstWindowPreference')
+        @( (Get-WtStateObject -App $script:targetApp).persistedWindowLayouts ).Count |
+            Should -Be 0 -Because 'saved real commands must not be replayed by the fixture'
+        $script:app = Start-Terminal -Package $script:package -ShowFre -Backup $false -CleanSettings $false -Settings $script:freSettings
+        Invoke-UiElement -App $script:app -Selector 'NextButton' | Out-Null
+        Wait-UiElement -App $script:app -Selector 'StartupComboBox' | Out-Null
+        $startup = Get-UiElement -App $script:app -Selector 'StartupComboBox'
+        $startup.isOffscreen | Should -BeFalse
+        $sibling = Get-UiElement -App $script:app -Selector 'ErrorDetectionComboBox'
+        foreach ($dimension in @('x', 'width', 'height')) {
+            [math]::Abs($startup.$dimension - $sibling.$dimension) | Should -BeLessOrEqual 1 -Because "the startup picker must match the existing dropdown $dimension"
+        }
+        foreach ($id in @('AgentComboBox', 'PanePositionComboBox', 'ErrorDetectionComboBox', 'SessionManagementToggle', 'AutomaticApprovalToggle')) {
+            $control = Get-UiElement -App $script:app -Selector $id
+            if ($control -and -not $control.isOffscreen -and $control.height -gt 0) {
+                $startup.y | Should -BeGreaterThan ($control.y + $control.height) -Because "startup must be after $id, including visible approval controls"
+            }
+        }
+        $label = Get-UiElement -App $script:app -Selector 'StartupLabelText'
+        $description = Get-UiElement -App $script:app -Selector 'StartupDescriptionText'
+        foreach ($text in @($label, $description)) {
+            $text | Should -Not -BeNullOrEmpty
+            $text.isOffscreen | Should -BeFalse
+            $text.width | Should -BeGreaterThan 0
+        }
+        if ($Language -eq 'ar-SA') {
+            ($startup.x + $startup.width) | Should -BeLessOrEqual $label.x -Because 'the inline two-column row must mirror in RTL'
+        }
+        else {
+            $startup.x | Should -BeGreaterOrEqual ($label.x + $label.width) -Because 'the picker must be beside the copy on the right, not underneath'
+        }
+        $startup.y | Should -BeLessThan ($description.y + $description.height) -Because 'the picker must overlap the copy vertically'
+        ($startup.y + $startup.height) | Should -BeGreaterThan $label.y
+        $window = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr][int64]$script:app.Hwnd)
+        $combo = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants,
+            [System.Windows.Automation.PropertyCondition]::new(
+                [System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'StartupComboBox'))
+        $selected = $combo.GetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern).Current.GetSelection()
+        @($selected).Count | Should -Be 1
+        $selected[0].Current.Name | Should -BeIn @(Get-WtReswTextValues -Key 'Globals_FirstWindowPreferencePersistedLayoutAndContent.Content')
+        Save-UiScreenshot -App $script:app -Path (Join-Path $script:evidenceDir "startup-layout-$Language.png") | Out-Null
+        @{ Startup = $startup; Label = $label; Description = $description; Language = $Language } |
+            ConvertTo-Json -Depth 10 | Set-Content (Join-Path $script:evidenceDir 'startup-layout.json') -Encoding utf8NoBOM
     }
 
     It 'Fresh FRE defaults to restoring window layout and content' -Tag 'FreStartup', 'FreStartupDefault', 'FreStartupProof' {

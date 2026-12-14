@@ -69,7 +69,7 @@ Net effect: UT shrinks the manual matrix to "did the wiring and UI connect", not
 
 ### FRE display preferences
 
-- [ ] `C507` `[new]` `[E2E]` **Fresh FRE defaults to restoring window layout and content:** With no saved startup preference, the accessible first-run selector offers agent restoration and selects Restore window layout and content; Save persists the choice through restart. _(E2E: `Feature.FreFlow`, `FreStartup`; custom mock agent, hook settings disabled.)_
+- [ ] `C507` `[new]` `[E2E]` **Fresh FRE defaults to restoring window layout and content:** With no saved startup preference, the accessible first-run selector is the final setup choice, inline beside its copy (mirrored in RTL), and selects Restore window layout and content; Save persists the choice through restart. _(E2E: `Feature.FreFlow`, `FreStartup` / `FreStartupLayout`; custom mock agent, hook settings disabled and saved layouts cleared.)_
 - [ ] `C508` `[new]` `[E2E]` **FRE preserves every saved startup choice:** Each explicit startup preference is selected unchanged and survives Save and restart. _(E2E: `Feature.FreFlow`, `FreStartup`.)_
 - [ ] `C509` `[new]` `[E2E]` **FRE saves a changed startup choice and reopens it:** Selecting another native dropdown option changes the offered default; Save persists it and reopening first-run setup restores the chosen selection. _(E2E: `Feature.FreFlow`, `FreStartup`.)_
 - [ ] `C510` `[new]` `[E2E]` **Completed FRE never introduces or rewrites startup preferences:** Existing completed installations retain absent or explicit startup preferences across launches without showing FRE. _(E2E: `Feature.FreFlow`, `FreStartup`.)_

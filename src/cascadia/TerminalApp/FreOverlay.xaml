@@ -387,30 +387,6 @@
                             </Grid>
                         </Border>
 
-                        <!--  Startup restore  -->
-                        <Border Background="{ThemeResource ExpanderHeaderBackground}"
-                                BorderBrush="{ThemeResource ExpanderHeaderBorderBrush}"
-                                BorderThickness="{ThemeResource ExpanderHeaderBorderThickness}"
-                                CornerRadius="{ThemeResource ControlCornerRadius}"
-                                MinHeight="64"
-                                Padding="16,12">
-                            <StackPanel Spacing="8">
-                                <StackPanel Spacing="2">
-                                    <TextBlock x:Uid="FreOverlay_StartupLabel"
-                                               FontSize="14" FontWeight="SemiBold"
-                                               Foreground="White"
-                                               TextWrapping="Wrap" />
-                                    <TextBlock x:Uid="FreOverlay_StartupDescription"
-                                               FontSize="12" Foreground="#99FFFFFF"
-                                               TextWrapping="Wrap" />
-                                </StackPanel>
-                                <ComboBox x:Name="StartupComboBox"
-                                          AutomationProperties.AccessibilityView="Content"
-                                          HorizontalAlignment="Stretch"
-                                          Style="{StaticResource ComboBoxSettingStyle}" />
-                            </StackPanel>
-                        </Border>
-
                         <!--  Session management  -->
                         <Border Background="{ThemeResource ExpanderHeaderBackground}"
                                 BorderBrush="{ThemeResource ExpanderHeaderBorderBrush}"
@@ -480,6 +456,38 @@
                                               IsEnabled="False"
                                               IsOn="False"
                                               Style="{StaticResource ToggleSwitchInExpanderStyle}" />
+                            </Grid>
+                        </Border>
+
+                        <!--  Startup restore is the final setup choice.  -->
+                        <Border Background="{ThemeResource ExpanderHeaderBackground}"
+                                BorderBrush="{ThemeResource ExpanderHeaderBorderBrush}"
+                                BorderThickness="{ThemeResource ExpanderHeaderBorderThickness}"
+                                CornerRadius="{ThemeResource ControlCornerRadius}"
+                                MinHeight="64"
+                                Padding="16,12">
+                            <Grid ColumnSpacing="24">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Spacing="2">
+                                    <TextBlock x:Name="StartupLabelText"
+                                               x:Uid="FreOverlay_StartupLabel"
+                                               FontSize="14" FontWeight="SemiBold"
+                                               Foreground="White"
+                                               TextWrapping="Wrap" />
+                                    <TextBlock x:Name="StartupDescriptionText"
+                                               x:Uid="FreOverlay_StartupDescription"
+                                               FontSize="12" Foreground="#99FFFFFF"
+                                               TextWrapping="Wrap" />
+                                </StackPanel>
+                                <ComboBox x:Name="StartupComboBox"
+                                          Grid.Column="1"
+                                          VerticalAlignment="Center"
+                                          AutomationProperties.AccessibilityView="Content"
+                                          Width="{StaticResource StandardBoxMinWidth}"
+                                          Style="{StaticResource ComboBoxSettingStyle}" />
                             </Grid>
                         </Border>
                     </StackPanel>
