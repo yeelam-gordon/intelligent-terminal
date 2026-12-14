@@ -1,6 +1,6 @@
 # OSC 7501 program status
 
-Dev builds recognize revision 0.4 of the
+Intelligent Terminal recognizes revision 0.4 of the
 [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status).
 
 Programs report `idle`, `working`, `blocked`, `done` or `error`. `clear` removes
@@ -12,6 +12,66 @@ The wire field for explanatory text is `msg` (base64 UTF-8), not `message`.
 It is exposed as `message` in internal snapshots and events. The status line
 appends the current task's message when present; otherwise, it uses the title. Tooltips
 retain both.
+
+## Quickstart
+
+Run **one** of these scripts from the repository root in an interactive pane
+with Python 3.11+ available as `python`. Keep stdout connected to the terminal.
+No agent is required. The [Bash](samples/program-status.sh) and
+[PowerShell](samples/program-status.ps1) examples compile the CI payload tool
+to Python bytecode, then run a smoke test. They do not build or deploy Terminal.
+
+```bash
+# Git Bash with base64 and tr
+bash doc/samples/program-status.sh
+```
+
+```powershell
+# PowerShell 7
+pwsh -NoProfile -File .\doc\samples\program-status.ps1
+```
+
+Watch **Agent status** in the sidebar. The scripts send `state=working` with
+integer `progress` (0–100) and a base64 UTF-8 `msg`. At the prompt, leave the
+script waiting to see **Permission requested** (`state=blocked:kind=permission`).
+Type `y` to run the full payload suite or press Enter to skip it. The script
+reads your answer; OSC grants no permission. Success sends `done`; a failed
+build or test sends `error` and returns the failing command's exit code.
+
+For a minimal Python example, save and run this as **one script**. Each report
+uses the same task ID. Flush before starting work so progress is visible.
+
+```python
+import base64
+import subprocess
+import sys
+
+def report(state, text):
+    msg = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    print(f"\x1b]7501;id=checks:state={state}:msg={msg}\x1b\\", end="", flush=True)
+
+report("working", "Running payload tests")
+code = subprocess.call([sys.executable, "build/scripts/test_ci_accessibility_payload.py"])
+if code:
+    report("error", "Tests failed")
+else:
+    report("done", "Tests passed")
+sys.exit(code)
+```
+
+A new shell prompt (OSC 133 A) removes transient states, so don't send each
+step as a separate shell command. Done and Error survive the prompt. To remove
+just this sample's result **later**, run one of these in the same pane:
+
+```bash
+printf '\033]7501;id=checks:state=clear\033\\'
+```
+
+```powershell
+[Console]::Write("`e]7501;id=checks:state=clear`e\")
+```
+
+For programs that already emit reports, see [agent adoption evidence](#agent-adoption-evidence).
 
 ## Display and attention
 
@@ -214,13 +274,7 @@ arbitration and completion versus liveness.
 Core, Control events and UI metadata. It requires explicitly selected Dev and
 exact-source App/Control build hashes. Discovery or a fixture-based run is not
 proof that a real agent implements the protocol: adoption must also be checked
-with an authenticated supporting CLI, such as Codex 0.163.0 or Claude Code
-2.1.295 or newer. Codex 0.163.0's
-[upstream TUI](https://github.com/openai/codex/blob/rust-v0.163.0/codex-rs/tui/src/terminal_program_status.rs)
-emits Idle, Working, Blocked and Clear when stdout is a terminal. That version
-does not emit `msg`. Its detailed iTerm2 notifications use a different protocol,
-not OSC 7501. It cannot demonstrate Done, Error, blocking-kind or message
-adoption; those contracts require other producers and dedicated terminal tests.
+with an authenticated supporting CLI.
 
 `test\e2e\tests\Feature.ProgramStatusPromptLifecycle.Tests.ps1` keeps OSC 133
 out of the test command and verifies that the installed PowerShell integration
@@ -236,6 +290,7 @@ runs against this terminal build. A producer need not use every optional field.
 
 | Agent | Version checked | Verified behavior |
 | --- | --- | --- |
+| [Codex](https://github.com/openai/codex/blob/rust-v0.163.0/codex-rs/tui/src/terminal_program_status.rs) | 0.163.0 | Idle, Working, Blocked and Clear when stdout is a terminal. No Done, Error, blocking kinds or `msg`; detailed iTerm2 notifications are a separate protocol. |
 | [Pi](https://github.com/earendil-works/pi/releases/tag/v1.1.0) | 1.1.0 | All five states and Clear; blocking kinds and `msg` for session names, dialogs, compaction and errors. |
 | [Crush](https://github.com/charmbracelet/crush/releases/tag/v0.98.0) | 0.98.0 | All five states; permission, question and authentication blocking kinds with explanatory `msg`. |
 | [Claude Code](https://github.com/anthropics/claude-code/releases/tag/v2.1.295) | 2.1.295 | Release notes confirm working, waiting for the user and completion reporting. They do not establish `msg`, blocking kinds or all five states. |
