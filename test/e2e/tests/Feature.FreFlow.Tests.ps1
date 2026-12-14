@@ -2,6 +2,7 @@
 # Release checklist §0 FRE UI flow (the overlay click-through). Driven via winapp ui
 # (the FRE is a XAML overlay with AutomationId buttons NextButton / SaveButton).
 #   Invoke-Pester test/e2e/tests -Tag Feature
+# FreStartup selects nine hook-free startup cases; FreStartupProof also runs five display controls.
 
 BeforeDiscovery { $script:Ready = [bool]((Get-AppxPackage | Where-Object { $_.Name -like '*IntelligentTerminal*' }) -and (Get-Command winapp -ErrorAction SilentlyContinue)) }
 
@@ -112,6 +113,40 @@ Describe 'Feature §0 FRE simplified settings' -Tag 'Feature', 'FreTabMode' -Ski
         Add-Type -AssemblyName UIAutomationClient
         Add-Type -AssemblyName UIAutomationTypes
         $script:package = Get-ItTestPackage
+
+        function Get-FreStartupSelection {
+            $window = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr][int64]$script:app.Hwnd)
+            $window.Current.ProcessId | Should -Be $script:app.Pid
+            $combo = $window.FindFirst(
+                [System.Windows.Automation.TreeScope]::Descendants,
+                [System.Windows.Automation.PropertyCondition]::new(
+                    [System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'StartupComboBox'))
+            $combo | Should -Not -BeNullOrEmpty
+            $combo.Current.ControlType | Should -Be ([System.Windows.Automation.ControlType]::ComboBox)
+            $combo.Current.Name | Should -Be 'Resume your agents after restarting Terminal'
+            $combo.Current.HelpText | Should -Be 'Restore your previous window layout and agent sessions when Terminal starts.'
+            $combo.Current.IsOffscreen | Should -BeFalse
+            $selection = $combo.GetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern)
+            $selected = $selection.Current.GetSelection()
+            @($selected).Count | Should -Be 1
+            $selected[0].Current.Name
+        }
+
+        function Save-FreStartupAndRestart {
+            param([string]$Expected)
+            Invoke-UiElement -App $script:app -Selector 'SaveButton' | Out-Null
+            Wait-Until -TimeoutSec 30 -Because 'safe custom-agent FRE setup to finish' -Condition {
+                Get-FreCompleted -App $script:app
+            } | Out-Null
+            Get-WtSetting -App $script:app -Key 'firstWindowPreference' | Should -Be $Expected
+            Stop-Terminal -App $script:app -RestoreSettings $false
+            $script:app = $null
+            $script:app = Start-Terminal -Package $script:package -PassFre $false -Backup $false -CleanSettings $false
+            Get-FreCompleted -App $script:app | Should -BeTrue
+            Test-UiElementExists -App $script:app -Selector 'NextButton' -TimeoutSec 1 | Should -BeFalse
+            Get-WtSetting -App $script:app -Key 'firstWindowPreference' | Should -Be $Expected
+            (Get-ActivePane -App $script:app).session_id | Should -Not -BeNullOrEmpty
+        }
     }
 
     BeforeEach {
@@ -148,7 +183,7 @@ Describe 'Feature §0 FRE simplified settings' -Tag 'Feature', 'FreTabMode' -Ski
         $script:configBackedUp = $true
         $settings = Get-WtSettingsObject -App $script:targetApp
         if ($settings) {
-            foreach ($key in @('tabLayout', 'renderAgentMarkdown', 'showTokenUsageAndCost')) {
+            foreach ($key in @('tabLayout', 'renderAgentMarkdown', 'showTokenUsageAndCost', 'firstWindowPreference')) {
                 $settings.PSObject.Properties.Remove($key)
             }
             $settings | ConvertTo-Json -Depth 64 | Set-Content -LiteralPath $script:targetApp.SettingsPath -Encoding utf8
@@ -178,8 +213,8 @@ Describe 'Feature §0 FRE simplified settings' -Tag 'Feature', 'FreTabMode' -Ski
             # Keep the detection-off path away from the user's shell integration files.
             profiles = @{
                 list = @(
-                    @{ guid = '{0caa0dad-35be-5f56-a8ff-afceeeaa6101}'; name = 'FRE tab mode'; commandline = 'cmd.exe'; hidden = $false }
-                    @{ guid = '{61c54bbd-c2c6-5271-96e7-009a87ff44bf}'; commandline = 'cmd.exe'; hidden = $true }
+                    @{ guid = '{0caa0dad-35be-5f56-a8ff-afceeeaa6101}'; name = 'FRE tab mode'; commandline = 'cmd.exe /d'; hidden = $false }
+                    @{ guid = '{61c54bbd-c2c6-5271-96e7-009a87ff44bf}'; commandline = 'cmd.exe /d'; hidden = $true }
                 )
             }
             acpAgent = 'custom:fre-tab-mode-fixture'
@@ -194,6 +229,14 @@ Describe 'Feature §0 FRE simplified settings' -Tag 'Feature', 'FreTabMode' -Ski
             startupActions = ''
             showTabsInTitlebar = $false
             alwaysShowTabs = $true
+        }
+        if ($script:targetApp.Package -like 'IntelligentTerminal.Worktree.*') {
+            $environment = @{
+                PATH = "$($script:targetApp.InstallLocation);$env:PATH"
+                WT_WTCLI_PATH = $script:targetApp.WtcliPath
+                WTCLI_PATH = $script:targetApp.WtcliPath
+            }
+            foreach ($profile in $script:freSettings.profiles.list) { $profile.environment = $environment }
         }
     }
 
@@ -214,7 +257,12 @@ Describe 'Feature §0 FRE simplified settings' -Tag 'Feature', 'FreTabMode' -Ski
         finally {
             if ($script:app) { Stop-Terminal -App $script:app -RestoreSettings $false }
             if ($script:configBackedUp) {
-                if (@(Get-WtProcessesForApp -App $script:targetApp -IncludePackageExecutables).Count) {
+                if (-not (Test-Until -TimeoutSec 10 -IntervalSec 0.2 -Condition {
+                    & (Get-Module ItE2E) {
+                        param($target)
+                        Test-ItPackageQuietWindow -App $target
+                    } $script:targetApp
+                })) {
                     throw 'Package processes remain; configuration backups are preserved rather than overwriting active settings.'
                 }
                 Restore-WtConfig -App $script:targetApp
@@ -227,7 +275,7 @@ Describe 'Feature §0 FRE simplified settings' -Tag 'Feature', 'FreTabMode' -Ski
         }
     }
 
-    It 'FRE omits advanced display choices (<Language>)' -TestCases @(
+    It 'FRE omits advanced display choices (<Language>)' -Tag 'FreStartupProof' -TestCases @(
         @{ Language = 'en-US' }
         @{ Language = 'ar-SA' }
     ) {
@@ -246,7 +294,7 @@ Describe 'Feature §0 FRE simplified settings' -Tag 'Feature', 'FreTabMode' -Ski
                 Should -BeNullOrEmpty -Because "$removed must not remain in the FRE automation tree"
         }
         $previous = $null
-        foreach ($retained in @('AgentComboBox', 'PanePositionComboBox', 'ErrorDetectionComboBox', 'SessionManagementToggle')) {
+        foreach ($retained in @('AgentComboBox', 'PanePositionComboBox', 'ErrorDetectionComboBox', 'StartupComboBox', 'SessionManagementToggle')) {
             $control = Get-UiElement -App $script:app -Selector $retained
             $control | Should -Not -BeNullOrEmpty
             $control.name | Should -Not -BeNullOrEmpty
@@ -272,6 +320,9 @@ Describe 'Feature §0 FRE simplified settings' -Tag 'Feature', 'FreTabMode' -Ski
         Send-WtWindowKey -App $script:app -Vk 0x09 -RequireForeground | Out-Null
         [System.Windows.Automation.AutomationElement]::FocusedElement.Current.AutomationId |
             Should -Be 'ErrorDetectionComboBox'
+        Send-WtWindowKey -App $script:app -Vk 0x09 -RequireForeground | Out-Null
+        [System.Windows.Automation.AutomationElement]::FocusedElement.Current.AutomationId |
+            Should -Be 'StartupComboBox'
         Send-WtWindowKey -App $script:app -Vk 0x09 -RequireForeground | Out-Null
         $sessions = $window.FindFirst(
             [System.Windows.Automation.TreeScope]::Descendants,
@@ -300,6 +351,102 @@ Describe 'Feature §0 FRE simplified settings' -Tag 'Feature', 'FreTabMode' -Ski
         $script:app = $null
         (Get-FileHash -LiteralPath $script:targetApp.SettingsPath -Algorithm SHA256).Hash | Should -Be $settingsHash
         Get-FreCompleted -App $script:targetApp | Should -BeFalse
+    }
+
+    It 'Fresh FRE defaults to restoring window layout and content' -Tag 'FreStartup', 'FreStartupDefault', 'FreStartupProof' {
+        $script:freSettings.Remove('firstWindowPreference')
+        $script:app = Start-Terminal -Package $script:package -ShowFre -Backup $false -CleanSettings $false -Settings $script:freSettings
+        (Get-WtSettingsObject -App $script:app).PSObject.Properties.Name | Should -Not -Contain 'firstWindowPreference'
+        Invoke-UiElement -App $script:app -Selector 'NextButton' | Out-Null
+        Wait-UiElement -App $script:app -Selector 'SaveButton' | Out-Null
+        Get-FreStartupSelection | Should -Be 'Restore window layout and content'
+        $screenshot = Join-Path $script:evidenceDir 'fresh-startup-default.png'
+        Save-UiScreenshot -App $script:app -Path $screenshot | Out-Null
+        Test-Path -LiteralPath $screenshot | Should -BeTrue
+        @{
+            Pid = $script:app.Pid
+            Hwnd = $script:app.Hwnd
+            Startup = Get-UiElement -App $script:app -Selector 'StartupComboBox'
+        } | ConvertTo-Json -Depth 10 | Set-Content (Join-Path $script:evidenceDir 'startup-ui.json')
+        Save-FreStartupAndRestart -Expected 'persistedLayoutAndContent'
+    }
+
+    It 'FRE preserves every saved startup choice (<Preference>)' -Tag 'FreStartup', 'FreStartupProof' -TestCases @(
+        @{ Preference = 'defaultProfile'; Label = 'Open a tab with the default profile' }
+        @{ Preference = 'persistedLayout'; Label = 'Restore window layout' }
+        @{ Preference = 'persistedLayoutAndContent'; Label = 'Restore window layout and content' }
+    ) {
+        param($Preference, $Label)
+        $script:freSettings.firstWindowPreference = $Preference
+        $script:app = Start-Terminal -Package $script:package -ShowFre -Backup $false -CleanSettings $false -Settings $script:freSettings
+        Invoke-UiElement -App $script:app -Selector 'NextButton' | Out-Null
+        Wait-UiElement -App $script:app -Selector 'SaveButton' | Out-Null
+        Get-FreStartupSelection | Should -Be $Label
+        Save-FreStartupAndRestart -Expected $Preference
+    }
+
+    It 'FRE saves a changed startup choice and reopens it' -Tag 'FreStartup', 'FreStartupProof', 'FreStartupSelection' {
+        $script:freSettings.Remove('firstWindowPreference')
+        $script:app = Start-Terminal -Package $script:package -ShowFre -Backup $false -CleanSettings $false -Settings $script:freSettings
+        Invoke-UiElement -App $script:app -Selector 'NextButton' | Out-Null
+        Wait-UiElement -App $script:app -Selector 'StartupComboBox' | Out-Null
+        Get-FreStartupSelection | Should -Be 'Restore window layout and content'
+        $window = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr][int64]$script:app.Hwnd)
+        $combo = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants,
+            [System.Windows.Automation.PropertyCondition]::new(
+                [System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'StartupComboBox'))
+        $expand = $combo.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+        $expand.Expand()
+        $condition = [System.Windows.Automation.AndCondition]::new(
+            [System.Windows.Automation.PropertyCondition]::new(
+                [System.Windows.Automation.AutomationElement]::NameProperty, 'Restore window layout'),
+            [System.Windows.Automation.PropertyCondition]::new(
+                [System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ListItem))
+        Wait-Until -TimeoutSec 8 -Because 'the native startup dropdown to expose the layout-only option' -Condition {
+            $script:startupChoice = $combo.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+            $null -ne $script:startupChoice
+        } | Out-Null
+        $items = $combo.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+            [System.Windows.Automation.PropertyCondition]::new(
+                [System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ListItem))
+        $items.Count | Should -Be 3
+        $items[2].Current.Name | Should -Be 'Restore window layout and content'
+        $items[2].GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected |
+            Should -BeTrue -Because 'a fresh absent startup key must select zero-based index 2'
+        $script:startupChoice.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+        if ($expand.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Expanded) { $expand.Collapse() }
+        Get-FreStartupSelection | Should -Be 'Restore window layout'
+        Save-FreStartupAndRestart -Expected 'persistedLayout'
+        Stop-Terminal -App $script:app -RestoreSettings $false
+        $script:app = $null
+        $script:app = Start-Terminal -Package $script:package -ShowFre -Backup $false -CleanSettings $false
+        Invoke-UiElement -App $script:app -Selector 'NextButton' | Out-Null
+        Get-FreStartupSelection | Should -Be 'Restore window layout'
+    }
+
+    It 'Completed FRE never introduces or rewrites startup preferences (<Preference>)' -Tag 'FreStartup', 'FreStartupProof' -TestCases @(
+        @{ Preference = 'absent' }
+        @{ Preference = 'defaultProfile' }
+        @{ Preference = 'persistedLayout' }
+        @{ Preference = 'persistedLayoutAndContent' }
+    ) {
+        param($Preference)
+        $script:freSettings.Remove('firstWindowPreference')
+        if ($Preference -ne 'absent') { $script:freSettings.firstWindowPreference = $Preference }
+        $script:app = Start-Terminal -Package $script:package -PassFre $true -Backup $false -CleanSettings $false -Settings $script:freSettings
+        foreach ($phase in @('first', 'restarted')) {
+            if ($phase -eq 'restarted') {
+                Stop-Terminal -App $script:app -RestoreSettings $false
+                $script:app = $null
+                $script:app = Start-Terminal -Package $script:package -PassFre $false -Backup $false -CleanSettings $false
+            }
+            Test-UiElementExists -App $script:app -Selector 'NextButton' -TimeoutSec 1 | Should -BeFalse
+            (Get-ActivePane -App $script:app).session_id | Should -Not -BeNullOrEmpty
+            if ($Preference -eq 'absent') {
+                (Get-WtSettingsObject -App $script:app).PSObject.Properties.Name | Should -Not -Contain 'firstWindowPreference'
+            }
+            else { Get-WtSetting -App $script:app -Key 'firstWindowPreference' | Should -Be $Preference }
+        }
     }
 
     It 'FRE preserves display preferences through setup retry' {
@@ -367,7 +514,7 @@ Describe 'Feature §0 FRE simplified settings' -Tag 'Feature', 'FreTabMode' -Ski
         }
     }
 
-    It 'FRE preserves display preferences on Save and restart (<Preference>)' -TestCases @(
+    It 'FRE preserves display preferences on Save and restart (<Preference>)' -Tag 'FreStartupProof' -TestCases @(
         @{ Preference = 'absent'; Layout = $null; Enabled = $null }
         @{ Preference = 'horizontal-off'; Layout = 'horizontal'; Enabled = $false }
         @{ Preference = 'vertical-on'; Layout = 'vertical'; Enabled = $true }
