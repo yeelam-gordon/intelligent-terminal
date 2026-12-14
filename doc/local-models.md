@@ -1,69 +1,85 @@
-# Use a local model in the agent pane
+# Run an agent with a local model
 
-Keep **GitHub Copilot** or **OpenCode** as the agent and choose where it
-sends model requests. Intelligent Terminal calls these custom models **BYOK**
-(bring your own key), even when the server needs no key. This changes the
-agent pane, not the command palette's delegation settings.
+Already have [Ollama](https://docs.ollama.com/windows) and
+[Copilot CLI](https://docs.ollama.com/integrations/copilot-cli)?
+Paste this into a **shell tab** in Intelligent Terminal:
 
-## Try Ollama on Windows
+```shell
+ollama launch copilot
+```
 
-1. Follow [Ollama's Windows setup](https://docs.ollama.com/windows) and
-   download [qwen3:8b](https://ollama.com/library/qwen3:8b). In PowerShell,
-   run `ollama list` to confirm `qwen3:8b` is installed locally. Keep Ollama
-   running.
-2. In Intelligent Terminal, open **Settings > Agents**. Under **Agent pane**,
-   set **Agent** to **GitHub Copilot** or **OpenCode**. Use a Windows profile
-   that doesn't override this choice.
-3. Expand **Custom endpoint or local model**, select **Add endpoint**, and
-   enter:
+Pick a **local** model that fits your machine, not one marked `:cloud`.
+Try asking **“What does `git restore --staged` do? Don't run anything.”**
+In another tab, run `ollama ps` to see the loaded model.
+Prefer [OpenCode](https://docs.ollama.com/integrations/opencode)? Use:
 
-   | Field | Value |
-   | --- | --- |
-   | Base URL | `http://localhost:11434/v1` |
-   | Model ID | `qwen3:8b` |
-   | API key (optional) | Leave blank |
+```shell
+ollama launch opencode
+```
 
-4. Choose **Add and Select**, then **Save**. Open the agent pane with
-   <kbd>Ctrl+Shift+.</kbd> and wait for the agent to connect. Enter `/model`
-   in the pane, not in PowerShell, to check the selection. If `qwen3:8b (BYOK)`
-   is already selected, press **Esc**. Otherwise, select it and press **Enter**.
-5. Send `Reply with just PONG. Do not use tools.` Expect `PONG`. To check
-   where the request went, look for a successful `POST /v1/chat/completions`
-   at that time in [Ollama's server log](https://docs.ollama.com/troubleshooting)
-   (`%LOCALAPPDATA%\Ollama\server.log`). Run `ollama ps` right away to check
-   that `qwen3:8b` is loaded. The reply alone doesn't prove local use.
+**That's all for the CLI.** Ollama launches the agent in that tab. It doesn't
+set the model for Intelligent Terminal's docked agent pane.
 
-Now try it on shell output. In PowerShell, run `git rev-parse --verify HEAD`
-outside a Git repository. In the agent pane, ask: **Why did that command
-fail, and where should I run it?** The answer should explain that Git needs
-a repository, without you pasting the error.
+```mermaid
+flowchart LR
+    A["Shell tab"] --> B["ollama launch copilot"] --> C["Copilot CLI"] --> D["Ollama"]
+    E["Agent pane"] --> F["Settings → Agents"] --> G["Copilot or OpenCode"]
+    G --> D
+    G --> H["LM Studio or another compatible server"]
+```
 
-If `/model` shows only the agent's built-in models, go back to
-**Settings > Agents > Agent pane > Model**, select the **(BYOK)** entry and save. Use the
-same setting to switch back to a built-in model. The picker shows models for
-the current mode, not both lists together.
+## Ask about your shell output in the agent pane
 
-## Use another endpoint
+Use this path **instead of** `ollama launch` to get help with the command
+you just ran. You need a Windows agent CLI and a running model server.
 
-Use the same Settings fields with the values below. Choose a model and server that
-support **OpenAI-compatible Chat Completions**, streaming and tool calling.
-Enter the API root, not the full `/chat/completions` URL. A Responses-only
-endpoint won't work.
+1. Pick your server. Run the matching PowerShell block to see the **Base URL**
+   and **Model ID** values to use. Choose a local, tool-capable chat model.
 
-- **[LM Studio](https://lmstudio.ai/docs/developer/core/server):** Start the
-  local server. For port `1234`, use `http://localhost:1234/v1` and copy the
-  model's `id` from [the server's `/v1/models` list](https://lmstudio.ai/docs/developer/openai-compat).
-  Leave the key blank unless you enabled server authentication.
-- **[Azure OpenAI in Microsoft Foundry](https://learn.microsoft.com/azure/foundry/openai/api-version-lifecycle):**
-  For a Chat Completions deployment with key authentication enabled, use
-  `https://YOUR-RESOURCE-NAME.openai.azure.com/openai/v1/` with your resource
-  name, the **deployment name** as Model ID, and the resource API key.
-  This is a hosted endpoint, not a Foundry project URL. The provider receives
-  the prompt and any included terminal context, and may charge for usage.
+   **[Ollama](https://docs.ollama.com/openai)** (for example, [qwen3:8b](https://ollama.com/library/qwen3:8b)):
 
-**Endpoint authentication is separate from agent sign-in.** The local Ollama
-example needs no Ollama account. If the agent asks you to sign in,
-use its sign-in flow, not the endpoint key field. Enter provider keys only in
-**API key (optional)**, never in the URL, prompt or `settings.json`.
-Intelligent Terminal stores keys in Windows Credential Manager. If Settings
-shows **API key missing**, remove the endpoint and add it again with the key.
+   ```powershell
+   $url = 'http://localhost:11434/v1'
+   (Invoke-RestMethod "$url/models").data | Select-Object @{n='Base URL';e={$url}}, @{n='Model ID';e={$_.id}}
+   ```
+
+   **[LM Studio](https://lmstudio.ai/docs/cli/serve/server-start)** (authentication
+   off): If the server isn't running, start it with `lms server start --port 1234`.
+   If yours uses another port, substitute it below.
+
+   ```powershell
+   $url = 'http://localhost:1234/v1'
+   (Invoke-RestMethod "$url/models").data | Select-Object @{n='Base URL';e={$url}}, @{n='Model ID';e={$_.id}}
+   ```
+
+2. In **Settings > Agents > Agent pane**, choose **GitHub Copilot** or
+   **OpenCode**. Expand **Custom endpoint or local model** and select
+   **Add endpoint**. Enter one row's **Base URL** and **Model ID**.
+   Leave **API key** blank for a keyless local server. Select **Add and Select**,
+   then **Save**.
+3. In PowerShell, run `git rev-parse --verify HEAD` outside a Git repository.
+   Open the agent pane with <kbd>Ctrl+Shift+.</kbd> and ask **“Why did that
+   fail, and where should I run it?”** Look for an explanation that Git needs
+   a repository. No need to paste the error.
+
+To check where the request went, look for `POST /v1/chat/completions` at that
+time in the [Ollama log](https://docs.ollama.com/troubleshooting) or
+[LM Studio server logs](https://lmstudio.ai/docs/developer/core/server).
+An answer alone doesn't prove local inference.
+
+## Switch models or use a hosted endpoint
+
+In the pane, `/model` lists models for the current mode. To switch between
+custom models (marked **BYOK**) and the agent's own catalog, change **Model**
+in **Settings > Agents > Agent pane** and save. Check for a profile-specific
+agent override if your choice doesn't take effect.
+
+For another OpenAI-compatible **Chat Completions** server, use its API root,
+not the full `/chat/completions` URL. For example, with
+[Azure OpenAI in Microsoft Foundry](https://learn.microsoft.com/azure/foundry/openai/api-version-lifecycle)
+use `https://YOUR-RESOURCE-NAME.openai.azure.com/openai/v1/`, the deployment
+name as **Model ID** and the resource key if key authentication is enabled.
+Hosted providers receive the prompt and included context and may charge for use.
+
+Enter a provider key only in **API key**. Intelligent Terminal stores it in
+Windows Credential Manager. The agent's own sign-in requirements are separate.

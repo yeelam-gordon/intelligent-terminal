@@ -12,7 +12,7 @@
 - [What is Intelligent Terminal?](#what-is-intelligent-terminal)
 - [Try it in your workflow](#try-it-in-your-workflow)
   - [Local models and custom providers](./doc/local-models.md)
-  - [Live status for scripts](./doc/program-status.md#quickstart)
+  - [Live status for scripts](./doc/osc-7501-quickstart.md)
 - [Installing and running Intelligent Terminal](#installing-and-running-intelligent-terminal)
   - [Microsoft Store](#microsoft-store-recommended)
   - [WinGet](#winget)
@@ -51,8 +51,8 @@ Read the [announcement blog post](https://devblogs.microsoft.com/commandline/ann
 ## Try it in your workflow
 
 - **Find the one tab that needs you.** One agent is writing tests, another is waiting for permission. See which is which in the [sidebar](#sidebar) instead of cycling through tabs.
-- **Ask a local model why a command failed.** Use Ollama or LM Studio without copying the error into a browser. Prefer a hosted model? [Connect your own endpoint, including Azure OpenAI in Microsoft Foundry](./doc/local-models.md).
-- **Follow a build while you work in another tab.** See when the smoke test finishes and your script is waiting for the go-ahead to run the full suite. [Try it in PowerShell or Bash](./doc/program-status.md#quickstart).
+- **Run Copilot CLI with a local model.** Already have Ollama and Copilot CLI? Run `ollama launch copilot` and choose a local model. [Prefer the docked agent pane? Connect Ollama or LM Studio](./doc/local-models.md).
+- **Let your scripts tell you when to come back.** Switch tabs while a build runs. When the sidebar says **Permission requested**, return to approve the next step. [Try the interactive PowerShell or Python demo](./doc/osc-7501-quickstart.md).
 
 ---
 

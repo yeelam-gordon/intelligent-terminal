@@ -1,32 +1,43 @@
 #Requires -Version 7.0
-
+# Simulated release. No build or deployment commands are run.
 $ErrorActionPreference = 'Stop'
-$PSNativeCommandUseErrorActionPreference = $false
-Get-Command python -CommandType Application | Out-Null
 
-function Write-Report($State, $Text) {
-    $msg = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Text))
-    [Console]::Write("`e]7501;id=checks:state=${State}:msg=$msg`e\")
-}
-
-function Invoke-Step($Progress, $Label, $Arguments) {
-    Write-Report "working:progress=$Progress" $Label
-    python @Arguments
-    $code = $LASTEXITCODE
-    if ($code -ne 0) {
-        Write-Report error "$Label failed (exit $code)"
-        exit $code
+function Show-Stage($State, $Label, $Percent) {
+    $msg = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Label))
+    $fields = switch ($State) {
+        'working' { ":progress=$Percent" }
+        'blocked' { ':kind=permission' }
     }
+    [Console]::Write("`e]7501;id=release-demo:state=${State}${fields}:msg=$msg`e\")
+
+    $filled = [Math]::Floor($Percent / 5)
+    $bar = '#' * $filled + '-' * (20 - $filled)
+    [Console]::Write("`e[H`e[J`e[1mRelease preview`e[0m  /  simulation`n`n")
+    [Console]::WriteLine("[$bar] $Percent%`n$State | $Label`n")
 }
 
-$tests = 'build\scripts\test_ci_accessibility_payload.py'
-Invoke-Step 0 'Bytecode build' @('-m', 'py_compile', 'build\scripts\ci-accessibility-payload.py')
-Invoke-Step 50 'Smoke test' @($tests, 'PayloadTests.test_actual_sdk_recipe_and_after_build_content_are_portable')
-
-Write-Report 'blocked:kind=permission' 'Run the full payload test suite?'
-if ((Read-Host 'Run the full payload test suite? [y/N]') -eq 'y') {
-    Invoke-Step 75 'Full payload tests' @($tests)
-    Write-Report done 'All payload tests passed'
-} else {
-    Write-Report done 'Smoke test passed; full suite skipped'
+if ([Console]::IsOutputRedirected) { throw 'Run this demo in an interactive terminal.' }
+[Console]::Write("`e[?1049h")
+try {
+    do {
+        [Console]::Write("`e]7501;id=release-demo:state=clear`e\")
+        for ($i = 0; $i -lt 80; $i += 5) {
+            $stage = if ($i -lt 40) { 'Building' } else { 'Running tests' }
+            Show-Stage working $stage $i
+            Start-Sleep -Milliseconds 300
+        }
+        Show-Stage blocked 'Publish the preview?' 80
+        $answer = Read-Host '[y] Publish  [f] Simulate failure  [Enter] Skip'
+        if ($answer -eq 'y') {
+            Show-Stage working 'Publishing preview' 90
+            Start-Sleep -Seconds 1
+            Show-Stage done 'Preview published' 100
+        } elseif ($answer -eq 'f') {
+            Show-Stage error 'Publish failed' 80
+        } else {
+            Show-Stage done 'Tests passed; publish skipped' 100
+        }
+    } while ((Read-Host '[r] Replay  [Enter] Clear and exit') -eq 'r')
+} finally {
+    [Console]::Write("`e]7501;id=release-demo:state=clear`e\`e[?1049l")
 }

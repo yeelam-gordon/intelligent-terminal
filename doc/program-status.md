@@ -13,65 +13,8 @@ It is exposed as `message` in internal snapshots and events. The status line
 appends the current task's message when present; otherwise, it uses the title. Tooltips
 retain both.
 
-## Quickstart
-
-Run **one** of these scripts from the repository root in an interactive pane
-with Python 3.11+ available as `python`. Keep stdout connected to the terminal.
-No agent is required. The [Bash](samples/program-status.sh) and
-[PowerShell](samples/program-status.ps1) examples compile the CI payload tool
-to Python bytecode, then run a smoke test. They do not build or deploy Terminal.
-
-```bash
-# Git Bash with base64 and tr
-bash doc/samples/program-status.sh
-```
-
-```powershell
-# PowerShell 7
-pwsh -NoProfile -File .\doc\samples\program-status.ps1
-```
-
-Watch **Agent status** in the sidebar. The scripts send `state=working` with
-integer `progress` (0–100) and a base64 UTF-8 `msg`. At the prompt, leave the
-script waiting to see **Permission requested** (`state=blocked:kind=permission`).
-Type `y` to run the full payload suite or press Enter to skip it. The script
-reads your answer; OSC grants no permission. Success sends `done`; a failed
-build or test sends `error` and returns the failing command's exit code.
-
-For a minimal Python example, save and run this as **one script**. Each report
-uses the same task ID. Flush before starting work so progress is visible.
-
-```python
-import base64
-import subprocess
-import sys
-
-def report(state, text):
-    msg = base64.b64encode(text.encode("utf-8")).decode("ascii")
-    print(f"\x1b]7501;id=checks:state={state}:msg={msg}\x1b\\", end="", flush=True)
-
-report("working", "Running payload tests")
-code = subprocess.call([sys.executable, "build/scripts/test_ci_accessibility_payload.py"])
-if code:
-    report("error", "Tests failed")
-else:
-    report("done", "Tests passed")
-sys.exit(code)
-```
-
-A new shell prompt (OSC 133 A) removes transient states, so don't send each
-step as a separate shell command. Done and Error survive the prompt. To remove
-just this sample's result **later**, run one of these in the same pane:
-
-```bash
-printf '\033]7501;id=checks:state=clear\033\\'
-```
-
-```powershell
-[Console]::Write("`e]7501;id=checks:state=clear`e\")
-```
-
-For programs that already emit reports, see [agent adoption evidence](#agent-adoption-evidence).
+[Try the interactive sidebar demo](osc-7501-quickstart.md) in PowerShell or
+Python, or see [which agents already report status](#agent-adoption-evidence).
 
 ## Display and attention
 
