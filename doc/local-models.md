@@ -1,16 +1,19 @@
-# Use your own model in Intelligent Terminal
+# Run a model on your computer
 
-**Where do you want to work?** A shell tab runs your CLI with its own settings.
-The docked agent pane can use your recent shell output, so you can ask about
-an error without pasting it. You don't need to set up both.
+**The same local model can answer requests from a shell tab and the docked
+agent pane.** Start your model server once. Each client connects to it separately.
 
 ```mermaid
 flowchart LR
-    A["I want to..."] --> B["Use my usual CLI"]
-    A --> C["Ask about my shell output"]
-    B --> D["Shell tab: choose a model in the CLI or its launcher"]
-    C --> E["Agent pane: connect Copilot or OpenCode to my endpoint"]
+    CLI["CLI in a shell tab"] --> Server["Local model server"]
+    Pane["Agent in the docked pane"] --> Server
+    Server --> Model["Model running on your computer"]
 ```
+
+For example, `http://localhost:11434/v1` tells a client **where to send
+requests**. `qwen3:8b` tells the server **which model to run**. A launcher
+can fill these in for your [shell CLI](#run-a-cli-in-a-shell-tab). For the
+[agent pane](#connect-the-agent-pane), enter them in Settings.
 
 ## Run a CLI in a shell tab
 
@@ -42,10 +45,8 @@ Other shortcuts include [Claude Code](https://docs.ollama.com/integrations/claud
 (`ollama launch codex`) and [OpenCode](https://docs.ollama.com/integrations/opencode)
 (`ollama launch opencode`). Run `ollama launch --help` for your installed version's list.
 
-**Another CLI or server?** Check your CLI's provider settings for supported
-APIs. For example, [OpenCode](https://opencode.ai/docs/providers/) lets you
-configure providers directly. If your CLI can't use that server, try the
-[agent pane](#connect-the-agent-pane) with a supported agent.
+**Another CLI or server?** In your CLI's provider settings, check that it
+supports your server's API, then use the server's [base URL and model ID](#1-find-your-endpoint-and-model).
 
 For local inference, choose a local model, not one marked `:cloud`. Ask
 **“What does `git restore --staged` do? Don't run anything.”** In another
@@ -53,10 +54,9 @@ tab, run `ollama ps` or `lms ps` to see which models are loaded.
 
 ## Connect the agent pane
 
-Intelligent Terminal's **Custom endpoint or local model** setting works with
-**GitHub Copilot** and **OpenCode**. It requires an OpenAI-compatible **Chat
-Completions** endpoint and a model suitable for tool calls. Ollama isn't
-required. A CLI working in a shell tab doesn't imply it supports this setting.
+To ask about your recent shell output without pasting it, connect the pane
+to an OpenAI-compatible **Chat Completions** endpoint. Choose a model that
+supports tool calls.
 
 ### 1. Find your endpoint and model
 
@@ -64,7 +64,6 @@ required. A CLI working in a shell tab doesn't imply it supports this setting.
 | --- | --- | --- |
 | [Ollama](https://docs.ollama.com/openai) | `http://localhost:11434/v1` | An installed model, for example `qwen3:8b` |
 | [LM Studio](https://lmstudio.ai/docs/cli/serve/server-start) | `http://localhost:1234/v1` if started with `lms server start --port 1234` | The ID advertised by the server |
-| [Azure OpenAI in Microsoft Foundry](https://learn.microsoft.com/azure/foundry/openai/api-version-lifecycle) | `https://YOUR-RESOURCE-NAME.openai.azure.com/openai/v1/` | Your deployment name |
 | [vLLM](https://docs.vllm.ai/en/stable/serving/online_serving/) or another compatible server | Copy the API root from the server, without the final `/chat/completions` | The served model name, which may differ from the file name |
 
 **Not sure of the ID?** For a keyless local server with a `/models` route,
@@ -80,7 +79,8 @@ $url = (Read-Host 'Base URL').TrimEnd('/')
 ### 2. Connect and try it
 
 1. In **Settings > Agents > Agent pane**, select **GitHub Copilot** or
-   **OpenCode**. Expand **Custom endpoint or local model** and choose **Add endpoint**.
+   **OpenCode**. These are the two agents that support Terminal's **Custom endpoint
+   or local model** setting. Expand it and choose **Add endpoint**.
 2. Enter the **Base URL** and **Model ID**. Leave **API key** blank for a
    keyless server. Otherwise, enter the provider key here, not in the URL.
    Choose **Add and Select**, then **Save**.
@@ -89,12 +89,15 @@ $url = (Read-Host 'Base URL').TrimEnd('/')
    and where should I run it?”** Look for an explanation that Git needs a repository.
 
 Check your server's request log for `POST /v1/chat/completions` at that time.
-An answer alone doesn't prove local inference. Hosted providers receive the
-prompt and included context and may charge for usage. Intelligent Terminal
-stores provider keys in Windows Credential Manager. Agent sign-in is separate.
+An answer alone doesn't prove local inference. Intelligent Terminal stores
+provider keys in Windows Credential Manager. Agent sign-in is separate.
 
 ### What if my setup isn't listed?
 
+- **Hosted model instead of local?** For [Azure OpenAI in Microsoft Foundry](https://learn.microsoft.com/azure/foundry/openai/api-version-lifecycle),
+  use `https://YOUR-RESOURCE-NAME.openai.azure.com/openai/v1/`, the deployment
+  name as **Model ID**, and the resource key if key authentication is enabled.
+  The hosted provider receives the prompt and included context and may charge for usage.
 - **Different agent?** Use its own model configuration. If it supports ACP,
   follow the [custom agent instructions](faq.md#4-can-i-use-a-custom-acp-compatible-agent-qwen-cline-goose-cursor-)
   to connect it to the pane. Adding an ACP agent is different from adding a model endpoint.
