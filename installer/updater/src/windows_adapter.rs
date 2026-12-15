@@ -455,6 +455,9 @@ unsafe fn signer_policy(data: &WINTRUST_DATA, store: bool) -> Result<()> {
         let usage = storage.as_mut_ptr() as *mut CTL_USAGE;
         CertGetEnhancedKeyUsage(certificate, 0, Some(usage), &mut size)
             .map_err(|e| e.to_string())?;
+        if (*usage).cUsageIdentifier == 0 || (*usage).rgpszUsageIdentifier.is_null() {
+            return Err("missing required code signing / Store EKU".into());
+        }
         let oids = std::slice::from_raw_parts(
             (*usage).rgpszUsageIdentifier,
             (*usage).cUsageIdentifier as usize,

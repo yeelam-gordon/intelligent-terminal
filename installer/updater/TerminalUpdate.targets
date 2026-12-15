@@ -13,7 +13,6 @@
     <TerminalUpdateOutput>$(TerminalUpdateTargetDir)\$(TerminalUpdateRustTarget)\$(TerminalUpdateCargoProfile)\</TerminalUpdateOutput>
   </PropertyGroup>
   <ItemGroup>
-    <TerminalUpdateSource Include="$(MSBuildThisFileDirectory)src\**\*.rs;$(MSBuildThisFileDirectory)Cargo.toml;$(MSBuildThisFileDirectory)Cargo.lock;$(MSBuildThisFileDirectory)build.rs;$(MSBuildThisFileDirectory)updater.rc;$(MSBuildThisFileDirectory)updater.manifest;$(MSBuildThisFileFullPath)" />
     <Content Include="$(TerminalUpdateOutput)terminal_update.dll">
       <Link>terminal_update.dll</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
@@ -23,9 +22,8 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
   </ItemGroup>
-  <Target Name="BuildTerminalUpdater" BeforeTargets="PrepareForBuild"
-          Inputs="@(TerminalUpdateSource)"
-          Outputs="$(TerminalUpdateOutput)terminal_update.dll;$(TerminalUpdateOutput)TerminalUpdater.exe">
+  <!-- Let Cargo track freshness, including Rust flags and toolchain changes. -->
+  <Target Name="BuildTerminalUpdater" BeforeTargets="PrepareForBuild">
     <Error Condition="'$(TerminalUpdateRustTarget)'==''" Text="Unsupported updater platform: $(Platform)" />
     <Exec WorkingDirectory="$(MSBuildThisFileDirectory)"
           EnvironmentVariables="CARGO_TARGET_DIR=$(TerminalUpdateTargetDir);RUSTFLAGS=$(RUSTFLAGS) -C target-feature=+crt-static"

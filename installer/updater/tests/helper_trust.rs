@@ -4,6 +4,13 @@
 use terminal_update::helper_trust::{authorize, Signature};
 use terminal_update::windows_adapter::{signature_status, verify_helper, LockedArtifact};
 
+fn artifact_directory() -> std::path::PathBuf {
+    let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../Generated Files/self-update");
+    std::fs::create_dir_all(&directory).unwrap();
+    directory.canonicalize().unwrap()
+}
+
 #[test]
 fn signed_caller_requires_valid_identical_signer() {
     let caller = Signature::Valid([1; 32]);
@@ -62,17 +69,21 @@ fn actual_signed_matching_mismatched_and_tampered_images() {
     assert!(matches!(signature, Signature::Valid(_)));
     assert!(authorize(signature, signature).is_ok());
     assert!(authorize(signature, Signature::Unsigned).is_err());
-    let git =
-        std::path::PathBuf::from(std::env::var_os("ProgramW6432").unwrap()).join("Git/cmd/git.exe");
-    let other = signature_status(&LockedArtifact::open(&git).unwrap()).unwrap();
+    let other_path = std::env::var_os("ITU_WRONG_SIGNER")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(
+                std::env::var_os("ProgramW6432")
+                    .or_else(|| std::env::var_os("ProgramFiles"))
+                    .unwrap(),
+            )
+            .join("Git\\cmd\\git.exe")
+        });
+    let other = signature_status(&LockedArtifact::open(&other_path).unwrap()).unwrap();
     assert!(matches!(other, Signature::Valid(_)));
     assert_ne!(signature, other);
     assert!(authorize(signature, other).is_err());
-    let copy = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../Generated Files/self-update")
-        .canonicalize()
-        .unwrap()
-        .join(format!("signature-negative-{}.exe", std::process::id()));
+    let copy = artifact_directory().join(format!("signature-negative-{}.exe", std::process::id()));
     std::fs::copy(source, &copy).unwrap();
     {
         use std::io::{Seek, SeekFrom, Write};
@@ -88,11 +99,7 @@ fn actual_signed_matching_mismatched_and_tampered_images() {
 
 #[test]
 fn malformed_certificate_directory_is_not_unsigned() {
-    let copy = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../Generated Files/self-update")
-        .canonicalize()
-        .unwrap()
-        .join(format!("malformed-signature-{}.exe", std::process::id()));
+    let copy = artifact_directory().join(format!("malformed-signature-{}.exe", std::process::id()));
     let mut bytes = std::fs::read(env!("CARGO_BIN_EXE_TerminalUpdater")).unwrap();
     let pe = u32::from_le_bytes(bytes[60..64].try_into().unwrap()) as usize;
     let optional = pe + 24;

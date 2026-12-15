@@ -12,11 +12,12 @@ use std::{
 };
 use windows::{
     core::{Interface, HSTRING, PCWSTR, PWSTR},
-    ApplicationModel::Package,
+    ApplicationModel::{AppInstallerInfo, Package},
     Foundation::Uri,
     Management::Deployment::{DeploymentOptions, PackageManager},
     Storage::ApplicationData,
     Win32::{
+        Foundation::S_OK,
         Storage::Packaging::Appx::*,
         System::{Com::*, SystemInformation::*},
         UI::Shell::SHCreateStreamOnFileEx,
@@ -72,17 +73,7 @@ fn from_package(package: &Package) -> Result<Installation> {
         2 => Origin::Inbox,
         _ => Origin::Unknown,
     };
-    // A null WinRT object is projected as an error; API errors other than null must fail closed.
-    let app_installer = match package.GetAppInstallerInfo() {
-        Ok(info) => !info
-            .Uri()
-            .map_err(|e| e.to_string())?
-            .AbsoluteUri()
-            .map_err(|e| e.to_string())?
-            .is_empty(),
-        Err(e) if e.code() == windows::core::HRESULT(0x80004003u32 as i32) => false,
-        Err(e) => return Err(format!("App Installer association unavailable: {e}")),
-    };
+    let app_installer = has_app_installer(package.GetAppInstallerInfo())?;
     Ok(Installation {
         name: id.Name().map_err(|e| e.to_string())?.to_string(),
         publisher: id.Publisher().map_err(|e| e.to_string())?.to_string(),
@@ -97,6 +88,20 @@ fn from_package(package: &Package) -> Result<Installation> {
         development: package.IsDevelopmentMode().map_err(|e| e.to_string())?,
         app_installer,
     })
+}
+
+fn has_app_installer(info: windows::core::Result<AppInstallerInfo>) -> Result<bool> {
+    match info {
+        Ok(info) => Ok(!info
+            .Uri()
+            .map_err(|e| e.to_string())?
+            .AbsoluteUri()
+            .map_err(|e| e.to_string())?
+            .is_empty()),
+        // windows-rs projects a successful null interface as Error::empty() with code S_OK.
+        Err(e) if e.code() == S_OK => Ok(false),
+        Err(e) => Err(format!("App Installer association unavailable: {e}")),
+    }
 }
 
 pub fn cache() -> Result<PathBuf> {
@@ -290,4 +295,25 @@ pub fn find_installed(full_name: &str) -> Result<Installation> {
         })
         .map_err(|e| e.to_string())?;
     from_package(&package)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::{
+        core::{Error, Type},
+        Win32::Foundation::E_POINTER,
+    };
+
+    #[test]
+    fn app_installer_successful_null_is_absent() {
+        // SAFETY: null is a valid absent interface ABI value; no object is dereferenced.
+        let info = S_OK.and_then(|| unsafe { Type::from_abi(std::ptr::null_mut()) });
+        assert_eq!(has_app_installer(info), Ok(false));
+    }
+
+    #[test]
+    fn app_installer_pointer_failure_is_not_absence() {
+        assert!(has_app_installer(Err(Error::from_hresult(E_POINTER))).is_err());
+    }
 }
