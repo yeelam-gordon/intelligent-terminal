@@ -1064,8 +1064,11 @@ fn normalize_cmd_delegate_prompt(input: &str) -> String {
 /// Stage the same text that the selected proposal chat displays and Enter dispatches.
 pub(crate) fn prepare_delegate_prompts(
     set: &mut RecommendationSet,
-    mut runtime: DelegateAgentRuntime,
-) -> Option<DelegateAgentRuntime> {
+    runtime: Option<DelegateAgentRuntime>,
+) -> Result<Option<DelegateAgentRuntime>> {
+    let Some(mut runtime) = runtime else {
+        return Ok(None);
+    };
     let mut prompts = set
         .choices
         .iter_mut()
@@ -1079,7 +1082,9 @@ pub(crate) fn prepare_delegate_prompts(
             _ => None,
         })
         .peekable();
-    prompts.peek()?;
+    if prompts.peek().is_none() {
+        return Ok(None);
+    }
     runtime.commandline = resolve_commandline_executable(runtime.commandline.trim());
     if runtime.prompt_delivery == DelegatePromptDelivery::LaunchWithStartupPrompt
         && needs_shell_launch(&runtime.commandline)
@@ -1088,9 +1093,21 @@ pub(crate) fn prepare_delegate_prompts(
         // still use the existing multiline PowerShell transport for known agents.
         for input in prompts {
             *input = normalize_cmd_delegate_prompt(input);
+            // Count the complete command, reserving the launch-time UUID for
+            // agents that support it. CMD's limit is in UTF-16 code units.
+            let launch = build_delegate_launch_commandline(
+                &runtime,
+                Some(input),
+                Some("00000000-0000-0000-0000-000000000000"),
+            )?;
+            if launch.encode_utf16().count() > 8191 {
+                bail!(
+                    "The CMD launch exceeds 8191 characters. Shorten the delegated task and retry."
+                );
+            }
         }
     }
-    Some(runtime)
+    Ok(Some(runtime))
 }
 
 fn is_direct_known_agent_command(commandline: &str) -> bool {

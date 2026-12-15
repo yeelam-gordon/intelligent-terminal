@@ -29839,6 +29839,24 @@ mod five_file_projection_requirements {
             manager
                 .issue(DEFAULT_TAB_ID.into(), 99, Some("pane-9".into()), false)
                 .unwrap();
+            if exe == "copilot.cmd" {
+                let long_path = format!(r"C:\{}\copilot.cmd", "folder".repeat(34));
+                app.apply_delegate_config(&long_path, "", Some("copilot"));
+                let too_long = dispatch(
+                    &mut app,
+                    &manager,
+                    "delegate_task_in_new_workspace",
+                    json!({"summary":"Check", "task":format!("Check\n{}", "a".repeat(7994)), "placement":"new_tab"}),
+                )
+                .await;
+                assert_eq!(too_long["result"]["structuredContent"]["retryable"], true);
+                assert!(too_long["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("8191"));
+                assert!(app.current_tab().turn.recommendations().is_none());
+                app.apply_delegate_config(exe, "", Some("copilot"));
+            }
             let response = dispatch(
                 &mut app,
                 &manager,

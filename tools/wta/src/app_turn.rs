@@ -234,6 +234,7 @@ impl App {
     ) -> DirectProposalEvaluation {
         use crate::agent_tools::action_proposal::schema::{
             build_recommendation_set, parse_mcp_action_payload, parse_proposal_payload,
+            ProposalError,
         };
 
         if !self.session_to_tab.contains_key(session_id) {
@@ -307,12 +308,19 @@ impl App {
             Err(error) => return DirectProposalEvaluation::Rejected(error),
         };
 
+        let delegate = match crate::coordinator::prepare_delegate_prompts(
+            &mut recommendations,
+            configured_delegate,
+        ) {
+            Ok(delegate) => delegate,
+            Err(error) => {
+                return DirectProposalEvaluation::Rejected(ProposalError::Malformed(
+                    error.to_string(),
+                ))
+            }
+        };
         if let Some(prompt) = self.session_tab_mut(session_id).turn.prompt_mut() {
-            prompt.context.delegate = configured_delegate
-                .and_then(|runtime| {
-                    crate::coordinator::prepare_delegate_prompts(&mut recommendations, runtime)
-                })
-                .map(Box::new);
+            prompt.context.delegate = delegate.map(Box::new);
         }
 
         self.session_tab_mut(session_id)
