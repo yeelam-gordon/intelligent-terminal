@@ -51,7 +51,7 @@ Read the [announcement blog post](https://devblogs.microsoft.com/commandline/ann
 ## Try it in your workflow
 
 - **Find the one tab that needs you.** One agent is writing tests, another is waiting for permission. See which is which in the [sidebar](#sidebar) instead of cycling through tabs.
-- **Use a model you already run.** Chat with it in a shell tab or ask about a failed command in the docked agent pane. [Choose your setup: Ollama, LM Studio, or another compatible endpoint](./doc/local-models.md).
+- **Ask a local model why a command failed.** Leave the error in your terminal and ask for a fix without pasting the output. [Connect a model you already run](./doc/local-models.md).
 - **Let your scripts tell you when to come back.** Switch tabs while a build runs. When the sidebar says **Permission requested**, return to approve the next step. [Try the interactive PowerShell or Python demo](./doc/osc-7501-quickstart.md).
 
 ---
