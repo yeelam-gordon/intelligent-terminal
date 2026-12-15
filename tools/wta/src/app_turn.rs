@@ -289,21 +289,27 @@ impl App {
             Ok(wire) => wire,
             Err(error) => return DirectProposalEvaluation::Rejected(error),
         };
-        let configured_delegate_id = self
+        let configured_delegate = self
             .delegate_agents
             .as_ref()
             .and_then(|shared| shared.lock().ok())
-            .and_then(|guard| guard.first().map(|runtime| runtime.id.clone()));
-        let recommendations = match build_recommendation_set(
+            .and_then(|guard| guard.first().cloned());
+        let mut recommendations = match build_recommendation_set(
             &wire,
             is_autofix,
-            configured_delegate_id.as_deref(),
+            configured_delegate
+                .as_ref()
+                .map(|runtime| runtime.id.as_str()),
             active_target,
             self.pane_id.as_deref(),
         ) {
             Ok(set) => set,
             Err(error) => return DirectProposalEvaluation::Rejected(error),
         };
+
+        if let Some(runtime) = configured_delegate {
+            crate::coordinator::prepare_delegate_prompts(&mut recommendations, &runtime);
+        }
 
         self.session_tab_mut(session_id)
             .pending_terminal_action_proposal = Some(PendingTerminalActionProposal {
