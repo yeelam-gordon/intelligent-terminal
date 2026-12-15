@@ -13,8 +13,8 @@ It is exposed as `message` in internal snapshots and events. The status line
 appends the current task's message when present; otherwise, it uses the title. Tooltips
 retain both.
 
-[Try the interactive sidebar demo](osc-7501-quickstart.md) in PowerShell or
-Python, or see [which agents already report status](#agent-adoption-evidence).
+[Spot an agent waiting for input](osc-7501-quickstart.md#find-the-agent-waiting-for-you)
+or [try a two-tab demo with your own script](osc-7501-quickstart.md#make-your-script-ask-for-attention).
 
 ## Display and attention
 

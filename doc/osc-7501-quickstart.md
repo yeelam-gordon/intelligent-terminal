@@ -1,30 +1,77 @@
-# See program status in the Intelligent Terminal sidebar
+# Know when to come back to a terminal tab
 
-## Try it in two tabs
+## Find the agent waiting for you
 
-Start a simulated release in one tab and keep working in another. The same
-script draws a progress bar **inside the tab** and reports its state **in the
-sidebar**. Nothing is actually built or published. No agent or plugin is needed.
+You leave an agent writing tests and switch to another tab. Twenty minutes
+later you discover it spent nineteen of them waiting for your permission.
+The sidebar can show you **which tab needs an answer** while you work elsewhere.
 
-1. Show the sidebar with <kbd>Ctrl+Shift+S</kbd>. Enable **Agent status**
-   for open tabs and turn off **Agents only** so you can see ordinary shells.
-2. Download either standalone file using GitHub's **Download raw file** button.
-   Run the matching command from the folder where you saved it.
+1. Press <kbd>Ctrl+Shift+S</kbd> to show the [sidebar](../README.md#sidebar).
+   In its display options, enable **Agent status** for open tabs.
+2. Start a task in a supported CLI and switch tabs. For example, ask your
+   coding agent to review a change and run the relevant tests. Keep your
+   usual approval settings.
+3. Watch the original tab. If the agent pauses for input, look for
+   **Waiting for input** or **Permission requested**. Select that tab and
+   answer in the CLI. When the agent resumes, its status can return to **Active**.
 
-   **[PowerShell 7](samples/program-status.ps1)**
+**What will you see?** Claude Code and Codex can signal that they're waiting.
+Pi and Crush can also say what they're waiting for. Intelligent Terminal reads
+the status the CLI sends using OSC 7501, not the words it prints. A question
+in a chat reply alone won't trigger an alert. See [what each version
+reports](program-status.md#agent-adoption-evidence).
 
-   ```powershell
-   pwsh -NoProfile -File .\program-status.ps1
-   ```
+## Make your script ask for attention
 
-   **[Python 3](samples/program-status.py)**
+Your tests passed. Should the release script publish a preview? Instead of
+checking the build tab every few minutes, have the script tell you when
+it's time to decide. **All you need for this demo is PowerShell 7.**
 
-   ```shell
-   python program-status.py
-   ```
+Open two tabs. In the sidebar, show **Agent status** and turn off **Agents only**
+so ordinary shells are visible. Paste this whole block into **PowerShell 7**
+in the first tab, then switch to the second. This simulates a release without
+building or publishing anything.
 
-3. Switch tabs. Watch the first tab change from **Building** to **Running tests**
-   to **Permission requested**. Return to it and try the choices below.
+```powershell
+& {
+    function Show-Step($State, $Text) {
+        $msg = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Text))
+        [Console]::Write("`e]7501;id=preview:state=${State}:msg=$msg`e\")
+    }
+    Show-Step 'working:progress=50' 'Running tests'
+    Start-Sleep 5
+    Show-Step 'blocked:kind=permission' 'Publish the preview?'
+    $answer = Read-Host 'Publish the preview? (simulation) [y/N]'
+    if ($answer -eq 'y') {
+        Show-Step done 'Preview published (simulation)'
+    } else {
+        Show-Step done 'Tests passed; publish skipped'
+    }
+}
+```
+
+Watch the first tab change from **Active 50% · Running tests** to
+**Permission requested · Publish the preview?** Return to the first tab.
+It's still waiting. Press Enter to skip or type `y` and press Enter to
+simulate publishing. The script reports completion either way.
+
+### Try the interactive release dashboard
+
+Want to see what happens when a publish fails? Download either standalone
+file with GitHub's **Download raw file** button. Run the matching command
+from the download folder, or try both in separate tabs.
+
+**[PowerShell 7](samples/program-status.ps1)**
+
+```powershell
+pwsh -NoProfile -File .\program-status.ps1
+```
+
+**[Python 3](samples/program-status.py)**
+
+```shell
+python program-status.py
+```
 
 ```text
 Release preview  /  simulation
@@ -39,24 +86,24 @@ Type `y` or `f` and press Enter to see success or failure. Press Enter alone
 to skip publishing. At the result, type `r` and press Enter to replay, or
 press Enter alone to clear the demo's status and exit.
 
-## Add status to your own script
+### Put it in your own workflow
 
-Write an [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status)
-sequence to the terminal when your program changes state. This works over SSH
-if the sequence reaches your local terminal. Multiplexers such as tmux may
-filter it.
+The dashboard and the sidebar use the same events. To adapt the PowerShell
+example, keep `Show-Step` and the task ID, then move the calls next to the
+work your script already does:
 
-Paste this **whole block** into PowerShell 7. Leave the question unanswered
-while you switch tabs, then come back and enter a project name.
+| When | What to report |
+| --- | --- |
+| Starting tests | `Show-Step working 'Running tests'` (omit the percentage if unknown) |
+| A test fails | `Show-Step error 'Tests failed'` before returning the failing exit code |
+| About to ask for approval | `Show-Step 'blocked:kind=permission' 'Publish the preview?'` before your existing prompt |
+| Approved and publishing | `Show-Step working 'Publishing preview'` |
+| Publish succeeds | `Show-Step done 'Preview published'` |
 
-```powershell
-& {
-    [Console]::Write("`e]7501;id=demo:state=blocked:kind=question`a")
-    $name = Read-Host 'What is the project name?'
-    [Console]::WriteLine("Project: $name")
-    [Console]::Write("`e]7501;id=demo:state=clear`a")
-}
-```
+These updates use [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status).
+The script still asks for and enforces approval. Reporting a state does neither.
+Over SSH the sequences must reach your local terminal; multiplexers such as
+tmux can filter them.
 
 In Bash, paste this **whole block**. It reports a checkpoint,
 then waits for your input. The `msg` field is the text `Running tests` encoded
@@ -75,9 +122,8 @@ as base64 UTF-8. OSC only reports the state; `read` is what pauses the script.
 Send `state=done` on success or `state=error` on failure. Use `clear` to
 remove a result, not immediately after reporting it. Keep reports inside the
 running script: a new shell prompt can clear transient states.
-See the [protocol examples](https://www.superlogical.com/rex/docs/build/program-status#examples),
-[how status and attention work](program-status.md)
-and [what Claude Code, Codex, Pi and Crush report](program-status.md#agent-adoption-evidence).
+See the [protocol examples](https://www.superlogical.com/rex/docs/build/program-status#examples)
+and [how status and attention work](program-status.md).
 
 ## If you can't change the program
 
