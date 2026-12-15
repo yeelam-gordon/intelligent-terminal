@@ -19,7 +19,7 @@ pub struct SupportedDelegateAgent {
     pub description: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DelegateAgentRuntime {
     pub id: String,
     pub name: String,
@@ -329,7 +329,10 @@ pub async fn run_recommendation_executor(
     delegate_agents: Arc<std::sync::Mutex<Vec<DelegateAgentRuntime>>>,
 ) {
     while let Some(mut exec) = rx.recv().await {
-        let delegate_agents = delegate_agents.lock().unwrap().clone();
+        let delegate_agents = match exec.context.delegate.take() {
+            Some(runtime) => vec![*runtime],
+            None => delegate_agents.lock().unwrap().clone(),
+        };
         if let Some(run) = exec.run {
             // Emit both on the consumer: a successful send can wake this task
             // before the UI finishes finalizing the confirmation.
@@ -1021,7 +1024,7 @@ fn build_delegate_launch_commandline(
                 // Keep the existing multiline PowerShell transport for known
                 // agents (#403). Only prompts actually passed to cmd /c need
                 // normalization, including context added by direct delegation.
-                if use_cmd && uses_multiline_powershell(commandline, input) {
+                if use_cmd && input.contains('\n') && is_direct_known_agent_command(commandline) {
                     return Ok(build_shell_multiline_delegate_launch(
                         commandline,
                         profile,
@@ -1048,10 +1051,6 @@ fn build_delegate_launch_commandline(
     Ok(raw)
 }
 
-fn uses_multiline_powershell(commandline: &str, input: &str) -> bool {
-    input.contains('\n') && is_direct_known_agent_command(commandline)
-}
-
 const CMD_PROMPT_REPLACEMENTS: [char; 10] = [
     '"', '%', '!', '\r', '\n', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
 ];
@@ -1065,34 +1064,33 @@ fn normalize_cmd_delegate_prompt(input: &str) -> String {
 /// Stage the same text that the selected proposal chat displays and Enter dispatches.
 pub(crate) fn prepare_delegate_prompts(
     set: &mut RecommendationSet,
-    runtime: &DelegateAgentRuntime,
-) {
-    if runtime.prompt_delivery != DelegatePromptDelivery::LaunchWithStartupPrompt {
-        return;
-    }
-    let commandline = runtime.commandline.trim();
-    let use_cmd = std::cell::LazyCell::new(|| {
-        needs_shell_launch(&resolve_commandline_executable(commandline))
-    });
-    for action in set
+    mut runtime: DelegateAgentRuntime,
+) -> Option<DelegateAgentRuntime> {
+    let mut prompts = set
         .choices
         .iter_mut()
         .flat_map(|choice| &mut choice.actions)
+        .filter_map(|action| match action {
+            RecommendedAction::OpenAndSend {
+                agent: Some(_),
+                input,
+                ..
+            } => Some(input),
+            _ => None,
+        })
+        .peekable();
+    prompts.peek()?;
+    runtime.commandline = resolve_commandline_executable(runtime.commandline.trim());
+    if runtime.prompt_delivery == DelegatePromptDelivery::LaunchWithStartupPrompt
+        && needs_shell_launch(&runtime.commandline)
     {
-        if let RecommendedAction::OpenAndSend {
-            agent: Some(_),
-            input,
-            ..
-        } = action
-        {
-            if input.contains(CMD_PROMPT_REPLACEMENTS)
-                && !uses_multiline_powershell(commandline, input)
-                && *use_cmd
-            {
-                *input = normalize_cmd_delegate_prompt(input);
-            }
+        // Prepare a single-line proposal before approval. Direct delegation can
+        // still use the existing multiline PowerShell transport for known agents.
+        for input in prompts {
+            *input = normalize_cmd_delegate_prompt(input);
         }
     }
+    Some(runtime)
 }
 
 fn is_direct_known_agent_command(commandline: &str) -> bool {

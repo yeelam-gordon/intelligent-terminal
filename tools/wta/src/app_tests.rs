@@ -28490,6 +28490,7 @@ fn stage_surfaced_recommendation(
         submitted_at_unix_s: 0.0,
         context: TurnContext {
             target_pane_id: target_pane_id.map(str::to_string),
+            ..TurnContext::default()
         },
         autofix: target_pane_id.map(|_| AutofixContext { generation: 0 }),
     };
@@ -29821,7 +29822,10 @@ mod five_file_projection_requirements {
             "abc ".repeat(300),
             "xyz ".repeat(300)
         );
-        for exe in ["custom.cmd", "custom.exe"] {
+        for (exe, replacement) in [
+            ("copilot.cmd", "copilot.exe"),
+            ("copilot.exe", "copilot.cmd"),
+        ] {
             let mut app = test_app();
             app.state = ConnectionState::Connected;
             app.current_tab_mut().pane_open = true;
@@ -29846,11 +29850,12 @@ mod five_file_projection_requirements {
                 response["result"]["structuredContent"]["status"],
                 "accepted"
             );
-            let (head, expected) = if exe == "custom.cmd" {
+            let (head, expected) = if exe == "copilot.cmd" {
                 ("HEAD '50'''", task.replace("\"50%!\r\n", "'50'''"))
             } else {
                 ("HEAD \"50%!", task.clone())
             };
+            app.apply_delegate_config(replacement, "", Some("copilot"));
             let mut visible = String::new();
             for code in [KeyCode::PageUp, KeyCode::PageDown] {
                 for _ in 0..30 {
@@ -29874,6 +29879,10 @@ mod five_file_projection_requirements {
                 .unwrap()
                 .try_recv()
                 .unwrap();
+            assert_eq!(
+                execution.context.delegate.as_ref().unwrap().commandline,
+                exe
+            );
             assert!(matches!(&execution.choice.actions[0],
                 crate::coordinator::RecommendedAction::OpenAndSend { input, .. } if input == &expected));
         }

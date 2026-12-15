@@ -307,8 +307,12 @@ impl App {
             Err(error) => return DirectProposalEvaluation::Rejected(error),
         };
 
-        if let Some(runtime) = configured_delegate {
-            crate::coordinator::prepare_delegate_prompts(&mut recommendations, &runtime);
+        if let Some(prompt) = self.session_tab_mut(session_id).turn.prompt_mut() {
+            prompt.context.delegate = configured_delegate
+                .and_then(|runtime| {
+                    crate::coordinator::prepare_delegate_prompts(&mut recommendations, runtime)
+                })
+                .map(Box::new);
         }
 
         self.session_tab_mut(session_id)
