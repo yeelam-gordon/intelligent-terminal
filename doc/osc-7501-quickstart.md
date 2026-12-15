@@ -6,6 +6,11 @@ You leave an agent writing tests and switch to another tab. Twenty minutes
 later you discover it spent nineteen of them waiting for your permission.
 The sidebar can show you **which tab needs an answer** while you work elsewhere.
 
+![The active PowerShell simulation is running tests at 55%. The background Pi tab shows Waiting for input.](images/pi-waiting-for-input.png)
+
+Here, Pi is waiting for a test-suite choice in an extension dialog. The
+PowerShell simulation stays in view. You can answer Pi without interrupting it.
+
 1. Press <kbd>Ctrl+Shift+S</kbd> to show the [sidebar](../README.md#sidebar).
    In its display options, enable **Agent status** for open tabs.
 2. Start a task in a supported CLI and switch tabs. For example, ask your
@@ -73,18 +78,13 @@ pwsh -NoProfile -File .\program-status.ps1
 python program-status.py
 ```
 
-```text
-Release preview  /  simulation
+![PowerShell shows Error: Publish failed. Python shows Permission requested while the dashboard waits at 80% for a decision.](images/script-permission-request.png)
 
-[################----] 80%
-blocked | Publish the preview?
-
-[y] Publish  [f] Simulate failure  [Enter] Skip
-```
-
-Type `y` or `f` and press Enter to see success or failure. Press Enter alone
-to skip publishing. At the result, type `r` and press Enter to replay, or
-press Enter alone to clear the demo's status and exit.
+To reproduce the screenshot, type `f` and press Enter in PowerShell, then
+switch to Python. The sidebar keeps the failure visible while Python waits
+for approval. Type `y` and press Enter to simulate success, or press Enter
+alone to skip. At the result, type `r` and press Enter to replay, or press
+Enter alone to clear the demo's status and exit.
 
 ### Put it in your own workflow
 

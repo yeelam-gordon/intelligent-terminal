@@ -5,6 +5,12 @@ Ask the agent pane to explain the error without pasting the output, then have
 it write a function that finds slow build steps. You'll run the function on
 the same data in the same shell.
 
+![PowerShell cannot find duration_ms. The local model identifies semicolons and totals 11,000 ms. PowerShell confirms 11000.](images/local-model-csv-check.png)
+
+These excerpts show a direct request to `qwen3:0.6b` through Ollama's local
+API and a check in PowerShell. The walkthrough below uses the agent pane
+instead, with a model that supports coding tools.
+
 Already connected a local model? [Try the build report](#diagnose-the-missing-column).
 
 ## Connect a local model
@@ -62,6 +68,8 @@ marked `:cloud` if you want local inference.
    keyless server. Choose **Add and Select**, then **Save**.
 3. Press <kbd>Ctrl+Shift+.</kbd> to open the agent pane. Enter `/model`
    there and look for your model ID marked **(BYOK)**. Press **Esc** to return.
+
+![Add custom endpoint with the Ollama base URL, the exact model ID qwen3.5:9b, and the optional API key left blank.](images/local-model-endpoint.png)
 
 Terminal also supports Claude Code, Codex, Gemini and Antigravity in the pane.
 Only Copilot and OpenCode use this shared endpoint setting. Other agents
