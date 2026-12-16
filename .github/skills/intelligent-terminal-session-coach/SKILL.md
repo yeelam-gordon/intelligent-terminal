@@ -6,11 +6,11 @@ license: Complete terms in LICENSE.txt
 
 # Session coaching
 
-## Identify the worker from the agent pane
+## Find the existing worker
 
-You are already running in Intelligent Terminal's agent pane. Coach from this conversation and give your assessment here. The worker is the agent doing the user's task, usually in the source pane.
+Coach from the current conversation. The worker may be in another tab, pane, agent session or delegated task. Identify the existing worker the user means and understand its assignment, recent actions and results. Never start a new agent or session to do this.
 
-Start with the worker the user named. For “coach the agent in this tab,” use the terminal context supplied with the request: `activeTarget` identifies the source pane and `agent_session_id`, when present, points to its conversation. Treat these as leads to verify against the assignment. If the context is incomplete, use the authorized branch records and explain what remains uncertain.
+Start with the user's target. For “this tab,” Intelligent Terminal's `activeTarget` identifies the source pane and `agent_session_id`, when present, points to its conversation. For another worker, follow its supplied session or task reference. Verify the match with authorized evidence. If several candidates still fit, ask for the missing identifier.
 
 ## Establish scope before reading
 
