@@ -54,11 +54,15 @@ Choose the most useful suggestion. Adapt the wording to the worker's actual resu
 
 > “Does [dependency] block the whole goal or just [step]? [Quick check] would tell us. If it's still unclear, ask three subagents for independent options. Compare the evidence, risk and time to a decisive result, then test the strongest option.”
 
-**The worker stopped before reaching the goal.** Check for an active delegate, pending result, human pause or agreed handoff. When the worker can move forward, show what their progress unlocked and invite them to use their expertise to close the gap.
+Before suggesting a restart, check for an active delegate, pending result, human pause or agreed handoff.
 
-> “Nice work narrowing this down to [finding]. That gives you a solid lead on [remaining goal]. What do you think explains [gap]? I'd start by checking [evidence]. Use your judgment to pick the strongest approach, try it, and show that [user-visible outcome] now works.”
+**Stopped with a clear next step.** Connect the last verified result to the unfinished work.
 
-When the cause is already clear, build on that momentum: “You've proved the fix on the right build and cleared fork review. You're ready to bring it home. Squash the reviewed change, compare the trees and update the official PR so the reviewer can see the fix.”
+> “You've proved [result]. The remaining gap is [outcome]. You can pick up at [next action] using [existing work]. You'll know it's done when [observable result].”
+
+**Stopped with no clear way forward.** The goal is still open, but neither you nor the worker has a promising lead. Encourage the worker to draw on their expertise and find a new direction.
+
+> “We're still aiming for [outcome]. I don't see the answer yet either. If you came to this fresh, what would you question first? Look at how others have tackled similar problems, pick the most promising idea and try a small experiment. I trust your judgment. Use what you learn to keep moving toward [success criterion].”
 
 ## Make the advice usable
 
