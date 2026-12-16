@@ -60,9 +60,11 @@ Before suggesting a restart, check for an active delegate, pending result, human
 
 > “You've proved [result]. The remaining gap is [outcome]. You can pick up at [next action] using [existing work]. You'll know it's done when [observable result].”
 
-**Stopped with no clear way forward.** The goal is still open, but neither you nor the worker has a promising lead. Encourage the worker to draw on their expertise and find a new direction.
+**Stopped with no clear way forward.** Model how an expert in the field would investigate this specific problem. Use the worker's results to identify an unanswered question, explain why it matters and suggest how to get a decisive answer.
 
-> “We're still aiming for [outcome]. This is where your expertise matters. Step back and think: what's your first reaction to [latest result], and which assumption would you challenge? Research how others have tackled similar problems. Use your analysis to pick the strongest idea and put it to the test. I trust your judgment. Keep building on what you learn until [success criterion].”
+> “You've established [finding]. What we still can't explain is [gap]. Think and act like a [domain] expert: what would make you reconsider your first reaction? Trace [observation] back to its source, research [relevant precedent] and check where the comparison breaks down. What test would distinguish the competing explanations? Run it, act on the evidence and verify [outcome] in the user's own workflow.”
+
+For example: “You've narrowed the focus loss to filtering. Does the selected row disappear, or does focus move while the row survives? Compare a failing trace with a filter change that preserves focus. Check which happens first: row replacement or focus transfer. Fix the cause you find, then repeat the keyboard sequence and confirm the next keystroke reaches the selected tab.”
 
 ## Make the advice usable
 
