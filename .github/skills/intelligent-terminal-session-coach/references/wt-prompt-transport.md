@@ -10,12 +10,13 @@ installed `wtcli` help and always use a known, explicit target.
   the worker's conversation or prove progress.
 - **ACP helper:** Resolve the actual running host's
   [runtime state directory](../../../../AGENTS.md#runtime-data-and-diagnostics).
-  In a bounded read of its `agent-pane-sessions.jsonl`, match the verified
-  provider, location, and ACP `session_id` to `pane_session_id`. The index is
-  historical provenance, not live proof. Confirm the current association
-  with owning tab or process evidence and `wtcli --json pane-status -t <pane-guid>`.
-  A qualified helper can be observed with
-  `wtcli --json capture-pane -t <pane-guid> --max-lines 20`; the native
+  Use trusted live session or attachment evidence that binds the verified
+  provider, location, and ACP `session_id` to the current helper pane GUID.
+  A bounded read of `agent-pane-sessions.jsonl` may locate a candidate, but
+  the index can be stale after resume and is not required. `pane-status`
+  can confirm pane liveness, not which conversation it hosts. If the live
+  association cannot be verified, report that limitation. Observe a bound
+  helper with `wtcli --json capture-pane -t <pane-guid> --max-lines 20`; the native
   `get-pane-context` query does not resolve helper panes. Do not substitute
   the helper's source pane or pick the newest session.
 
