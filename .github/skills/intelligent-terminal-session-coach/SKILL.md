@@ -54,9 +54,11 @@ Choose the most useful suggestion. Adapt the wording to the worker's actual resu
 
 > “Does [dependency] block the whole goal or just [step]? [Quick check] would tell us. If it's still unclear, ask three subagents for independent options. Compare the evidence, risk and time to a decisive result, then test the strongest option.”
 
-**Stopped short of the goal.** Check for an active delegate, pending result, human pause or agreed handoff before suggesting a restart.
+**The worker stopped before reaching the goal.** Check for an active delegate, pending result, human pause or agreed handoff. When the worker can move forward, show what their progress unlocked and invite them to use their expertise to close the gap.
 
-> “You've proved [result]. The remaining gap is [outcome]. You can pick up at [next action] using [existing work]. You'll know it's done when [observable result].”
+> “Nice work narrowing this down to [finding]. That gives you a solid lead on [remaining goal]. What do you think explains [gap]? I'd start by checking [evidence]. Use your judgment to pick the strongest approach, try it, and show that [user-visible outcome] now works.”
+
+When the cause is already clear, build on that momentum: “You've proved the fix on the right build and cleared fork review. You're ready to bring it home. Squash the reviewed change, compare the trees and update the official PR so the reviewer can see the fix.”
 
 ## Make the advice usable
 
