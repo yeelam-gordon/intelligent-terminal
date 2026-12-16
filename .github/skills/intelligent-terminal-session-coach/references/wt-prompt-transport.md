@@ -1,39 +1,37 @@
 # WT prompt transport
 
-Use only for an authorized advisory reminder to a verified worker whose
-prompt and input receipts can be inspected. WT access does not confer consent;
-follow host approvals and the [terminal security model](../../../../doc/security-model.md).
-Wait for an idle agent composer. Do not use a returned shell, a running
-interactive command, a permission dialog, an existing draft, or an ambiguous
-target. If a host cannot reliably show composer state or worker input receipts,
-do not send.
+## Resolve the worker in Intelligent Terminal
 
-1. **Discover without sending.** Resolve `wtcli` through the agent-owned
-   shell and read `wtcli --help` and relevant subcommand help. Check support
-   for explicit targets and bounded reads. For an authorized native source
-   pane, `wtcli --json get-pane-context -t <pane-guid> --max-lines 12 --max-chars 1600`
-   can supplement the binding; `wtcli --json capture-pane -t <pane-guid> --max-lines 20`
-   can supplement composer observation. Do not search other panes to find a
-   plausible target. A conversation ID or a source pane associated with a
-   helper is not proof of the helper's input endpoint.
-2. **Prepare and recheck.** Record one pending message with a unique
-   `[monitor:<receipt>]` tag and `[source:coach]` so the worker can distinguish
-   advice from human instruction. Use concise, single-line advisory prose
-   without private transcript excerpts, executable commands, or control
-   characters. Reconfirm current identity, authority, and an empty agent
-   composer immediately before typing.
-3. **Type, inspect, then submit.** In the agent-owned shell, use
-   `wtcli send-keys -t <pane-guid> --raw <message>` with the message passed
-   as one literal argument, never as interpolated shell code. Inspect for an
-   exact composer match and unchanged target and input state. Only then use
-   `wtcli send-keys -t <pane-guid> Enter` separately. On any mismatch, stop
-   without clearing, correcting, or submitting the draft. Do not substitute
-   MCP insertion, event publication, focus changes, or other key sequences.
-4. **Verify receipt.** Look for the exact tag in a subsequent input event in
-   the bound worker conversation. A successful CLI exit or a visible draft
-   does not establish receipt. If either action or receipt is uncertain,
-   keep the send pending and inspect fresh evidence without retrying. Record
-   “unconfirmed” if no receipt can be established.
+Use bounded, read-only queries through the agent-owned shell. Verify the
+installed `wtcli` help and always use a known, explicit target.
 
-For profile or skill maintenance, use help and source inspection only. Do not
-exercise the send procedure against real sessions.
+- **Native pane:** `wtcli --json get-pane-context -t <pane-guid> --max-lines 12 --max-chars 1600`
+  can corroborate an authorized binding. Pane output alone does not establish
+  the worker's conversation or prove progress.
+- **ACP helper:** Resolve the actual running host's
+  [runtime state directory](../../../../AGENTS.md#runtime-data-and-diagnostics).
+  In a bounded read of its `agent-pane-sessions.jsonl`, match the verified
+  provider, location, and ACP `session_id` to `pane_session_id`. The index is
+  historical provenance, not live proof. Confirm the current association
+  with owning tab or process evidence and `wtcli --json pane-status -t <pane-guid>`.
+  A qualified helper can be observed with
+  `wtcli --json capture-pane -t <pane-guid> --max-lines 20`; the native
+  `get-pane-context` query does not resolve helper panes. Do not substitute
+  the helper's source pane or pick the newest session.
+
+## Send only through a session-bound prompt capability
+
+Follow host approvals and the [terminal security model](../../../../doc/security-model.md).
+An explicit coaching assignment permits advice, not general terminal input.
+Submit only if the host offers a prompt operation that targets the verified
+worker conversation, rejects stale or changed input state, and exposes a
+verifiable receipt. `wtcli send-keys` does not provide that contract; checking
+a composer before a separate keypress does not make it safe. Do not substitute
+shell-command insertion, keystrokes, or event publication. Without a suitable
+capability, report the limitation and best supported advice in the coach's
+own response.
+
+For a supported send, record one pending message with `[source:coach]` and a
+unique `[monitor:<receipt>]` tag before submitting. Verify the exact receipt
+in the bound conversation. A successful tool exit is not receipt. If receipt
+is uncertain, keep the send pending and inspect fresh evidence; do not retry.

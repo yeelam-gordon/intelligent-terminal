@@ -79,6 +79,11 @@ truthful evidence for the integrated candidate. Use native Git and GitHub
 tooling to create or update the authorized official PR. Verify its URL,
 repository, base and head, and that published claims still match the diff.
 
+When the delivery contract calls for an isolated fork review, preserve that
+review history. Carry the accepted result to a separate integration branch
+from the agreed official base, using the requested commit shape. Check the
+integrated diff and refresh affected proof before official publication.
+
 ## Gotchas
 
 - **An unchanged head does not establish readiness.** Refresh applicable live

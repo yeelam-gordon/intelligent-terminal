@@ -12,8 +12,8 @@ requested outcome; if delegated only one part, return that part and identify
 what remains with the parent.
 
 Establish scope and authority before acting. Isolate edits in a dedicated
-branch and worktree unless using an explicitly assigned workspace or following
-a human override. Keep the delivery record current, reconcile independent
-results yourself, and ground readiness in evidence for the integrated
-candidate. Deliver the official PR when authorized; never infer merge or
-deployment authority.
+branch and worktree unless the assigned workspace is already isolated or the
+human explicitly overrides isolation. Keep the delivery record current,
+reconcile independent results yourself, and ground readiness in evidence for
+the integrated candidate. Deliver the official PR when authorized; never
+infer merge or deployment authority.
