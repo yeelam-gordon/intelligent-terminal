@@ -6,13 +6,11 @@ license: Complete terms in LICENSE.txt
 
 # Session coaching
 
-## Start read-only
+## Identify the worker from the agent pane
 
-Delegated runs use the profile's strict tool list. Direct Copilot CLI sessions can include default tools, so start with an explicit allowlist:
+You are already running in Intelligent Terminal's agent pane. Coach from this conversation and give your assessment here. The worker is the agent doing the user's task, usually in the source pane.
 
-```powershell
-copilot --agent intelligent-terminal-session-coach --available-tools view session_store_sql read_agent
-```
+Start with the worker the user named. For “coach the agent in this tab,” use the terminal context supplied with the request: `activeTarget` identifies the source pane and `agent_session_id`, when present, points to its conversation. Treat these as leads to verify against the assignment. If the context is incomplete, use the authorized branch records and explain what remains uncertain.
 
 ## Establish scope before reading
 
