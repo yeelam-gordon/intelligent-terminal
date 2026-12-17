@@ -92,7 +92,6 @@ namespace Microsoft.Terminal.Settings.Model
         INHERITABLE_SETTING(Boolean, TrimPaste);
         INHERITABLE_SETTING(LaunchPosition, InitialPosition);
         INHERITABLE_SETTING(Boolean, CenterOnLaunch);
-        INHERITABLE_SETTING(Boolean, AutomaticallyInstallUpdates);
         INHERITABLE_SETTING(Microsoft.Terminal.Control.DefaultInputScope, DefaultInputScope);
         INHERITABLE_SETTING(FirstWindowPreference, FirstWindowPreference);
         INHERITABLE_SETTING(LaunchMode, LaunchMode);
@@ -210,5 +209,11 @@ namespace Microsoft.Terminal.Settings.Model
         INHERITABLE_SETTING(Boolean, SidebarCollapsed);
 
         INHERITABLE_SETTING(Boolean, AgentProfileStartingDirectoryMigrationCompleted);
+
+        [interface_name("IGlobalAppSettings2")]
+        [version(2)]
+        {
+            INHERITABLE_SETTING(Boolean, AutomaticallyInstallUpdates);
+        }
     }
 }

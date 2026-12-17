@@ -38,7 +38,6 @@ namespace Microsoft.Terminal.Settings.Editor
         IObservableVector<Microsoft.Terminal.Settings.Editor.EnumEntry> WindowingBehaviorList { get; };
 
         PERMANENT_OBSERVABLE_PROJECTED_SETTING(Boolean, CenterOnLaunch);
-        PERMANENT_OBSERVABLE_PROJECTED_SETTING(Boolean, AutomaticallyInstallUpdates);
         PERMANENT_OBSERVABLE_PROJECTED_SETTING(Int32, InitialRows);
         PERMANENT_OBSERVABLE_PROJECTED_SETTING(Int32, InitialCols);
 
@@ -46,5 +45,11 @@ namespace Microsoft.Terminal.Settings.Editor
         Boolean StartOnUserLoginAvailable { get; };
         Boolean StartOnUserLoginConfigurable { get; };
         String StartOnUserLoginStatefulHelpText { get; };
+
+        [interface_name("ILaunchViewModel2")]
+        [version(2)]
+        {
+            PERMANENT_OBSERVABLE_PROJECTED_SETTING(Boolean, AutomaticallyInstallUpdates);
+        }
     }
 }

@@ -9571,6 +9571,7 @@ namespace winrt::TerminalApp::implementation
         newTabFlyout.Opening([weakThis{ get_weak() }, snoozedUpdateItem](auto&&, auto&&) {
             if (auto page{ weakThis.get() })
             {
+                page->_RefreshSelfUpdateNotice();
                 snoozedUpdateItem.Visibility(page->_CanInstallSnoozedSelfUpdate() ? Visibility::Visible : Visibility::Collapsed);
                 page->_FocusCurrentTab(true);
 
