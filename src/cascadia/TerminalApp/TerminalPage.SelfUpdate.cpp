@@ -25,11 +25,11 @@ namespace
     {
         try
         {
-            const auto values = Windows::Storage::ApplicationData::Current().LocalSettings().Values();
-            if (const auto record = values.TryLookup(reminderKey).try_as<Windows::Storage::ApplicationDataCompositeValue>())
+            const auto values = winrt::Windows::Storage::ApplicationData::Current().LocalSettings().Values();
+            if (const auto record = values.TryLookup(reminderKey).try_as<winrt::Windows::Storage::ApplicationDataCompositeValue>())
             {
-                const auto version = unbox_value_or<hstring>(record.TryLookup(L"Version"), {});
-                const auto expires = unbox_value_or<int64_t>(record.TryLookup(L"ExpiresUnixMilliseconds"), 0);
+                const auto version = unbox_value_or<hstring>(record.TryLookup(L"Version"), hstring{});
+                const auto expires = unbox_value_or<int64_t>(record.TryLookup(L"ExpiresUnixMilliseconds"), int64_t{ 0 });
                 if (!version.empty() && expires > 0)
                 {
                     return Notice::Reminder{ std::wstring{ version }, Notice::UtcTime{ std::chrono::milliseconds{ expires } } };
@@ -44,11 +44,11 @@ namespace
     {
         try
         {
-            Windows::Storage::ApplicationDataCompositeValue record;
+            winrt::Windows::Storage::ApplicationDataCompositeValue record;
             record.Insert(L"Version", box_value(hstring{ reminder.version }));
             record.Insert(L"ExpiresUnixMilliseconds", box_value(reminder.expires.time_since_epoch().count()));
             // Write version and deadline together in package-private state, not settings.json.
-            Windows::Storage::ApplicationData::Current().LocalSettings().Values().Insert(reminderKey, record);
+            winrt::Windows::Storage::ApplicationData::Current().LocalSettings().Values().Insert(reminderKey, record);
             return true;
         }
         CATCH_LOG();
