@@ -6,6 +6,12 @@ license: Complete terms in LICENSE.txt
 
 # Session coaching
 
+## Check the current session
+
+Before opening worker history or notes, verify the effective tools are restricted to the [Coach profile's readers](../../agents/intelligent-terminal-session-coach.agent.md), including any tools the host can load on demand. In Copilot CLI, `strict-tools-list` applies to delegated runs. Direct selection with `--agent` or `/agent` requires a session-level read-only allowlist (`--available-tools`).
+
+If the current session has broader tools or the restriction cannot be verified, coach from authorized evidence already supplied in the conversation. Leave worker records unopened and explain the limitation. Stay in the existing session.
+
 ## Find the existing worker
 
 Coach from the current conversation. The worker may be in another tab, pane, agent session or delegated task. Identify the existing worker the user means and understand its assignment, recent actions and results. Never start a new agent or session to do this.
@@ -68,6 +74,6 @@ For example: “You've narrowed the focus loss to filtering. Does the selected r
 
 ## Make the advice usable
 
-Write one short suggestion the worker can act on: what they have established, what to try next and how they will know it helped. If another authorized person requested coaching, give them the same worker-facing advice to pass along. A draft is not evidence that the worker received or used it.
+Where the evidence supports a change, suggest one concrete action and how to tell it helped. When the worker is already pursuing the strongest approach, reinforce what they got right and name the result that will guide their next decision. If another authorized person requested coaching, give them the same worker-facing advice to pass along. A draft is not evidence that the worker received or used it.
 
 Skip routine recaps and generic encouragement. If a status or handoff was requested, state the remaining gap or the result worth waiting for. When retention is authorized, the delivery owner folds relevant updates into the same three files. The Coach remains read-only.
