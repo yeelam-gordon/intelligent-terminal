@@ -870,10 +870,7 @@ pub(crate) fn stage_automatic(settings_path: &Path) -> Result<()> {
     }
     if consent_file(settings_path).ok().flatten().is_none() {
         if let Some(cache) = PendingStore::existing(Duration::from_secs(5))? {
-            if let Some(mut pending) = cache.load()? {
-                pending.arm(false);
-                cache.save(&pending)?;
-            }
+            cache.disarm_if_opted_out(settings_path)?;
         }
         return Ok(());
     }

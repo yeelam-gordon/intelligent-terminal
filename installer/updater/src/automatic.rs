@@ -181,6 +181,22 @@ impl PendingStore {
         Ok(Some(record))
     }
 
+    pub(crate) fn disarm_if_opted_out(&self, settings_path: &Path) -> Result<()> {
+        // The caller's preliminary observation may predate a newer refresh.
+        // Re-read consent while this store owns the publication lock.
+        if consent_file(settings_path).ok().flatten().is_some() {
+            return Ok(());
+        }
+        if let Some(mut pending) = self
+            .load()?
+            .filter(|pending| pending.state == PendingState::Ready)
+        {
+            pending.arm(false);
+            self.save(&pending)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn save(&self, record: &Pending) -> Result<()> {
         // SAFETY: CoCreateGuid returns an owned value, retaining no arguments.
         let id = unsafe { CoCreateGuid().map_err(|e| e.to_string())? };
@@ -290,6 +306,58 @@ pub fn opted_in(settings: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_opt_out_cannot_demote_a_newer_opt_in_publication() {
+        // SAFETY: CoCreateGuid returns an owned identifier for this private fixture.
+        let id = unsafe { CoCreateGuid().unwrap() };
+        let root = std::env::temp_dir().join(format!("itu-auto-consent-{id:?}"));
+        let settings = root.join("settings.json");
+        let older = Version([1, 0, 0, 0]);
+        let newer = Version([1, 1, 0, 0]);
+
+        let newer_refresh = PendingStore::acquire_in(root.clone(), Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        fs::write(&settings, r#"{"automaticallyInstallUpdates":false}"#).unwrap();
+        // The older refresh observes opt-out while the newer refresh owns
+        // the cache lock, so the former cannot act on its observation yet.
+        assert!(consent_file(&settings).unwrap().is_none());
+        assert!(PendingStore::acquire_in(root.clone(), Duration::ZERO)
+            .unwrap()
+            .is_none());
+
+        fs::write(&settings, r#"{"automaticallyInstallUpdates":true}"#).unwrap();
+        let mut pending =
+            Pending::verified("installed".into(), format!("{id:?}"), newer, Ok(())).unwrap();
+        pending.arm(true);
+        newer_refresh.save(&pending).unwrap();
+        drop(newer_refresh);
+
+        let older_refresh = PendingStore::acquire_in(root.clone(), Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        older_refresh.disarm_if_opted_out(&settings).unwrap();
+        assert!(older_refresh
+            .load()
+            .unwrap()
+            .unwrap()
+            .claim(true, "installed", older));
+
+        fs::write(&settings, r#"{"automaticallyInstallUpdates":false}"#).unwrap();
+        older_refresh.disarm_if_opted_out(&settings).unwrap();
+        assert!(!older_refresh
+            .load()
+            .unwrap()
+            .unwrap()
+            .claim(true, "installed", older));
+        pending.consume();
+        older_refresh.save(&pending).unwrap();
+        older_refresh.disarm_if_opted_out(&settings).unwrap();
+        assert!(older_refresh.load().unwrap().unwrap().is_consumed());
+        drop(older_refresh);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn publication_and_claim_survive_restart_under_exclusive_lock() {
