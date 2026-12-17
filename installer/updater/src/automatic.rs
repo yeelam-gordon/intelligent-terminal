@@ -72,8 +72,8 @@ impl Pending {
         self.state = PendingState::Consumed;
     }
 
-    pub(crate) fn reusable(&self, _full_name: &str, _version: Version) -> bool {
-        false
+    pub(crate) fn reusable(&self, full_name: &str, version: Version) -> bool {
+        self.parent_full_name == full_name && self.version == version
     }
 
     pub(crate) fn claim(&mut self, consent: bool, full_name: &str, installed: Version) -> bool {
@@ -199,6 +199,13 @@ pub(crate) fn consent_file(path: &Path) -> Result<Option<LockedArtifact>> {
     Ok((settings.len() <= 8 * 1024 * 1024 && opted_in(&settings)).then_some(file))
 }
 
+pub(crate) fn deploy_then_relaunch(
+    deploy: impl FnOnce() -> Result<()>,
+    _relaunch: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    deploy()
+}
+
 pub fn opted_in(settings: &str) -> bool {
     let options = ParseOptions {
         allow_comments: true,
@@ -262,6 +269,27 @@ mod tests {
             assert!(pending.reusable("installed", version));
             assert!(!pending.reusable("other install", version));
             assert!(!pending.reusable("installed", Version([1, 2, 0, 0])));
+        }
+
+        #[test]
+        fn after_handoff_both_deployment_outcomes_replay_exactly_once() {
+            use std::cell::RefCell;
+
+            for succeeds in [false, true] {
+                let calls = RefCell::new(Vec::new());
+                let result = deploy_then_relaunch(
+                    || {
+                        calls.borrow_mut().push("deploy");
+                        if succeeds { Ok(()) } else { Err("busy".into()) }
+                    },
+                    || {
+                        calls.borrow_mut().push("relaunch");
+                        Ok(())
+                    },
+                );
+                assert_eq!(calls.into_inner(), ["deploy", "relaunch"]);
+                assert_eq!(result.is_ok(), succeeds);
+            }
         }
         pending.consume();
         assert!(pending.reusable("installed", version));
