@@ -13,7 +13,9 @@ the exact expiry instant is not suppressed. With automatic installation on,
 neither show the snooze action nor honor a saved snooze.
 
 × still dismisses only this process's notice and does not change the stored
-reminder. Checking still runs and future install consent is unchanged. The
+reminder. Checking still runs, and a deliberate update action from the
+new-tab menu remains available during the snooze. Future install consent
+and its confirmation/restore flow are unchanged. The
 explicit action requests persistence; if persistence fails, do not claim a
 cross-launch snooze. Use the existing compact card and keyboard ordering.
 
