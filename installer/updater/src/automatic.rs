@@ -270,29 +270,29 @@ mod tests {
             assert!(!pending.reusable("other install", version));
             assert!(!pending.reusable("installed", Version([1, 2, 0, 0])));
         }
-
-        #[test]
-        fn after_handoff_both_deployment_outcomes_replay_exactly_once() {
-            use std::cell::RefCell;
-
-            for succeeds in [false, true] {
-                let calls = RefCell::new(Vec::new());
-                let result = deploy_then_relaunch(
-                    || {
-                        calls.borrow_mut().push("deploy");
-                        if succeeds { Ok(()) } else { Err("busy".into()) }
-                    },
-                    || {
-                        calls.borrow_mut().push("relaunch");
-                        Ok(())
-                    },
-                );
-                assert_eq!(calls.into_inner(), ["deploy", "relaunch"]);
-                assert_eq!(result.is_ok(), succeeds);
-            }
-        }
         pending.consume();
         assert!(pending.reusable("installed", version));
+    }
+
+    #[test]
+    fn after_handoff_both_deployment_outcomes_replay_exactly_once() {
+        use std::cell::RefCell;
+
+        for succeeds in [false, true] {
+            let calls = RefCell::new(Vec::new());
+            let result = deploy_then_relaunch(
+                || {
+                    calls.borrow_mut().push("deploy");
+                    if succeeds { Ok(()) } else { Err("busy".into()) }
+                },
+                || {
+                    calls.borrow_mut().push("relaunch");
+                    Ok(())
+                },
+            );
+            assert_eq!(calls.into_inner(), ["deploy", "relaunch"]);
+            assert_eq!(result.is_ok(), succeeds);
+        }
     }
 
     #[test]
