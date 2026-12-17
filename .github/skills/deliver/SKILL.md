@@ -1,5 +1,5 @@
 ---
-name: intelligent-terminal-pr-delivery
+name: deliver
 description: 'Use to deliver an Intelligent Terminal change as a pull request or resume a stalled delivery.'
 license: Complete terms in LICENSE.txt
 ---
