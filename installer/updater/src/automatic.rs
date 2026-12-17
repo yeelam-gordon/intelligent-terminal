@@ -3,8 +3,29 @@
 
 use jsonc_parser::{ast::Value, parse_to_ast, CollectOptions, ParseOptions};
 use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{ErrorKind, Read, Write},
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
+};
+use windows::{
+    core::GUID,
+    Win32::{
+        Foundation::ERROR_SHARING_VIOLATION,
+        Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT},
+        System::Com::CoCreateGuid,
+    },
+};
 
-use crate::{policy::Version, Result};
+use crate::{
+    package,
+    policy::Version,
+    windows_adapter::{pin_ancestors, LockedArtifact},
+    Result,
+};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Pending {
@@ -23,20 +44,159 @@ enum PendingState {
 
 impl Pending {
     pub(crate) fn verified(
-        _parent_full_name: String,
-        _directory: String,
-        _version: Version,
+        parent_full_name: String,
+        directory: String,
+        version: Version,
         trust: Result<()>,
     ) -> Result<Self> {
         trust?;
-        Err("automatic stage publication not implemented".into())
+        Ok(Self {
+            parent_full_name,
+            directory,
+            version,
+            state: PendingState::Verified,
+        })
     }
 
-    pub(crate) fn arm(&mut self, _consent: bool) {}
+    pub(crate) fn arm(&mut self, consent: bool) {
+        if self.state != PendingState::Consumed {
+            self.state = if consent {
+                PendingState::Ready
+            } else {
+                PendingState::Verified
+            };
+        }
+    }
 
-    pub(crate) fn claim(&mut self, _consent: bool, _full_name: &str, _installed: Version) -> bool {
+    pub(crate) fn consume(&mut self) {
+        self.state = PendingState::Consumed;
+    }
+
+    pub(crate) fn reusable(&self, _full_name: &str, _version: Version) -> bool {
         false
     }
+
+    pub(crate) fn claim(&mut self, consent: bool, full_name: &str, installed: Version) -> bool {
+        if !consent {
+            self.arm(false);
+            return false;
+        }
+        if self.state != PendingState::Ready
+            || self.parent_full_name != full_name
+            || self.version <= installed
+        {
+            return false;
+        }
+        self.consume();
+        true
+    }
+}
+
+const RECORD: &str = "verified-update.json";
+
+/// Serializes stage producers and changes to the single, untrusted cache record.
+pub(crate) struct PendingStore {
+    pub(crate) root: PathBuf,
+    _lock: File,
+    _guards: Vec<File>,
+}
+
+impl PendingStore {
+    pub(crate) fn acquire(timeout: Duration) -> Result<Option<Self>> {
+        let root = package::cache()?;
+        fs::create_dir_all(&root).map_err(|e| format!("update cache: {e}"))?;
+        let guards = pin_ancestors(&root)?;
+        let started = Instant::now();
+        let lock = loop {
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+                .open(root.join("verified-update.lock"))
+            {
+                Ok(file) => break file,
+                Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) => {
+                    if started.elapsed() >= timeout {
+                        return Ok(None);
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                Err(e) => return Err(format!("update cache lock: {e}")),
+            }
+        };
+        let metadata = lock.metadata().map_err(|e| e.to_string())?;
+        if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err("invalid update cache lock".into());
+        }
+        Ok(Some(Self {
+            root,
+            _lock: lock,
+            _guards: guards,
+        }))
+    }
+
+    pub(crate) fn load(&self) -> Result<Option<Pending>> {
+        let path = self.root.join(RECORD);
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("update cache record: {e}")),
+            Ok(_) => {}
+        }
+        let artifact = LockedArtifact::open(&path)?;
+        let mut bytes = Vec::new();
+        artifact
+            .file
+            .take(4097)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("update cache record: {e}"))?;
+        if bytes.len() > 4096 {
+            return Err("oversized update cache record".into());
+        }
+        let record: Pending = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if !GUID::try_from(record.directory.as_str())
+            .is_ok_and(|id| format!("{id:?}").eq_ignore_ascii_case(&record.directory))
+        {
+            return Err("invalid update cache directory".into());
+        }
+        Ok(Some(record))
+    }
+
+    pub(crate) fn save(&self, record: &Pending) -> Result<()> {
+        // SAFETY: CoCreateGuid returns an owned value, retaining no arguments.
+        let id = unsafe { CoCreateGuid().map_err(|e| e.to_string())? };
+        let tmp = self.root.join(format!("{id:?}.json"));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("create update cache record: {e}"))?;
+        let result = (|| {
+            serde_json::to_writer(&mut file, record).map_err(|e| e.to_string())?;
+            file.flush().map_err(|e| e.to_string())?;
+            file.sync_all().map_err(|e| e.to_string())?;
+            drop(file);
+            fs::rename(&tmp, self.root.join(RECORD)).map_err(|e| format!("publish update cache: {e}"))
+        })();
+        if result.is_err() {
+            // Best-effort cleanup of this uniquely created temporary record.
+            let _ = fs::remove_file(tmp);
+        }
+        result
+    }
+}
+
+/// Denies writes and replacement until publication or the deployment decision.
+pub(crate) fn consent_file(path: &Path) -> Result<Option<LockedArtifact>> {
+    let file = LockedArtifact::open(path)?;
+    let mut settings = String::new();
+    (&file.file)
+        .take(8 * 1024 * 1024 + 1)
+        .read_to_string(&mut settings)
+        .map_err(|e| format!("read update consent: {e}"))?;
+    Ok((settings.len() <= 8 * 1024 * 1024 && opted_in(&settings)).then_some(file))
 }
 
 pub fn opted_in(settings: &str) -> bool {
@@ -91,6 +251,20 @@ mod tests {
         pending.arm(true);
         assert!(!pending.claim(true, "installed", installed), "already used");
         assert_eq!(pending.version, newer, "still reusable by manual update");
+    }
+
+    #[test]
+    fn manual_can_reuse_same_verified_download_in_both_states() {
+        let version = Version([1, 1, 0, 0]);
+        let mut pending = Pending::verified("installed".into(), "stage".into(), version, Ok(())).unwrap();
+        for setting in [false, true] {
+            pending.arm(setting);
+            assert!(pending.reusable("installed", version));
+            assert!(!pending.reusable("other install", version));
+            assert!(!pending.reusable("installed", Version([1, 2, 0, 0])));
+        }
+        pending.consume();
+        assert!(pending.reusable("installed", version));
     }
 
     #[test]
