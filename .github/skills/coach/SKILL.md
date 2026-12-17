@@ -88,7 +88,7 @@ If the worker called Coach, reply directly. For a separate worker, return one `[
 
 ### Terminal draft fallback
 
-When the calling agent can verify the current worker pane GUID and an empty, visible agent composer, it can insert a draft using the verified installation's absolute `wtcli.exe` path. Pass plain, single-line advice as one literal argument, without commands or control characters.
+For a coaching assignment that covers terminal drafts, the caller can insert advice throughout that assignment. Verify the current worker pane GUID and an empty, visible agent composer before each insertion. Use the verified installation's absolute `wtcli.exe` path and pass plain, single-line advice as one literal argument, without commands or control characters.
 
 ```powershell
 & $verifiedWtcli send-keys -t $workerPaneGuid --raw $prompt
