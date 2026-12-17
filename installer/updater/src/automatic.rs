@@ -2,6 +2,42 @@
 // Licensed under the MIT license.
 
 use jsonc_parser::{ast::Value, parse_to_ast, CollectOptions, ParseOptions};
+use serde::{Deserialize, Serialize};
+
+use crate::{policy::Version, Result};
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct Pending {
+    pub(crate) parent_full_name: String,
+    pub(crate) directory: String,
+    pub(crate) version: Version,
+    state: PendingState,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+enum PendingState {
+    Verified,
+    Ready,
+    Consumed,
+}
+
+impl Pending {
+    pub(crate) fn verified(
+        _parent_full_name: String,
+        _directory: String,
+        _version: Version,
+        trust: Result<()>,
+    ) -> Result<Self> {
+        trust?;
+        Err("automatic stage publication not implemented".into())
+    }
+
+    pub(crate) fn arm(&mut self, _consent: bool) {}
+
+    pub(crate) fn claim(&mut self, _consent: bool, _full_name: &str, _installed: Version) -> bool {
+        false
+    }
+}
 
 pub fn opted_in(settings: &str) -> bool {
     let options = ParseOptions {
@@ -34,6 +70,28 @@ pub fn opted_in(settings: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_stage_requires_verification_and_fresh_consent_for_one_claim() {
+        let installed = Version([1, 0, 0, 0]);
+        let newer = Version([1, 1, 0, 0]);
+        let make = |trust| Pending::verified("installed".into(), "stage".into(), newer, trust);
+        assert!(make(Err("signature rejected".into())).is_err());
+        let mut pending = make(Ok(())).unwrap();
+        assert!(!pending.claim(true, "installed", installed), "unarmed");
+
+        pending.arm(true);
+        assert!(!pending.claim(true, "different installation", installed));
+        assert!(!pending.claim(true, "installed", newer), "not newer");
+        assert!(!pending.claim(false, "installed", installed), "opted out");
+        assert!(!pending.claim(true, "installed", installed), "not rearmed");
+
+        pending.arm(true);
+        assert!(pending.claim(true, "installed", installed));
+        pending.arm(true);
+        assert!(!pending.claim(true, "installed", installed), "already used");
+        assert_eq!(pending.version, newer, "still reusable by manual update");
+    }
 
     #[test]
     fn only_a_single_explicit_root_boolean_grants_consent() {
