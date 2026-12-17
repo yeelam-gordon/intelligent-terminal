@@ -135,4 +135,5 @@ int __stdcall wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int nCmdShow)
 
     const auto emperor = std::make_shared<::WindowEmperor>();
     emperor->HandleCommandlineArgs(nCmdShow);
+    return 0;
 }
