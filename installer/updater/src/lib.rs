@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+pub mod automatic;
 pub mod deployment;
 pub mod engine;
 pub mod ffi;
