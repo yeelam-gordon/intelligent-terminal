@@ -13,6 +13,11 @@ check-only preferences do not. The ordinary sidebar check and manual
 confirmation stay available. Closing the notice is not an opt-out. Turning
 the setting off invalidates pending automatic work.
 
+The automatic producer and manual preparation serialize payload staging and
+reuse a matching, reverified download. Cache state does not grant consent
+or gate the manual confirmation. A deliberate manual install still uses the
+same confirmation and restore choice in both toggle states.
+
 Reuse the Rust updater in `installer/updater`. WinUI owns editing and
 localizing the setting. The Win32 entry point calls Rust before creating
 `WindowEmperor`, which covers normal, new-window and headless/COM invocations
@@ -53,7 +58,9 @@ sequenceDiagram
 ## Coordination and failure rules
 
 * Serialize the early decision and any helper transaction separately from
-  Terminal's command forwarding mutex. Include other sessions and elevations
+  Terminal's command forwarding mutex. The helper owns a machine-wide
+  servicing lease before it signals Ready and retains it through replay,
+  including after the bootstrap exits. Include other sessions and elevations
   when checking live host processes. Retain the exact bootstrap process
   handle for handoff. A concurrent launch may conservatively suppress the
   attempt; serialization must never make two launches both eligible. If an
@@ -62,8 +69,9 @@ sequenceDiagram
 * The pending record is not trust evidence. Reopen protected files, bind them
   to the registered installation and the checked version, reverify origin,
   publisher, signature and payload, and hold the existing staging locks.
-  Persist only after verification and atomically remove the launch claim
-  before a committed handoff. Discard invalid, stale and canceled entries.
+  Persist only after verification and atomically consume the launch claim
+  between Ready and the committed handoff. A failed preflight leaves the
+  stage retryable. Invalid or stale entries cannot authorize handoff.
   The manual one-shot engine and its startup-restore choice are unchanged.
 * Do not read or write the restore preference in the automatic updater.
   Forward the original argument string, working directory, environment and
@@ -71,7 +79,10 @@ sequenceDiagram
   that the registered launch target is the same family. If the relaunch
   mechanism cannot be established, do not hand off. Failure before handoff
   continues in the current process. After handoff, the helper attempts one
-  launch of the registered version even if deployment fails. A consumed
+  launch of the registered version even if deployment fails. An expired
+  shutdown deadline denies deployment, but the committed helper still waits
+  for the exact bootstrap to exit before replay. Automatic deployment requests
+  cancellation on timeout and allows a short settlement interval. A consumed
   stage prevents the replay from requesting the same update again.
 
 ## Proof

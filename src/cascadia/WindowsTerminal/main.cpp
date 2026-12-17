@@ -5,6 +5,8 @@
 #include "WindowEmperor.h"
 #include "resource.h"
 #include "../types/inc/User32Utils.hpp"
+#include "../inc/TerminalUpdateClient.h"
+#include <WtExeUtils.h>
 #include <WilErrorReporting.h>
 
 using namespace winrt;
@@ -105,6 +107,17 @@ int __stdcall wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int nCmdShow)
     // This should only be applicable to developer versions. The package installation process
     // should choose and install the correct one from the bundle.
     EnsureNativeArchitecture();
+
+    // This precedes both STA initialization and normal command forwarding,
+    // including the headless COM activation path. Rust owns the decision.
+    try
+    {
+        if (IsPackaged() && ::TerminalApp::SelfUpdate::Client::StartAutomatic(nCmdShow))
+        {
+            return 0;
+        }
+    }
+    CATCH_LOG();
 
     // Make sure to call this so we get WM_POINTER messages.
     EnableMouseInPointer(true);

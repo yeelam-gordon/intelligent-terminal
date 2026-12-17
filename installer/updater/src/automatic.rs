@@ -103,7 +103,19 @@ pub(crate) struct PendingStore {
 
 impl PendingStore {
     pub(crate) fn acquire(timeout: Duration) -> Result<Option<Self>> {
+        Self::acquire_in(package::cache()?, timeout)
+    }
+
+    pub(crate) fn existing(timeout: Duration) -> Result<Option<Self>> {
         let root = package::cache()?;
+        match fs::symlink_metadata(&root) {
+            Ok(_) => Self::acquire_in(root, timeout),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!("update cache: {error}")),
+        }
+    }
+
+    fn acquire_in(root: PathBuf, timeout: Duration) -> Result<Option<Self>> {
         fs::create_dir_all(&root).map_err(|e| format!("update cache: {e}"))?;
         let guards = pin_ancestors(&root)?;
         let started = Instant::now();
@@ -122,6 +134,7 @@ impl PendingStore {
                     if started.elapsed() >= timeout {
                         return Ok(None);
                     }
+
                     thread::sleep(Duration::from_millis(100));
                 }
                 Err(e) => return Err(format!("update cache lock: {e}")),
@@ -178,7 +191,8 @@ impl PendingStore {
             file.flush().map_err(|e| e.to_string())?;
             file.sync_all().map_err(|e| e.to_string())?;
             drop(file);
-            fs::rename(&tmp, self.root.join(RECORD)).map_err(|e| format!("publish update cache: {e}"))
+            fs::rename(&tmp, self.root.join(RECORD))
+                .map_err(|e| format!("publish update cache: {e}"))
         })();
         if result.is_err() {
             // Best-effort cleanup of this uniquely created temporary record.
@@ -201,9 +215,44 @@ pub(crate) fn consent_file(path: &Path) -> Result<Option<LockedArtifact>> {
 
 pub(crate) fn deploy_then_relaunch(
     deploy: impl FnOnce() -> Result<()>,
-    _relaunch: impl FnOnce() -> Result<()>,
+    relaunch: impl FnOnce(bool) -> Result<()>,
 ) -> Result<()> {
-    deploy()
+    let deployment = deploy();
+    let launch = relaunch(deployment.is_ok());
+    match (deployment, launch) {
+        (Err(deployment), Err(launch)) => Err(format!("{deployment}; relaunch: {launch}")),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn settle_bootstrap(
+    gate: Result<bool>,
+    committed: impl FnOnce() -> bool,
+    wait_for_exit: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
+    if matches!(gate, Ok(true)) {
+        return Ok(true);
+    }
+    if !committed() {
+        return Err(gate
+            .err()
+            .unwrap_or_else(|| "invocation was not handed off".into()));
+    }
+    // The deploy deadline is not a replay deadline. Once committed, this
+    // helper owns the invocation but must not replay while the bootstrap lives.
+    wait_for_exit()?;
+    Ok(false)
+}
+
+pub(crate) fn commit_manual(
+    invalidate_cache: impl FnOnce() -> Result<()>,
+    commit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    // Cache maintenance is optional for Manual Install. The helper owns the
+    // servicing lease, so cache failure must not undo the user's confirmation.
+    let _ = invalidate_cache();
+    commit()
 }
 
 pub fn opted_in(settings: &str) -> bool {
@@ -239,6 +288,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn publication_and_claim_survive_restart_under_exclusive_lock() {
+        let id = unsafe { CoCreateGuid().unwrap() };
+        let root = std::env::temp_dir().join(format!("itu-auto-{id:?}"));
+        let store = PendingStore::acquire_in(root.clone(), Duration::ZERO)
+            .unwrap()
+            .expect("first updater must acquire fresh fixture");
+        let contender = PendingStore::acquire_in(root.clone(), Duration::ZERO).unwrap();
+        assert!(contender.is_none(), "must not have two cache producers");
+
+        let installed = Version([1, 0, 0, 0]);
+        let mut pending = Pending::verified(
+            "installed".into(),
+            format!("{id:?}"),
+            Version([1, 1, 0, 0]),
+            Ok(()),
+        )
+        .unwrap();
+        pending.arm(true);
+        store.save(&pending).unwrap();
+        drop(store);
+
+        let store = PendingStore::acquire_in(root.clone(), Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        let mut reopened = store.load().unwrap().unwrap();
+        assert!(reopened.claim(true, "installed", installed));
+        store.save(&reopened).unwrap();
+        drop(store);
+
+        let store = PendingStore::acquire_in(root.clone(), Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        assert!(!store
+            .load()
+            .unwrap()
+            .unwrap()
+            .claim(true, "installed", installed));
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn pending_stage_requires_verification_and_fresh_consent_for_one_claim() {
         let installed = Version([1, 0, 0, 0]);
         let newer = Version([1, 1, 0, 0]);
@@ -263,7 +354,8 @@ mod tests {
     #[test]
     fn manual_can_reuse_same_verified_download_in_both_states() {
         let version = Version([1, 1, 0, 0]);
-        let mut pending = Pending::verified("installed".into(), "stage".into(), version, Ok(())).unwrap();
+        let mut pending =
+            Pending::verified("installed".into(), "stage".into(), version, Ok(())).unwrap();
         for setting in [false, true] {
             pending.arm(setting);
             assert!(pending.reusable("installed", version));
@@ -283,9 +375,14 @@ mod tests {
             let result = deploy_then_relaunch(
                 || {
                     calls.borrow_mut().push("deploy");
-                    if succeeds { Ok(()) } else { Err("busy".into()) }
+                    if succeeds {
+                        Ok(())
+                    } else {
+                        Err("busy".into())
+                    }
                 },
-                || {
+                |deployed| {
+                    assert_eq!(deployed, succeeds);
                     calls.borrow_mut().push("relaunch");
                     Ok(())
                 },
@@ -293,6 +390,43 @@ mod tests {
             assert_eq!(calls.into_inner(), ["deploy", "relaunch"]);
             assert_eq!(result.is_ok(), succeeds);
         }
+    }
+
+    #[test]
+    fn cache_invalidation_failure_does_not_break_confirmed_manual_update() {
+        let mut committed = false;
+        assert!(commit_manual(
+            || Err("cache busy".into()),
+            || {
+                committed = true;
+                Ok(())
+            },
+        )
+        .is_ok());
+        assert!(committed);
+    }
+
+    #[test]
+    fn committed_timeout_waits_for_exact_bootstrap_exit_but_disallows_deployment() {
+        let mut waited = false;
+        let deploy = settle_bootstrap(
+            Ok(false),
+            || true,
+            || {
+                waited = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!deploy);
+        assert!(waited);
+        assert!(settle_bootstrap(Ok(false), || false, || panic!("not owned")).is_err());
+        assert!(settle_bootstrap(
+            Ok(true),
+            || panic!("already allowed"),
+            || panic!("already exited")
+        )
+        .unwrap());
     }
 
     #[test]
@@ -313,7 +447,10 @@ mod tests {
             r#"{"automaticallyInstallUpdates": true} {}"#,
             r#"{"automaticallyInstallUpdates": true, broken"#,
         ] {
-            assert!(!opted_in(settings), "incorrectly granted consent: {settings}");
+            assert!(
+                !opted_in(settings),
+                "incorrectly granted consent: {settings}"
+            );
         }
     }
 }
