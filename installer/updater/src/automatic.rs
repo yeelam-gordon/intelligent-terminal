@@ -72,6 +72,10 @@ impl Pending {
         self.state = PendingState::Consumed;
     }
 
+    pub(crate) fn is_consumed(&self) -> bool {
+        self.state == PendingState::Consumed
+    }
+
     pub(crate) fn reusable(&self, full_name: &str, version: Version) -> bool {
         self.parent_full_name == full_name && self.version == version
     }

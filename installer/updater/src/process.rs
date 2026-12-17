@@ -161,7 +161,83 @@ pub struct WindowsPlatform {
     cache: Option<PendingStore>,
     cached: Option<Pending>,
     settings_path: Option<PathBuf>,
+    reverified_in_place: bool,
 }
+
+fn reopen_automatic_cache<T>(
+    automatic: bool,
+    cached: Option<&Pending>,
+    reopen: impl FnOnce(&Pending) -> Result<T>,
+) -> Result<Option<T>> {
+    let Some(cached) = cached.filter(|_| automatic) else {
+        return Ok(None);
+    };
+    match reopen(cached) {
+        Ok(stage) => Ok(Some(stage)),
+        Err(error) if cached.is_consumed() => Err(error),
+        // A broken unconsumed cache can be replaced by a newly verified download.
+        Err(_) => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn automatic_cache_reopens_in_place_and_manual_does_not_use_that_route() {
+        let version = Version([1, 0, 0, 1]);
+        let cached = Pending::verified(
+            "installed".into(),
+            "verified-directory".into(),
+            version,
+            Ok(()),
+        )
+        .unwrap();
+        let reused =
+            reopen_automatic_cache(true, Some(&cached), |record| Ok(record.directory.clone()))
+                .unwrap();
+        assert_eq!(reused.as_deref(), Some("verified-directory"));
+        assert_eq!(
+            reopen_automatic_cache::<()>(false, Some(&cached), |_| panic!(
+                "manual stages separately"
+            ))
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            reopen_automatic_cache::<()>(true, None, |_| panic!("no cache")).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn invalid_cache_can_be_rebuilt_but_cannot_revive_a_consumed_attempt() {
+        let version = Version([1, 0, 0, 1]);
+        let mut cached = Pending::verified(
+            "installed".into(),
+            "verified-directory".into(),
+            version,
+            Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            reopen_automatic_cache(true, Some(&cached), |_| Err::<(), _>(
+                "cached verification failed".into()
+            ))
+            .unwrap(),
+            None
+        );
+        cached.consume();
+        assert!(
+            reopen_automatic_cache(true, Some(&cached), |_| Err::<(), _>(
+                "cached verification failed".into()
+            ))
+            .is_err()
+        );
+    }
+}
+
 impl WindowsPlatform {
     pub fn new() -> Self {
         Self {
@@ -170,6 +246,7 @@ impl WindowsPlatform {
             cache: None,
             cached: None,
             settings_path: None,
+            reverified_in_place: false,
         }
     }
 
@@ -303,6 +380,41 @@ impl Platform for WindowsPlatform {
         let root = &cache.root;
         let root_guards = pin_ancestors(&root)?;
         let cached = cache.load().ok().flatten();
+        let package = windows::ApplicationModel::Package::Current().map_err(|e| e.to_string())?;
+        let package_id = package.Id().map_err(|e| e.to_string())?;
+        let parent_full_name = package_id
+            .FullName()
+            .map_err(|e| e.to_string())?
+            .to_string();
+        let automatic = self.settings_path.is_some();
+        self.reverified_in_place = false;
+        if let Some(stage) = reopen_automatic_cache(
+            automatic,
+            cached
+                .as_ref()
+                .filter(|record| record.reusable(&parent_full_name, update.version)),
+            |record| {
+                let stage = Staged::reopen(&cache, record, &package, installed)?;
+                if stage
+                    .bundle
+                    .file
+                    .metadata()
+                    .map_err(|e| e.to_string())?
+                    .len()
+                    != update.size
+                {
+                    return Err("cached bundle size differs from the release".into());
+                }
+                Ok(stage)
+            },
+        )? {
+            // Reopen retains the original directory and both reverified handles.
+            self.staged = Some(stage);
+            self.cached = cached;
+            self.cache = Some(cache);
+            self.reverified_in_place = true;
+            return Ok(());
+        }
         let keep = cached.as_ref().map(|record| root.join(&record.directory));
         reclaim_attempts(root, keep.as_deref());
         // SAFETY: CoCreateGuid returns a new GUID without retained pointers.
@@ -316,12 +428,6 @@ impl Platform for WindowsPlatform {
         cleanup.armed = true;
         let helper_path = directory.join("TerminalUpdater.exe");
         let bundle_path = directory.join("update.msixbundle");
-        let package = windows::ApplicationModel::Package::Current().map_err(|e| e.to_string())?;
-        let package_id = package.Id().map_err(|e| e.to_string())?;
-        let parent_full_name = package_id
-            .FullName()
-            .map_err(|e| e.to_string())?
-            .to_string();
         let source_root = PathBuf::from(
             package
                 .InstalledLocation()
@@ -368,7 +474,7 @@ impl Platform for WindowsPlatform {
             .open(&bundle_path)
             .map_err(|e| e.to_string())?;
         let cached_bundle = cached
-            .filter(|record| record.reusable(&parent_full_name, update.version))
+            .filter(|record| !automatic && record.reusable(&parent_full_name, update.version))
             .and_then(|record| {
                 let directory = root.join(&record.directory);
                 let _guard = pin_private_directory(&directory).ok()?;
@@ -430,11 +536,19 @@ impl Platform for WindowsPlatform {
     }
     fn verify(&mut self, artifact: Artifact, update: &Update) -> Result<()> {
         let stage = self.staged.as_ref().ok_or("not staged")?;
+        if stage.version != update.version {
+            return Err("prepared stage version changed".into());
+        }
         match artifact {
+            // The cache hit already held and verified both artifacts. The
+            // engine still reaches publish only after both verification steps.
+            Artifact::Helper if self.reverified_in_place => Ok(()),
             Artifact::Helper => verify_helper(&stage.helper, stage.caller_signature),
             Artifact::Bundle => {
-                verify_signature(&stage.bundle, None, stage.store)?;
-                package::verify_bundle(&stage.bundle, update.version)?;
+                if !self.reverified_in_place {
+                    verify_signature(&stage.bundle, None, stage.store)?;
+                    package::verify_bundle(&stage.bundle, update.version)?;
+                }
                 let result = self.publish_verified_stage(update.version);
                 if self.settings_path.is_some() {
                     result
