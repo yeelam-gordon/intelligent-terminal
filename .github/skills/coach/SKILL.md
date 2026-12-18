@@ -62,9 +62,9 @@ Be direct about the gap and generous with credit the worker has earned. Show wha
 
 > “You've finished [prerequisite]. That unlocks [independent task] right now. Start it alongside [operation] and give [owner] a clear result to bring back. When [operation] finishes, you'll have both pieces to decide [next decision].”
 
-**Repeated fixes, same failure.** Help the worker [test the shared assumption](../pr-delivery/SKILL.md#choose-proof-that-fits-the-change) by identifying where two explanations predict different results.
+**Repeated fixes, same failure.** Name the [shared assumption](../pr-delivery/SKILL.md#choose-proof-that-fits-the-change) and suggest one observation that could overturn it.
 
-> “Both rendering changes left the duplicate row. Is it already present in the data? Compare the model and the screen for the same resume. If the model has two copies, trace where the second one entered. If it has one, follow that row into the view.”
+> “You've doubled the timeout twice and the upload still fails. Both changes assume the server needs more time. Before raising it again, check the request trace. Did the upload even reach the server? If not, follow the request from the client and find where it stopped.”
 
 **Priority drift.** Connect the progress already made to the missing outcome.
 
