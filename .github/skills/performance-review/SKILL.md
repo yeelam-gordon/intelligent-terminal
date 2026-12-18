@@ -107,6 +107,8 @@ runtime/cost. Record the native OS, architecture, tooling and measurement
 conditions. Noisy measurements need at least three samples and their spread;
 cross-platform timings remain evidence for the platform actually measured.
 
+For timing comparisons, alternate baseline and candidate runs under matching conditions to expose order effects. Compare completed work and error counts before crediting a speedup: a faster run that skipped rows or failed requests does not establish lower cost for the same work.
+
 ## Triage and repair
 
 Classify each candidate as HIGH, MEDIUM or LOW before choosing its disposition.

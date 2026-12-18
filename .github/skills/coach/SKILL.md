@@ -62,6 +62,10 @@ Be direct about the gap and generous with credit the worker has earned. Show wha
 
 > “You've finished [prerequisite]. That unlocks [independent task] right now. Start it alongside [operation] and give [owner] a clear result to bring back. When [operation] finishes, you'll have both pieces to decide [next decision].”
 
+**Repeated fixes, same failure.** Help the worker [test the shared assumption](../pr-delivery/SKILL.md#choose-proof-that-fits-the-change) by identifying where two explanations predict different results.
+
+> “Both rendering changes left the duplicate row. Is it already present in the data? Compare the model and the screen for the same resume. If the model has two copies, trace where the second one entered. If it has one, follow that row into the view.”
+
 **Priority drift.** Connect the progress already made to the missing outcome.
 
 > “You've settled [question]. That's enough to move on. Pause [lower priority]. The user still needs [outcome], and [existing result] gives you a way to prove it. Take [action] now and show [decisive evidence].”
