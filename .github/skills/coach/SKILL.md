@@ -64,7 +64,7 @@ Be direct about the gap and generous with credit the worker has earned. Show wha
 
 **Repeated fixes, same failure.** Name the [shared assumption](../pr-delivery/SKILL.md#choose-proof-that-fits-the-change) and suggest one observation that could overturn it.
 
-> “You've doubled the timeout twice and the upload still fails. Both changes assume the server needs more time. Before raising it again, check the request trace. Did the upload even reach the server? If not, follow the request from the client and find where it stopped.”
+> “You've tried [first fix] and [second fix], and [same failure] persists. That's a useful clue. Both fixes assume [shared assumption]. Before trying another variation, run [quick check]. If you see [result that rules it out], shift your investigation to [alternative explanation].”
 
 **Priority drift.** Connect the progress already made to the missing outcome.
 
