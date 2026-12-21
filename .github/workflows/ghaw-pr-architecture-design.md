@@ -166,13 +166,14 @@ safe-outputs:
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
       env:
         COMPARISON_BASE: ${{ needs.prepare.outputs.comparison_base }}
+        REVIEW_MODE: ${{ needs.prepare.outputs.mode }}
       with:
         script: |
           const { readFileSync, writeFileSync } = require('node:fs');
           const { pathToFileURL } = require('node:url');
           const output = '/tmp/gh-aw/agent_output.json';
-          const { items } = JSON.parse(readFileSync(output, 'utf8'));
-          if (!Array.isArray(items) || items.length !== 1 || items[0]?.type !== 'add_comment' ||
+          const { items, errors } = JSON.parse(readFileSync(output, 'utf8'));
+          if (errors?.length || !Array.isArray(items) || items.length !== 1 || items[0]?.type !== 'add_comment' ||
               typeof items[0].body !== 'string' || !items[0].body.trim())
             throw Error('Architecture review did not produce a complete report.');
           const root = pathToFileURL(`${process.env.GITHUB_WORKSPACE}/.github/workflows/`);
@@ -190,10 +191,13 @@ safe-outputs:
           verifySnapshot(pr, expected, context.payload.repository);
           const base = process.env.COMPARISON_BASE;
           if (!/^[0-9a-f]{40}$/.test(base)) throw Error('Missing admitted comparison base.');
+          const mode = process.env.REVIEW_MODE;
+          if (!['full', 'delta'].includes(mode)) throw Error('Missing admitted review mode.');
           // Pinned gh-aw strips HTML markers from add-comment bodies. Stamp
           // the already-sanitized, detector-approved report at this boundary.
           const body = [`<!-- ${workflow} -->`, `<!-- reviewed-head: ${expected.head.sha} -->`,
             `<!-- comparison-base: ${base} -->`, '<!-- review-state: complete -->', '',
+            `## Architecture and design · Review (${mode === 'delta' ? 'Delta' : 'Full'})`, '',
             summary.replaceAll('@', '@\u200b'), '',
             `Workflow: ${context.serverUrl}/${context.payload.repository.full_name}/actions/runs/${context.runId}`].join('\n');
           if (existing) await github.rest.issues.updateComment({ ...context.repo, comment_id: existing.id, body });
@@ -249,8 +253,9 @@ changes where they affect a traced design consequence.
 Request exactly one `add_comment` on the triggering PR with the skill's report.
 For this PR comment only, the shared Report format takes precedence over the
 imported agent and skill's layout guidance. Keep the skill's review content
-and evidence requirements. Identify the architecture and design review in the
-scope. Include the full comparison
+and evidence requirements. The publisher adds the heading, range type and
+workflow link. Start the body with the bold verdict, not a heading.
+Include the full comparison
 base and reviewed head SHAs and immutable source links using
 `${{ github.server_url }}/${{ github.repository }}/blob/<revision>/<path>#L<line>`.
 This workflow provides advice, not approval, repairs or build/test validation.

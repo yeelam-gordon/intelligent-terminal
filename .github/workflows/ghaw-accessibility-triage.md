@@ -130,6 +130,8 @@ Short explanation of the diff's accessibility relevance or uncertainty.
 ```
 
 The first line must be exactly `# Related`, `# None`, or `# Uncertain`.
+Keep this handoff free of PR headings, verdict banners and details wrappers.
+The publisher shows the effective route separately from this diff assessment.
 List candidate changed file paths as backtick bullets; Related needs at least
 one. None may omit candidates. Uncertain retains the doubt and any candidate
 paths without more triage investigation. None skips the deep model review only;
