@@ -86,6 +86,33 @@ concurrency:
   group: ghaw-pr-globalization-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
+post-steps:
+  - name: Require one review outcome
+    shell: bash
+    env:
+      GH_AW_SAFE_OUTPUTS: ${{ steps.set-runtime-paths.outputs.GH_AW_SAFE_OUTPUTS }}
+    run: |
+      node <<'NODE'
+      const fs = require('node:fs');
+      const allowed = ['submit_pull_request_review', 'noop', 'report_incomplete'];
+      try {
+        const raw = fs.readFileSync(process.env.GH_AW_SAFE_OUTPUTS, 'utf8').trim().split(/\r?\n/);
+        const output = JSON.parse(fs.readFileSync('/tmp/gh-aw/agent_output.json', 'utf8'));
+        if (raw.length === 1 && output.errors?.length === 0 && output.items?.length === 1 &&
+            allowed.includes(output.items[0].type) && JSON.parse(raw[0]).type === output.items[0].type) {
+          process.exit(0);
+        }
+      } catch {
+        // Missing or malformed evidence must not authorize publication.
+      }
+      console.error('::error::Globalization review incomplete: expected exactly one valid outcome.');
+      process.exit(1);
+      NODE
+
+jobs:
+  safe_outputs:
+    if: needs.agent.result == 'success' && needs.detection.result == 'success'
+
 safe-outputs:
   github-token: ${{ secrets.GITHUB_TOKEN }}
   report-failure-as-issue: false
