@@ -91,11 +91,17 @@ post-steps:
     shell: bash
     env:
       GH_AW_SAFE_OUTPUTS: ${{ steps.set-runtime-paths.outputs.GH_AW_SAFE_OUTPUTS }}
+      GH_AW_SAFE_OUTPUTS_TOOLS_PATH: ${{ steps.set-runtime-paths.outputs.GH_AW_SAFE_OUTPUTS_TOOLS_PATH }}
     run: |
       node <<'NODE'
       const fs = require('node:fs');
       const allowed = ['submit_pull_request_review', 'noop', 'report_incomplete'];
       try {
+        // gh-aw lists diagnostics in the runtime schema, not the static prompt inventory.
+        const tools = JSON.parse(fs.readFileSync(process.env.GH_AW_SAFE_OUTPUTS_TOOLS_PATH, 'utf8'));
+        if (!allowed.every(name => tools.some(tool => tool.name === name))) {
+          throw new Error('Expected review tools are unavailable.');
+        }
         const raw = fs.readFileSync(process.env.GH_AW_SAFE_OUTPUTS, 'utf8').trim().split(/\r?\n/);
         const output = JSON.parse(fs.readFileSync('/tmp/gh-aw/agent_output.json', 'utf8'));
         if (raw.length === 1 && output.errors?.length === 0 && output.items?.length === 1 &&
@@ -162,7 +168,9 @@ Review this full scoped snapshot each time; do not infer a checkpoint.
 - Complete review with no actionable findings (or no scoped diff): call
   `noop` with the scope and both SHAs. Do not publish an approval.
 - If a required hunk or source read is unavailable, call `report_incomplete`
-  with the missing evidence and next step. Do not report a clean review.
+  with the missing evidence and next step. Use the runtime safeoutputs tool;
+  gh-aw's static prompt inventory does not enumerate diagnostic tools.
+  Do not report a clean review.
   If the runner cannot capture the diff at all, the preparation step fails
   before inference; this is not a clean or completed review.
 
