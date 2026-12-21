@@ -20,6 +20,7 @@
 //! ```text
 //! Live + has pane_session_id    -> Focus { pane_session_id }
 //! Live + no pane_session_id     -> NotResumable(LiveWithoutPane)
+//! External InUse               -> same resume route as Historical (no focus target)
 //!
 //! Class A (origin=AgentPane), dead (Ended | Historical):
 //!   Enter -> ResumeInAgentPane (needs load_session_supported)
@@ -87,6 +88,13 @@ pub enum NotResumableReason {
     UnknownCli,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadSessionCapability {
+    Supported,
+    Unsupported,
+    Unknown,
+}
+
 /// What the caller should actually do in response to Enter.
 ///
 /// Pure data; no `Box<dyn FnOnce>` or futures. Dispatch (and its
@@ -100,11 +108,12 @@ pub enum EnterAction {
     Focus { pane_session_id: String },
     /// Open a new WT tab + agent pane reconciled to `cli`, then issue
     /// ACP `session/load(key)` so the agent rehydrates the conversation
-    /// in-place. Requires `load_session_supported`.
+    /// in-place. A known unsupported target is rejected before dispatch;
+    /// an unknown target validates capability after it starts.
     ResumeInAgentPane { key: AgentKey, cli: CliSource },
-    /// Open a new WT tab + plain pane running `<cli> <resume_flag>
-    /// <key>` so the CLI itself rehydrates from its on-disk session
-    /// store. Requires `cli_supports_resume_flag`.
+    /// Request native CLI resume in a new tab. Host sessions use their
+    /// Terminal profile; WSL keeps its provider-specific command.
+    /// Requires `cli_supports_resume_flag`.
     ResumeCliFlag { key: AgentKey, cli: CliSource },
     /// No path applies; caller surfaces a message and stays on the
     /// session manager view.
@@ -120,19 +129,17 @@ pub struct RowSnapshot {
     pub liveness: Liveness,
     pub key: AgentKey,
     pub cli_source: CliSource,
-    /// Whether the connected agent (the one the helper is talking to via
-    /// ACP) advertised the `loadSession` capability at initialize.
-    pub load_session_supported: bool,
-    /// Whether the CLI exposes a resume flag or verb of its own. The
-    /// spelling varies per agent — `--resume` for Claude/Copilot/Gemini,
-    /// the `resume` subcommand for Codex, `--session` for OpenCode — so
-    /// this is sourced from `AgentProfile::resume_flag` rather than
-    /// assumed.
+    /// Whether the target agent advertised `loadSession`. This is only known
+    /// when the selected row targets the helper's current provider and exact
+    /// execution source. Cross-provider/source restores validate capability
+    /// after the target starts.
+    pub load_session_capability: LoadSessionCapability,
+    /// Host native sessions route through their Terminal profile; no CLI flag
+    /// is selected here. WSL retains its existing provider resume capability.
     pub cli_supports_resume_flag: bool,
-    /// Whether the session lives inside a WSL distro. The helper and
-    /// the agent run on the host, so ACP `session/load` can't rehydrate
-    /// a Linux session into a host agent pane — WSL rows always resume
-    /// through the in-distro CLI's own resume flag.
+    /// Whether CLI resume can read the provider's ACP conversation store.
+    pub cli_can_resume_acp_sessions: bool,
+    /// Whether the session lives inside a WSL distro.
     pub is_wsl: bool,
 }
 
@@ -149,9 +156,16 @@ pub fn decide_enter_action(row: &RowSnapshot) -> EnterAction {
             },
         },
         Liveness::Ended | Liveness::Historical => {
-            // Unknown CLI: we don't know how to spawn it for either
-            // path, regardless of origin.
-            if matches!(row.cli_source, CliSource::Unknown(_)) {
+            let custom_native = row.origin == SessionOrigin::Unknown
+                && !row.is_wsl
+                && row.cli_supports_resume_flag
+                && row.cli_source.canonical_provider_id().is_some_and(|id| {
+                    id.strip_prefix("custom:")
+                        .is_some_and(|name| !name.is_empty())
+                });
+            // Only explicitly identified custom native profiles extend the
+            // unknown-provider case. ACP and WSL routing remain unchanged.
+            if matches!(row.cli_source, CliSource::Unknown(_)) && !custom_native {
                 return EnterAction::NotResumable {
                     reason: NotResumableReason::UnknownCli,
                 };
@@ -160,21 +174,21 @@ pub fn decide_enter_action(row: &RowSnapshot) -> EnterAction {
             // One resume style per origin:
             //   Class A (AgentPane): ResumeInAgentPane.
             //   Class B (Unknown):   ResumeCliFlag.
-            // WSL rows are always CLI-flag: the agent pane is host-side.
+            // Preserve the existing WSL CLI route only for shared stores.
             let want_agent_pane = match row.origin {
-                SessionOrigin::AgentPane => !row.is_wsl,
+                SessionOrigin::AgentPane => !row.is_wsl || !row.cli_can_resume_acp_sessions,
                 SessionOrigin::Unknown => false,
             };
 
             if want_agent_pane {
-                if row.load_session_supported {
+                if row.load_session_capability == LoadSessionCapability::Unsupported {
+                    EnterAction::NotResumable {
+                        reason: NotResumableReason::LoadSessionNotSupported,
+                    }
+                } else {
                     EnterAction::ResumeInAgentPane {
                         key: row.key.clone(),
                         cli: row.cli_source.clone(),
-                    }
-                } else {
-                    EnterAction::NotResumable {
-                        reason: NotResumableReason::LoadSessionNotSupported,
                     }
                 }
             } else if row.cli_supports_resume_flag {
@@ -198,7 +212,8 @@ pub fn decide_enter_action(row: &RowSnapshot) -> EnterAction {
 ///
 /// Mapping mirrors the `activate_agent_session_routed` dispatch
 /// (`Idle | Working | Attention | Error` are all "live"; `Ended` and
-/// `Historical` are the dead buckets).
+/// `Historical` are the dead buckets). External `InUse` takes the historical
+/// resume route without changing its displayed status or trusting a pane hint.
 pub fn liveness_from_status(
     status: &crate::agent_sessions::AgentStatus,
     pane_session_id: Option<String>,
@@ -207,7 +222,7 @@ pub fn liveness_from_status(
     match status {
         Idle | Working | Attention | Error => Liveness::Live { pane_session_id },
         Ended => Liveness::Ended,
-        Historical => Liveness::Historical,
+        Historical | InUse => Liveness::Historical,
     }
 }
 
@@ -227,8 +242,13 @@ mod tests {
             liveness,
             key: "k".to_string(),
             cli_source: cli,
-            load_session_supported,
+            load_session_capability: if load_session_supported {
+                LoadSessionCapability::Supported
+            } else {
+                LoadSessionCapability::Unsupported
+            },
             cli_supports_resume_flag,
+            cli_can_resume_acp_sessions: true,
             is_wsl: false,
         }
     }
@@ -423,6 +443,25 @@ mod tests {
     }
 
     #[test]
+    fn class_a_historical_enter_defers_unknown_target_capability() {
+        let mut r = row(
+            SessionOrigin::AgentPane,
+            Liveness::Historical,
+            CliSource::Claude,
+            false,
+            true,
+        );
+        r.load_session_capability = LoadSessionCapability::Unknown;
+        assert_eq!(
+            decide_enter_action(&r),
+            EnterAction::ResumeInAgentPane {
+                key: "k".into(),
+                cli: CliSource::Claude
+            }
+        );
+    }
+
+    #[test]
     fn codex_class_a_historical_enter_routes_like_ended() {
         let r = row(
             SessionOrigin::AgentPane,
@@ -523,6 +562,36 @@ mod tests {
     // --- Dead rows: Unknown CLI --------------------------------------
 
     #[test]
+    fn custom_native_profile_resume_does_not_change_unknown_acp_or_wsl_routing() {
+        let mut r = row(
+            SessionOrigin::Unknown,
+            Liveness::Historical,
+            CliSource::Unknown("custom:example".into()),
+            true,
+            true,
+        );
+        assert!(matches!(
+            decide_enter_action(&r),
+            EnterAction::ResumeCliFlag { .. }
+        ));
+        r.is_wsl = true;
+        assert_eq!(
+            decide_enter_action(&r),
+            EnterAction::NotResumable {
+                reason: NotResumableReason::UnknownCli
+            }
+        );
+        r.is_wsl = false;
+        r.origin = SessionOrigin::AgentPane;
+        assert_eq!(
+            decide_enter_action(&r),
+            EnterAction::NotResumable {
+                reason: NotResumableReason::UnknownCli
+            }
+        );
+    }
+
+    #[test]
     fn unknown_cli_not_resumable_for_any_origin_or_liveness() {
         for origin in [SessionOrigin::AgentPane, SessionOrigin::Unknown] {
             for liveness in [Liveness::Ended, Liveness::Historical] {
@@ -580,6 +649,29 @@ mod tests {
             liveness_from_status(&Idle, None),
             Liveness::Live {
                 pane_session_id: None
+            }
+        );
+    }
+
+    #[test]
+    fn external_in_use_resumes_without_trusting_a_pane_hint() {
+        let liveness = liveness_from_status(
+            &crate::agent_sessions::AgentStatus::InUse,
+            Some("untrusted-pane".into()),
+        );
+        assert_eq!(liveness, Liveness::Historical);
+        let snapshot = row(
+            SessionOrigin::Unknown,
+            liveness,
+            CliSource::Copilot,
+            true,
+            true,
+        );
+        assert_eq!(
+            decide_enter_action(&snapshot),
+            EnterAction::ResumeCliFlag {
+                key: "k".into(),
+                cli: CliSource::Copilot,
             }
         );
     }

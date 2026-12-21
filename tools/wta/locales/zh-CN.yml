@@ -7,9 +7,13 @@ setup.title.sign_in: "需要登录"
 # %{agent} 在运行时替换为智能体显示名称。
 setup.subtitle.copilot_missing: "您的智能体 \"%{agent}\" 尚未安装。请按照以下步骤安装。如需切换智能体，请前往智能终端 Settings > Agent。"
 setup.subtitle.agent_missing: "您的智能体 \"%{agent}\" 尚未安装。请手动重新安装，然后重试。如需切换智能体，请前往智能终端 Settings > Agent。"
-setup.subtitle.copilot_auth: "您的智能体 \"%{agent}\" 需要身份验证。请按照以下步骤登录。如需切换智能体，请前往智能终端 Settings > Agent。"
-setup.subtitle.agent_auth: "您的智能体 \"%{agent}\" 需要身份验证。请通过智能体登录，然后选择下方的 \"我已登录\"。如需切换智能体，请前往智能终端 Settings > Agent。"
+setup.subtitle.authentication_required: "您的智能体 \"%{agent}\" 需要身份验证。"  # Shared AI-agent auth intro; %{agent} is the display name. May stand alone; when available, a space and flow-specific guidance follow.
+setup.auth.sign_in: "请按照以下步骤登录。"  # Shared guidance for device login and initial protocol SignIn; follows the auth intro.
+setup.auth.external_sign_in: "请通过智能体登录，然后选择下方的 \"我已登录\"。"  # External-agent sign-in, then the setup.option.retry_auth confirmation; follows the auth intro.
+setup.auth.select_method: "请选择一种登录方式以在此处继续。"  # Shown only inside the actual sign-in method picker; follows the auth intro.
+setup.auth.switch_agent: "如需切换智能体，请前往智能终端 Settings > Agent。"  # Shared auth guidance; "Agent" names the selector on the Settings "Agents" page, not the navigation label. {Locked="Settings","Agent"}
 setup.subtitle.connection_failed: "无法启动 %{agent}。"
+setup.subtitle.acp_missing: "%{agent} 的 ACP 服务器尚未安装。系统将自动安装。"  # Shown when the ordinary CLI exists but its separate ACP server is missing. %{agent} is the AI agent display name. {Locked="ACP"}
 
 setup.option.install: "安装 %{agent}"
 setup.option.install_hint: "（将自动安装）"
@@ -19,6 +23,7 @@ setup.option.retry_auth: "我已登录 — 重试连接"
 setup.option.retry_connection: "重试连接"
 setup.status.installing: "安装中..."
 setup.status.installing_copilot_cli: "正在安装 GitHub Copilot CLI"
+setup.status.installing_acp: "正在安装 %{agent} 的 ACP"  # Busy status while downloading and preparing the separate ACP server; %{agent} is the AI agent display name. {Locked="ACP"}
 setup.status.connecting_agent: "正在连接 %{agent}"
 setup.status.install_failed: "安装失败："
 setup.status.installing_winget: " 正在通过 winget 安装..."
@@ -40,6 +45,11 @@ auth.enterprise_domain_label: "  企业域名："
 auth.enterprise_hint_footer: "  Enter 登录 · Esc 返回 github.com"  # {Locked="Enter","Esc","github.com"}
 auth.login_failed_help_enterprise: "  按 Enter 重试,或按 Esc 改用 github.com。常见原因:域名拼写错误或不可达、设备码已过期,或你的账号在该实例没有 Copilot 访问权限。"  # {Locked="Enter","Esc","github.com","Copilot"}
 auth.login_failed_help_default: "  按 Enter 重试,或按 Esc 返回。"  # {Locked="Enter","Esc"}
+auth.browser_wait_hint: "请在浏览器中完成登录。按 Esc 取消等待。"  # Browser sign-in progress; Esc cancels waiting. {Locked="Esc"}
+auth.browser_link_hint: "浏览器未打开？请使用此登录链接。O: 打开 · Y: 复制。"  # Manual fallback for the current sign-in URL; keyboard actions. {Locked="O","Y"}
+auth.browser_open_failed: "无法打开浏览器。请手动打开登录链接。"  # Keep waiting for authorization after the default browser fails.
+auth.browser_copy_failed: "无法复制登录链接。请选中该链接并手动复制。"  # Clipboard failure; the displayed current sign-in URL remains usable.
+auth.failure_wait_timeout: "登录未在规定时间内完成。准备好后请重试。"  # Sign-in wait timeout; the user can retry later.
 
 # ── 聊天视图 (src/ui/chat.rs) ──────────────────────────────────────────────
 chat.activity_thinking: "思考中…"
@@ -112,19 +122,52 @@ agent.install.launch_failed: "无法启动 winget：%{error}"
 agent.install.winget_exited: "winget 异常退出：%{error}"
 agent.install.winget_failed_code: "winget 安装失败（退出代码 %{code}）"
 agent.install.unsupported: "不支持自动安装 %{agent}"
+agent.install.acp_failed: "无法安装 %{agent} 的 ACP 服务器：%{error}"  # Installation failure; %{agent} is the AI agent display name and %{error} is a diagnostic description. {Locked="ACP"}
 agent.custom.auth_hint: "请确保 %{name} 已安装并位于 PATH 上。"  # {Locked="PATH"}
 
 # ── 智能体视图 (src/ui/agents_view.rs) ─────────────────────────────────────
 agents.loading: "加载中..."
 # {Locked="Enter","Esc","F5","↑","↓","/"} - 组合键，不翻译
 agents.footer_hint: "(↑ ↓ 导航 • Enter 启动会话 • Esc 退出 • F5 刷新 • / 搜索)"
-agents.status.active: "活动"
+agents.status.active: "工作中"
 agents.status.waiting_for_input: "等待输入"
 agents.status.error: "错误"
 agents.status.idle: "空闲"
+# Program status: a terminal program has completed work. This is not process exit or connection closure.
+agents.status.completed: "已完成"
+# Status badge for a session in use outside Intelligent Terminal's live registrations; detailed activity is not shown.
+agents.status.in_use: "使用中"
 
 # ── 布局欢迎提示 (src/ui/layout.rs) ──────────────────────────────────────
 layout.welcome_hint: "  (Ctrl+Shift+. 显示/隐藏智能体窗格 • Ctrl+Shift+/ 显示/隐藏智能体会话)"  # {Locked="Ctrl+Shift+.","Ctrl+Shift+/"}
+
+# ── Prompt queue (agent pane) ───────────────────────────────────────────────
+# Pending input has not been sent to the AI agent.
+queue.header: "%{count} 条消息排队中"  # Single-line pending count above input; includes user and automatic requests; hidden when empty
+queue.header_one: "%{count} 条消息排队中"  # Same count indicator when exactly one request is waiting; %{count} is 1
+queue.full: "队列已满。已保留你的输入。"
+queue.enqueued: "消息已加入队列。"  # Info notification when a user message must wait before being sent to the AI agent
+queue.cancelled: "已取消队列中的 %{count} 条消息。你可以发送新消息。"  # Info notification when waiting requests are discarded after cancellation, failure, or session reset
+queue.session_busy: "队列中的消息属于当前对话。更改会话或配置前，请发送或丢弃这些消息。"
+queue.paused_header: "已暂停：%{count} 条待发送，不会自动发送"  # Pinned heading: automatic sending is stopped
+queue.recall: "取回最后一条"  # Button: restore the newest pending request to the editor
+queue.send_remaining: "发送剩余"  # Button: resume sending pending requests
+queue.discard: "丢弃剩余"  # Button: discard pending requests, not the draft or active task
+queue.draft_busy: "取回队列中的请求前，请先提交或清空当前草稿。"
+queue.enqueued_paused: "已加入停止发送的队列。选择“发送剩余”以开始发送。"
+queue.resubmit: "需要重新提交"  # Prefix: fix evidence expired; recall and submit again
+queue.resume_blocked: "暂时无法发送等待中的请求。请解决连接问题或完成当前交互；取回已过期的修复请求并重新提交。"
+queue.stopped: "已停止自动发送。待发送的用户请求已保留。"
+queue.capture_failed: "无法保留错误上下文：%{error}"
+queue.auto: "自动修复"  # Label for a queued, automatically requested analysis of a failed shell command
+# Auto-fix diagnostic capture errors for the source terminal pane, shown through queue.capture_failed.
+# Capture collects shell context, working directory and output, not a screenshot. %{pane} is a pane ID.
+queue.snapshot_source_required: "采集自动修复所需的信息时，必须明确指定源窗格。"
+queue.snapshot_source_unavailable: "自动修复的源窗格 %{pane} 不可用。"
+queue.snapshot_shell_unavailable: "自动修复的源窗格 %{pane} 没有 Shell 上下文。"
+queue.snapshot_cwd_unavailable: "自动修复的源窗格 %{pane} 没有工作目录。"
+queue.snapshot_output_unavailable: "自动修复的源窗格 %{pane} 没有可读取的输出。"
+queue.snapshot_context_changed: "源窗格 %{pane} 中的命令在其错误上下文得以保留之前已发生变化。"
 
 # ── 连接状态 ────────────────────────────────────────────────────────────
 # Preparing the AI agent connection, including preflight and reuse of a cached agent.
@@ -262,3 +305,5 @@ system.config_update_failed: "更新 %{option} 失败：%{error}"
 system.yolo_disable_pending: "智能体提供商尚未确认所需的非特权会话状态"  # Shown after the localized failure prefix while prompts remain blocked until the AI agent provider confirms that its privileged session mode is off. Provider means an AI agent provider, not a network provider.
 system.provider_command_blocked_by_policy: "%{command}: 你所在组织的策略已禁用自动批准。"  # {Locked="%{command}"} Shown when AllowAutomaticApproval blocks a provider-advertised privileged command.
 system.model_unknown: "未知模型 %{model} — 键入 /model 查看可用列表。"  # {Locked="%{model}","/model"}
+
+setup.subtitle.wsl_agent_missing: "未能在 %{distro} 的登录环境中找到 \"%{agent}\"。请检查此 Linux 用户的安装情况、PATH 和 shell 配置文件，然后重试。"  # WSL login-shell detection; %{agent} is the agent display name, %{distro} is the Linux distribution name. {Locked="PATH"}

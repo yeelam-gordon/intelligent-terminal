@@ -19,6 +19,110 @@
 
 namespace Microsoft::Terminal::ShellIntegration::Powershell
 {
+    namespace details
+    {
+        // PowerShell treats the Authenticode signature block as the end of
+        // executable script text. Appending even harmless integration code
+        // after it makes the profile fail to parse; inserting before it
+        // would invalidate the signature. Leave signed profiles untouched.
+        inline constexpr std::string_view AuthenticodeSignatureBegin =
+            "# SIG # Begin signature block";
+
+        inline bool HasEncodedAuthenticodeSignatureBlock(std::string_view contents,
+                                                         size_t codeUnitSize,
+                                                         bool littleEndian) noexcept
+        {
+            size_t lineLength = 0;
+            bool matchesMarker = true;
+            for (size_t offset = codeUnitSize; offset + codeUnitSize <= contents.size(); offset += codeUnitSize)
+            {
+                unsigned int codeUnit = 0;
+                for (size_t index = 0; index < codeUnitSize; ++index)
+                {
+                    const auto byte = static_cast<unsigned char>(contents[offset + index]);
+                    const auto shift = littleEndian ? index * 8 : (codeUnitSize - index - 1) * 8;
+                    codeUnit |= static_cast<unsigned int>(byte) << shift;
+                }
+
+                if (codeUnit == '\r' || codeUnit == '\n')
+                {
+                    if (matchesMarker && lineLength == AuthenticodeSignatureBegin.size())
+                    {
+                        return true;
+                    }
+                    lineLength = 0;
+                    matchesMarker = true;
+                }
+                else
+                {
+                    if (matchesMarker &&
+                        (codeUnit > 0x7f || lineLength >= AuthenticodeSignatureBegin.size() ||
+                         codeUnit != static_cast<unsigned char>(AuthenticodeSignatureBegin[lineLength])))
+                    {
+                        matchesMarker = false;
+                    }
+                    ++lineLength;
+                }
+            }
+            return matchesMarker && lineLength == AuthenticodeSignatureBegin.size();
+        }
+
+        inline bool HasAuthenticodeSignatureBlock(std::string_view contents) noexcept
+        {
+            if (contents.size() >= 4 &&
+                static_cast<unsigned char>(contents[0]) == 0xff &&
+                static_cast<unsigned char>(contents[1]) == 0xfe &&
+                static_cast<unsigned char>(contents[2]) == 0x00 &&
+                static_cast<unsigned char>(contents[3]) == 0x00)
+            {
+                return HasEncodedAuthenticodeSignatureBlock(contents, 4, true);
+            }
+            if (contents.size() >= 4 &&
+                static_cast<unsigned char>(contents[0]) == 0x00 &&
+                static_cast<unsigned char>(contents[1]) == 0x00 &&
+                static_cast<unsigned char>(contents[2]) == 0xfe &&
+                static_cast<unsigned char>(contents[3]) == 0xff)
+            {
+                return HasEncodedAuthenticodeSignatureBlock(contents, 4, false);
+            }
+            if (contents.size() >= 2 &&
+                static_cast<unsigned char>(contents[0]) == 0xff &&
+                static_cast<unsigned char>(contents[1]) == 0xfe)
+            {
+                return HasEncodedAuthenticodeSignatureBlock(contents, 2, true);
+            }
+            if (contents.size() >= 2 &&
+                static_cast<unsigned char>(contents[0]) == 0xfe &&
+                static_cast<unsigned char>(contents[1]) == 0xff)
+            {
+                return HasEncodedAuthenticodeSignatureBlock(contents, 2, false);
+            }
+
+            size_t lineStart = 0;
+            while (lineStart <= contents.size())
+            {
+                const auto lineEnd = contents.find_first_of("\r\n", lineStart);
+                const auto line = contents.substr(
+                    lineStart,
+                    lineEnd == std::string_view::npos ? std::string_view::npos : lineEnd - lineStart);
+                if (line == AuthenticodeSignatureBegin)
+                {
+                    return true;
+                }
+                if (lineEnd == std::string_view::npos)
+                {
+                    break;
+                }
+                lineStart = lineEnd + 1;
+                if (contents[lineEnd] == '\r' && lineStart < contents.size() && contents[lineStart] == '\n')
+                {
+                    ++lineStart;
+                }
+            }
+            return false;
+        }
+    }
+
     enum class ExecutionPolicyStatus
     {
         Absent,
@@ -864,8 +968,18 @@ namespace Microsoft::Terminal::ShellIntegration::Powershell
     // against prompt modules that chain back into us, and renders fail-safe,
     // degrading to the wrapped prompt without marks instead of throwing on
     // every prompt.
+    //
+    // v10: emit the dedicated Resume OSC from the PSConsoleHostReadLine
+    // boundary immediately after a supported resume command is accepted.
+    // v11: parse literal resume arguments so quoted IDs and additional CLI
+    // options also establish the binding before the first conversation,
+    // including Antigravity, while rejecting option-shaped session IDs.
+    // v12: compensate for missing-drive errors from the default drive-switch
+    // functions, whose non-terminating Set-Location errors leave $? true.
+    // v14: limit shell integration to Intelligent Terminal using its host marker.
+    // v15: keep per-wrapper prompt delegates stable across renderer restoration.
     // ───────────────────────────────────────────────────────────────────
-    inline constexpr int kVersion = 7;
+    inline constexpr int kVersion = 15;
 
     inline std::wstring ScriptFileName()
     {
@@ -911,6 +1025,10 @@ namespace Microsoft::Terminal::ShellIntegration::Powershell
 # Compatible with Windows PowerShell 5.1+ and PowerShell 7+.
 # Safe to source multiple times (idempotent guard).
 
+if ($env:INTELLIGENT_TERMINAL -ne '1') {
+    return
+}
+
 if (-not $Global:__ShellInteg_Installed) {
 
     # ── Escape characters (PS 5.1 doesn't support `e / `a literals) ──
@@ -922,6 +1040,7 @@ if (-not $Global:__ShellInteg_Installed) {
     $Global:__ShellInteg_LastHistoryId  = -1
     $Global:__ShellInteg_LastErrorRecord = $Error[0]
     $Global:__ShellInteg_LastSubmittedLine = $null
+    $Global:__ShellInteg_Wrappers = $null
     $Global:__ShellInteg_PrevPrompt = $null
     $Global:__ShellInteg_Rendering = $false
     $Global:__ShellInteg_CanInspectErrors =
@@ -936,12 +1055,80 @@ if (-not $Global:__ShellInteg_Installed) {
     # once per command, BEFORE the user's command executes, so it cannot
     # disturb the $? that the next prompt reads.
     if ($Global:__ShellInteg_CanInspectErrors -and (Test-Path Function:\PSConsoleHostReadLine)) {
+        function Global:__ShellInteg_GetResumeTarget {
+            param([string]$line)
+            $tokens = $null
+            $parseErrors = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseInput(
+                $line, [ref]$tokens, [ref]$parseErrors)
+            if ($parseErrors.Count -ne 0 -or $null -eq $ast.EndBlock -or
+                $ast.BeginBlock -or $ast.ProcessBlock -or $ast.ParamBlock -or
+                $ast.EndBlock.Statements.Count -ne 1) { return }
+            $pipeline = $ast.EndBlock.Statements[0]
+            if ($pipeline -isnot [System.Management.Automation.Language.PipelineAst] -or
+                $pipeline.PipelineElements.Count -ne 1) { return }
+            if ($pipeline.PSObject.Properties['Background'] -and $pipeline.Background) { return }
+            $command = $pipeline.PipelineElements[0]
+            if ($command -isnot [System.Management.Automation.Language.CommandAst] -or
+                $command.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Dot) { return }
+            if ($command.GetCommandName() -notmatch '^(?:.*[\\/])?(copilot|claude|gemini|codex|opencode|agy)(?:\.(?:exe|cmd|bat))?$') { return }
+            $resumeAgent = $Matches[1].ToLowerInvariant()
+            if ($resumeAgent -eq 'agy') { $resumeAgent = 'antigravity' }
+            $arguments = @()
+            for ($i = 1; $i -lt $command.CommandElements.Count; $i++) {
+                $element = $command.CommandElements[$i]
+                if ($element -isnot [System.Management.Automation.Language.StringConstantExpressionAst]) { return }
+                $arguments += $element
+            }
+            $resumeSession = $null
+            if ($resumeAgent -eq 'codex') {
+                if ($arguments.Count -lt 2 -or
+                    $arguments[0].StringConstantType -ne [System.Management.Automation.Language.StringConstantType]::BareWord -or
+                    $arguments[0].Value -cne 'resume') { return }
+                $resumeSession = $arguments[1].Value
+            }
+            else {
+                $flag = if ($resumeAgent -eq 'opencode') { '--session' }
+                        elseif ($resumeAgent -eq 'antigravity') { '--conversation' }
+                        else { '--resume' }
+                for ($i = 0; $i -lt $arguments.Count; $i++) {
+                    # Quoted IDs are allowed, but a wholly quoted argument is
+                    # not a resume flag. Preserve the AST's quote boundary.
+                    if ($arguments[$i].StringConstantType -ne [System.Management.Automation.Language.StringConstantType]::BareWord) { continue }
+                    $argument = $arguments[$i].Value
+                    if ($argument -ceq '--') { break }
+                    if ($argument -ceq $flag) {
+                        if ($null -ne $resumeSession -or $i + 1 -ge $arguments.Count) { return }
+                        $resumeSession = $arguments[++$i].Value
+                    }
+                    elseif ($argument.StartsWith($flag + '=', [StringComparison]::Ordinal)) {
+                        if ($null -ne $resumeSession) { return }
+                        $resumeSession = $argument.Substring($flag.Length + 1)
+                    }
+                }
+            }
+            if ($null -eq $resumeSession -or $resumeSession.Length -gt 256 -or
+                $resumeSession.StartsWith('-', [StringComparison]::Ordinal) -or
+                $resumeSession -notmatch '\A[A-Za-z0-9_.:-]+\z' -or
+                $resumeSession.StartsWith('sidekick-', [StringComparison]::Ordinal)) { return }
+            return @{ Agent = $resumeAgent; SessionId = $resumeSession }
+        }
+
         $Global:__ShellInteg_OriginalPSConsoleHostReadLine = $function:PSConsoleHostReadLine
         function Global:PSConsoleHostReadLine {
             __ShellInteg_Rearm
             $line = & $Global:__ShellInteg_OriginalPSConsoleHostReadLine @args
             $Global:__ShellInteg_LastSubmittedLine =
                 if ($line -is [string]) { $line } else { $null }
+            if ($line -is [string]) {
+                $resume = __ShellInteg_GetResumeTarget $line
+                if ($null -ne $resume) {
+                    $resumeMark = '{0}]9001;Resume;{1};{2}{3}' -f
+                        $Global:__ShellInteg_ESC, $resume.Agent, $resume.SessionId,
+                        $Global:__ShellInteg_BEL
+                    [Console]::Write($resumeMark)
+                }
+            }
             return $line
         }
     }
@@ -960,28 +1147,67 @@ if (-not $Global:__ShellInteg_Installed) {
         return -1
     }
 
+    function Global:__ShellInteg_IsDriveSwitchFailure {
+        param($ast, $errorRecord)
+        if ($ErrorActionPreference -ne 'Continue' -or
+            $errorRecord.FullyQualifiedErrorId -cne 'DriveNotFound,Microsoft.PowerShell.Commands.SetLocationCommand' -or
+            $errorRecord.InvocationInfo.MyCommand -isnot [System.Management.Automation.CmdletInfo] -or
+            $errorRecord.InvocationInfo.MyCommand.ImplementingType.FullName -cne 'Microsoft.PowerShell.Commands.SetLocationCommand') {
+            return $false
+        }
+        # ErrorRecords do not retain whether an ErrorAction default suppressed
+        # their display. Leave these configurations to the normal $? path.
+        foreach ($key in $PSDefaultParameterValues.Keys) {
+            if ($key -notlike '*:*') { continue }
+            $parameterPattern = ($key -split ':', 2)[1]
+            if ($parameterPattern -and
+                ('ErrorAction' -like $parameterPattern -or 'ea' -like $parameterPattern)) { return $false }
+        }
+        if ($null -eq $ast.EndBlock -or $ast.BeginBlock -or
+            $ast.ProcessBlock -or $ast.ParamBlock -or
+            $ast.UsingStatements.Count -ne 0 -or
+            $ast.EndBlock.Statements.Count -ne 1) { return $false }
+        $pipeline = $ast.EndBlock.Statements[0]
+        if ($pipeline -isnot [System.Management.Automation.Language.PipelineAst] -or
+            $pipeline.PipelineElements.Count -ne 1) { return $false }
+        if ($pipeline.PSObject.Properties['Background'] -and $pipeline.Background) { return $false }
+        $command = $pipeline.PipelineElements[0]
+        if ($command -isnot [System.Management.Automation.Language.CommandAst] -or
+            $command.InvocationOperator -ne [System.Management.Automation.Language.TokenKind]::Unknown -or
+            $command.CommandElements.Count -ne 1 -or
+            $command.Redirections.Count -ne 0) { return $false }
+        $name = $command.GetCommandName()
+        if ($name -notmatch '\A[A-Za-z]:\z' -or
+            $errorRecord.TargetObject -ine $name.Substring(0, 1)) { return $false }
+        $function = Get-Command -Name $name -ErrorAction Ignore
+        $definition = 'Set-Location $MyInvocation.MyCommand.Name'
+        return $function -is [System.Management.Automation.FunctionInfo] -and
+            $function.Definition.Trim() -ceq $definition -and
+            $errorRecord.InvocationInfo.Line.Trim() -ceq $definition
+    }
+)"
+            R"(
     function prompt {
         # ── Capture exit code FIRST — before anything else can clobber $? ──
         $gle           = $(__ShellInteg_GetLastExitCode)
 
-        # A prompt module may CHAIN rather than replace: it captures the
-        # current prompt (ours) and calls it from inside its own. Once we
-        # adopt it, delegating calls us back. Serve the prompt it displaced
-        # so its text survives, instead of recursing.
+        # Only the outermost wrapper emits command marks.
         if ($Global:__ShellInteg_Rendering) {
-            if ($Global:__ShellInteg_PrevPrompt) {
-                return (& $Global:__ShellInteg_PrevPrompt)
+            if (-not $Global:__ShellInteg_CanInspectErrors) {
+                if ($Global:__ShellInteg_PrevPrompt) {
+                    return (& $Global:__ShellInteg_PrevPrompt)
+                }
+                return ''
             }
-            # Nothing displaced left to serve. Return an empty string rather
-            # than inventing prompt text: this wrapper never contributes
-            # visible output of its own, and the chaining module renders its
-            # own text around whatever we return.
-            return ''
+            if ($gle -eq 0) { $null = $true }
+            else { Get-Variable '__ShellInteg_NoSuchVariable__' -ErrorAction Ignore }
+            return (& $__ShellInteg_OriginalPrompt)
         }
 
         try {
             $submittedLine = $Global:__ShellInteg_LastSubmittedLine
-            $errorRecord   = $Error[0]
+            # GetNewClosure creates a module with its own error list.
+            $errorRecord   = $Global:Error[0]
             $entry         = Get-History -Count 1
             $loc           = $executionContext.SessionState.Path.CurrentLocation
             $E             = $Global:__ShellInteg_ESC
@@ -996,19 +1222,26 @@ if (-not $Global:__ShellInteg_Installed) {
                 $null -ne $errorRecord -and
                 -not [object]::ReferenceEquals($errorRecord, $Global:__ShellInteg_LastErrorRecord)
             $inputHadParserError = $false
+            $inputHadDriveSwitchError = $false
             if ($Global:__ShellInteg_CanInspectErrors -and
                 $gle -eq 0 -and
                 $null -ne $submittedLine -and
                 ($newErrorRecord -or -not $historyAdvanced)) {
                 $tokens = $null
                 $parseErrors = $null
-                [void][System.Management.Automation.Language.Parser]::ParseInput(
+                $inputAst = [System.Management.Automation.Language.Parser]::ParseInput(
                     $submittedLine,
                     [ref]$tokens,
                     [ref]$parseErrors)
                 $inputHadParserError = $parseErrors.Count -gt 0
+                if (-not $inputHadParserError -and $newErrorRecord) {
+                    $inputHadDriveSwitchError = __ShellInteg_IsDriveSwitchFailure $inputAst $errorRecord
+                }
             }
             if ($inputHadParserError -and $gle -eq 0) {
+                $gle = -1
+            }
+            if ($inputHadDriveSwitchError -and $gle -eq 0) {
                 $gle = -1
             }
             $newUntrackedError = -not $historyAdvanced -and $gle -ne 0 -and $newErrorRecord
@@ -1042,8 +1275,8 @@ if (-not $Global:__ShellInteg_Installed) {
             # before the delegation.
             #
             # The value restored is derived from $gle, not the literal $? the
-            # engine had: parser-error detection above can turn a $?-true command
-            # into $gle -1. That is deliberate - $gle is the same failure signal
+            # engine had: parser and drive-switch checks can turn a $?-true
+            # command into $gle -1. That is deliberate - $gle is the same failure signal
             # reported in OSC 133;D, so the wrapped prompt and the terminal agree
             # on whether the command failed.
             $Global:__ShellInteg_Rendering = $true
@@ -1055,13 +1288,13 @@ if (-not $Global:__ShellInteg_Installed) {
             # is invoked exactly once per render. Letting it escape to the outer
             # catch would run it a second time and duplicate its side effects.
             # An empty result is correct: the host then supplies its own prompt.
-            try     { $originalOutput = & $Global:__ShellInteg_OriginalPrompt }
+            try     { $originalOutput = & $__ShellInteg_OriginalPrompt }
             catch   { $originalOutput = '' }
             }
             finally { $Global:__ShellInteg_Rendering = $false }
 
             $Global:__ShellInteg_LastHistoryId = if ($entry) { $entry.Id } else { -1 }
-            $Global:__ShellInteg_LastErrorRecord = $Error[0]
+            $Global:__ShellInteg_LastErrorRecord = $Global:Error[0]
             $Global:__ShellInteg_LastSubmittedLine = $null
 
             return "${prefix}${originalOutput}${suffix}"
@@ -1073,13 +1306,9 @@ if (-not $Global:__ShellInteg_Installed) {
             # been invoked for this render - delegating now keeps it at exactly
             # one invocation.
             #
-            # The reentrancy flag must be held here too. The normal path clears
-            # it in its finally before this catch runs, so an adopted CHAINING
-            # prompt would call back into us with the flag false and recurse
-            # until the engine's call-depth limit - the very cycle the guard
-            # above exists to prevent.
+            # Nested wrappers must not emit marks during fallback rendering.
             $Global:__ShellInteg_Rendering = $true
-            try { return (& $Global:__ShellInteg_OriginalPrompt) }
+            try { return (& $__ShellInteg_OriginalPrompt) }
             catch {
                 # The wrapped prompt itself threw. Return an empty string and
                 # let the HOST fall back to its own built-in prompt. Do not
@@ -1092,41 +1321,27 @@ if (-not $Global:__ShellInteg_Installed) {
         }
     }
 
-    # Remember our own prompt scriptblock so re-arming can recognise it by
-    # reference. Created once per session: re-creating it would make the
-    # previous copy look like a third-party takeover.
     $Global:__ShellInteg_Wrapper = $function:prompt
+    if ($Global:__ShellInteg_CanInspectErrors) {
+        $Global:__ShellInteg_PromptTemplate = $function:prompt
+        $Global:__ShellInteg_Wrappers = New-Object 'System.Runtime.CompilerServices.ConditionalWeakTable[System.Management.Automation.ScriptBlock,System.Object]'
+        function Global:__ShellInteg_NewWrapper {
+            param([scriptblock]$__ShellInteg_OriginalPrompt)
+            # Capture this parameter for the template's unqualified delegate lookup.
+            return $Global:__ShellInteg_PromptTemplate.GetNewClosure()
+        }
+        $Global:__ShellInteg_Wrapper = __ShellInteg_NewWrapper $Global:__ShellInteg_OriginalPrompt
+        $Global:__ShellInteg_Wrappers.Add($Global:__ShellInteg_Wrapper, $true)
+        Set-Item Function:\global:prompt $Global:__ShellInteg_Wrapper
+    }
 }
 
-# Any prompt renderer loaded AFTER us (Oh My Posh, starship, a module) replaces
-# our wrapper and silently removes shell integration. Detect that by object
-# identity, adopt the newcomer as the prompt we wrap, and reinstall ourselves.
-# Runs on every source and once per command from the PSReadLine boundary.
+# Recognize restored wrappers as well as the most recent one. Weak keys avoid
+# retaining every transient renderer for the lifetime of an interactive shell.
 function Global:__ShellInteg_Rearm {
-    # No wrapper of our own to install. This happens when an OLDER version of
-    # this script is already installed in the session: it set
-    # __ShellInteg_Installed, so the block above was skipped and never created
-    # our wrapper. Do nothing. Installing a null would clobber `prompt`, and
-    # adopting the older version's wrapper as the prompt we wrap would make it
-    # delegate to itself and overflow the call stack. The upgrade completes in
-    # the next shell, which sources only this version.
+    # An absent registry variable identifies a pre-closure session; do not migrate it.
+    if (-not (Get-Variable -Name __ShellInteg_Wrappers -Scope Global -ErrorAction Ignore)) { return }
     if ($null -eq $Global:__ShellInteg_Wrapper) { return }
-
-    # Identity is compared with -eq rather than a static reference-equality
-    # method. This function is called at script load and, when the readline
-    # wrapper is installed, once per command. Under Constrained Language Mode a
-    # static method call raises "Method invocation is supported only on core
-    # types", which aborts the enclosing script even from inside try/catch -
-    # breaking profile sourcing or the input path. ScriptBlock does not override
-    # Equals, so -eq is reference identity here (verified: two script blocks with
-    # identical text compare False), and the operator is permitted under
-    # Constrained Language Mode.
-    #
-    # Scope of that: -eq makes this function SAFE to invoke under Constrained
-    # Language Mode. It does not by itself make re-arming active there - the
-    # readline wrapper above is gated on $Global:__ShellInteg_CanInspectErrors,
-    # which is false in that mode, so the per-command driver is not installed and
-    # integration degrades to "marks work, no self-healing after a takeover".
     $current = $function:prompt
     if ($null -eq $current) { return }
     if ($current -eq $Global:__ShellInteg_Wrapper) { return }
@@ -1137,13 +1352,24 @@ function Global:__ShellInteg_Rearm {
     # profile, which makes Set-Item raise SessionStateUnauthorizedAccessException.
     # Shell integration is a convenience; never let it take the shell down.
     try {
-        if ($current -ne $Global:__ShellInteg_OriginalPrompt) {
-            # Retain the renderer being displaced, in case the newcomer chains
-            # back into us.
-            $Global:__ShellInteg_PrevPrompt = $Global:__ShellInteg_OriginalPrompt
-            $Global:__ShellInteg_OriginalPrompt = $current
+        # ConstrainedLanguage cannot use closures; retain the shared-delegate path.
+        if (-not $Global:__ShellInteg_CanInspectErrors) {
+            if ($current -ne $Global:__ShellInteg_OriginalPrompt) {
+                $Global:__ShellInteg_PrevPrompt = $Global:__ShellInteg_OriginalPrompt
+                $Global:__ShellInteg_OriginalPrompt = $current
+            }
+            Set-Item Function:\global:prompt $Global:__ShellInteg_Wrapper -ErrorAction Stop
+            return
         }
-        Set-Item Function:\global:prompt $Global:__ShellInteg_Wrapper -ErrorAction Stop
+        $known = $null
+        if ($Global:__ShellInteg_Wrappers.TryGetValue($current, [ref]$known)) {
+            $Global:__ShellInteg_Wrapper = $current
+            return
+        }
+        $wrapper = __ShellInteg_NewWrapper $current
+        $Global:__ShellInteg_Wrappers.Add($wrapper, $true)
+        Set-Item Function:\global:prompt $wrapper -ErrorAction Stop
+        $Global:__ShellInteg_Wrapper = $wrapper
     }
     catch {
         # Leave whatever prompt is installed alone; try again next command.
@@ -1171,6 +1397,16 @@ __ShellInteg_Rearm
         std::string           ScriptContent() const override        { return Powershell::ScriptContent(); }
         std::wstring          ProfileFriendlyName() const override  { return L"PowerShell profile"; }
         LineEndingPolicy      LineEndings() const override          { return LineEndingPolicy::Auto; }
+        bool                  PlaceBlockAtEnd() const noexcept override { return true; }
+
+        std::optional<std::wstring> ProfileModificationError(std::string_view contents) const override
+        {
+            if (details::HasAuthenticodeSignatureBlock(contents))
+            {
+                return L"Refusing to modify an Authenticode-signed PowerShell profile";
+            }
+            return std::nullopt;
+        }
 
         std::string ScriptBlock(std::string_view eol) const override
         {

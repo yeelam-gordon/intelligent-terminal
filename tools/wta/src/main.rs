@@ -4,11 +4,13 @@ extern crate rust_i18n;
 mod action_links;
 mod agent_check;
 mod agent_hooks_installer;
+mod agent_lifecycle;
 mod agent_pane_origin;
 mod agent_registry;
 mod agent_sessions;
 mod agent_source;
 mod agent_tools;
+mod antigravity_acp;
 mod app;
 mod app_contracts;
 mod cli;
@@ -43,6 +45,8 @@ mod telemetry;
 mod test_support;
 mod text_selection;
 mod theme;
+mod transcript_entities;
+mod transcript_selection;
 mod turn_context;
 mod ui;
 mod ui_trace;
@@ -57,7 +61,26 @@ use cli::args::{Cli, Command, HooksAction, InitialView};
 #[cfg(test)]
 use cli::args::{HooksCliFilter, SessionsAction, SessionsOriginArg};
 
-i18n!("locales", fallback = "en-US");
+include!(concat!(env!("OUT_DIR"), "/locale_codegen.rs"));
+
+#[cfg(test)]
+#[test]
+fn locale_initialization_fits_small_worker_stack() {
+    std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            for locale in _rust_i18n_available_locales() {
+                assert!(
+                    rust_i18n::Backend::translate(&StaticLocaleBackend, locale, "queue.recall")
+                        .is_some(),
+                    "missing queue translation for {locale}"
+                );
+            }
+        })
+        .expect("spawn localization regression thread")
+        .join()
+        .expect("localization initialization fits a small worker stack");
+}
 
 /// Normalize a detected OS locale to the closest available locale file.
 /// Mimics Windows MRT behavior with script-aware affinity matching.
@@ -119,8 +142,15 @@ fn helper_config(cli: Cli) -> helper::config::HelperConfig {
         custom_models: cli.custom_models,
         cloud_models: cli.cloud_models,
         delegate_agent: cli.delegate_agent,
+        delegate_agent_id: cli.delegate_agent_id,
         delegate_model: cli.delegate_model,
         no_autofix: cli.no_autofix,
+        no_agent_markdown: cli.no_agent_markdown,
+        autofix_policy_state: cli
+            .autofix_policy_state
+            .as_deref()
+            .map(crate::telemetry::AutoFixPolicyState::from_wire)
+            .unwrap_or_default(),
         yolo_mode: cli.yolo_mode,
         yolo_policy_blocked: cli.yolo_policy_blocked,
         setup: cli.setup,
@@ -156,6 +186,7 @@ async fn main() -> Result<()> {
 
     // Logging must be initialized before locale, telemetry, or dispatch work.
     logging::init(&process_label(&cli));
+    protocol::acp::process::configure_child_error_reporting();
     logging::install_ctrl_handler();
     logging::install_panic_hook();
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "=== wta starting ===");
@@ -227,6 +258,7 @@ fn process_label(cli: &Cli) -> String {
         None => "main".to_string(),
         Some(Command::Delegate { .. }) => "delegate".to_string(),
         Some(Command::ProbeModels { .. })
+        | Some(Command::ProbeProfileAgents)
         | Some(Command::ProbeAgentSources { .. })
         | Some(Command::ProbeSessions { .. })
         | Some(Command::ProbeHostSessions { .. }) => "probe".to_string(),

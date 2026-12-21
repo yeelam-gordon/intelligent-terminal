@@ -3,10 +3,12 @@
 
 #include "pch.h"
 #include "TerminalPaneContent.h"
+#include "ContentManager.h"
 
 #include <mmsystem.h>
 
 #include "TerminalSettingsCache.h"
+#include "../TerminalSettingsAppAdapterLib/TerminalSettings.h"
 #include "../../types/inc/utils.hpp"
 
 #include "BellEventArgs.g.cpp"
@@ -22,11 +24,19 @@ namespace winrt::TerminalApp::implementation
 {
     TerminalPaneContent::TerminalPaneContent(const winrt::Microsoft::Terminal::Settings::Model::Profile& profile,
                                              const std::shared_ptr<TerminalSettingsCache>& cache,
-                                             const winrt::Microsoft::Terminal::Control::TermControl& control) :
+                                             const winrt::Microsoft::Terminal::Control::TermControl& control,
+                                             const winrt::TerminalApp::ContentManager& manager) :
         _control{ control },
         _cache{ cache },
-        _profile{ profile }
+        _profile{ profile },
+        _manager{ manager }
     {
+        _usesManagedAgentCommand = winrt::get_self<winrt::Microsoft::Terminal::Settings::TerminalSettings>(_control.Settings())->UsesManagedAgentCommand();
+        _nativeAgentSessionId = winrt::get_self<winrt::Microsoft::Terminal::Settings::TerminalSettings>(_control.Settings())->NativeAgentSessionId();
+        if (_usesManagedAgentCommand)
+        {
+            _managedAgentProviderId = _profile.AgentProfileId();
+        }
         _setupControlEvents();
     }
 
@@ -87,6 +97,10 @@ namespace winrt::TerminalApp::implementation
     INewContentArgs TerminalPaneContent::GetNewTerminalArgs(const BuildStartupKind kind) const
     {
         NewTerminalArgs args{};
+        if (_manager)
+        {
+            args.NativeAgentProviderId(winrt::get_self<ContentManager>(_manager)->NativeAgentProviderId(_control.ContentId()));
+        }
         const auto& controlSettings = _control.Settings();
 
         args.Profile(::Microsoft::Console::Utils::GuidToString(_profile.Guid()));
@@ -104,7 +118,14 @@ namespace winrt::TerminalApp::implementation
             args.StartingDirectory(controlSettings.StartingDirectory());
         }
         args.TabTitle(controlSettings.StartingTitle());
-        args.Commandline(controlSettings.Commandline());
+        if (!_usesManagedAgentCommand)
+        {
+            args.Commandline(controlSettings.Commandline());
+        }
+        else
+        {
+            args.NativeAgentProviderId(_managedAgentProviderId);
+        }
         args.SuppressApplicationTitle(controlSettings.SuppressApplicationTitle());
         if (controlSettings.TabColor() || controlSettings.StartingTabColor())
         {
@@ -132,6 +153,11 @@ namespace winrt::TerminalApp::implementation
         {
         case BuildStartupKind::Content:
         case BuildStartupKind::MovePane:
+            if (!_nativeAgentSessionId.empty())
+            {
+                args.NativeAgentSessionId(_nativeAgentSessionId);
+                args.Commandline(L"");
+            }
             // Only fill in the ContentId if absolutely needed. If you fill in a number
             // here (even 0), we'll serialize that number, AND treat that action as an
             // "attach existing" rather than a "create"
@@ -315,7 +341,16 @@ namespace winrt::TerminalApp::implementation
     {
         // Reload our profile from the settings model to propagate bell mode, icon, and close on exit mode (anything that uses _profile).
         const auto profile{ settings.FindProfile(_profile.Guid()) };
-        _profile = profile ? profile : settings.ProfileDefaults();
+        if (profile)
+        {
+            _profile = profile;
+        }
+        else if (!_usesManagedAgentCommand)
+        {
+            _profile = settings.ProfileDefaults();
+        }
+        // A running managed launch retains its original profile identity if the
+        // user deletes that profile. Saving must not relabel it as Defaults.
 
         if (const auto settings{ _cache->TryLookup(_profile) })
         {

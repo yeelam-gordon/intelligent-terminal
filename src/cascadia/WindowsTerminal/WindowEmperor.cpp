@@ -16,10 +16,12 @@
 
 #include "AppHost.h"
 #include "TerminalProtocolComServer.h"
+#include "../inc/TerminalProtocolEnvironment.h"
 #include "resource.h"
 #include "VirtualDesktopUtils.h"
 #include "../../types/inc/User32Utils.hpp"
 #include "../../types/inc/utils.hpp"
+#include "../inc/InteractionTelemetry.h"
 
 #include <bcrypt.h>
 #include <fstream>
@@ -327,6 +329,7 @@ void WindowEmperor::CreateNewWindow(winrt::TerminalApp::WindowRequestedArgs args
         std::lock_guard lock{ _windowsMutex };
         _windows.emplace_back(host);
     }
+    _lastClosedWindow = {};
     // A window exists now, so this process owns the persisted layout and there
     // is nothing left to defer.
     _deferPersistedLayoutRestore = false;
@@ -630,7 +633,7 @@ void WindowEmperor::HandleCommandlineArgs(int nCmdShow)
     const auto isEmbedding = args.size() == 2 && args[1] == L"-Embedding";
 
     {
-        const wil::unique_environstrings_ptr envMem{ GetEnvironmentStringsW() };
+        const auto envMem = ::Microsoft::Terminal::Protocol::CaptureProtocolStartupEnvironment();
         _startupEnvironment = stringFromDoubleNullTerminated(envMem.get());
     }
     _startupCurrentDirectory = wil::GetCurrentDirectoryW<std::wstring>();
@@ -639,6 +642,7 @@ void WindowEmperor::HandleCommandlineArgs(int nCmdShow)
     _deferPersistedLayoutRestore = isEmbedding;
 
     _createMessageWindow(windowClassName.c_str());
+    _setupKeptSessions();
     _setupGlobalHotkeys();
     _checkWindowsForNotificationIcon();
     _setupSessionPersistence(_app.Logic().Settings().GlobalSettings().ShouldUsePersistedLayout());
@@ -705,11 +709,21 @@ void WindowEmperor::HandleCommandlineArgs(int nCmdShow)
                 .SummonBehavior = nullptr,
             });
         });
-        TerminalConnection::ConptyConnection::StartInboundListener();
+        // Do not expose handoff if the package-local proxy could not be
+        // established: ambient COM resolution could load another package's DLL.
+        if (!_comClsid.empty())
+        {
+            TerminalConnection::ConptyConnection::StartInboundListener();
+        }
+        else
+        {
+            LOG_HR_MSG(E_UNEXPECTED, "Handoff listener disabled: package-local COM proxy initialization failed.");
+        }
     }
 
     // Main message loop. It pumps all windows.
     bool loggedInteraction = false;
+    ::Microsoft::Terminal::Telemetry::DailyInteraction dailyInteraction;
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0))
     {
@@ -719,20 +733,20 @@ void WindowEmperor::HandleCommandlineArgs(int nCmdShow)
         // FYI: For the key-down/up messages the lowest bit indicates if it's up.
         if ((msg.message & ~1) == WM_KEYDOWN || (msg.message & ~1) == WM_SYSKEYDOWN)
         {
+#if defined(WT_BRANDING_RELEASE)
+            constexpr uint8_t branding = 3;
+#elif defined(WT_BRANDING_PREVIEW)
+            constexpr uint8_t branding = 2;
+#elif defined(WT_BRANDING_CANARY)
+            constexpr uint8_t branding = 1;
+#else
+            constexpr uint8_t branding = 0;
+#endif
+            const uint8_t distribution = IsPackaged()                             ? 2 :
+                                         _app.Logic().Settings().IsPortableMode() ? 1 :
+                                                                                    0;
             if (!loggedInteraction)
             {
-#if defined(WT_BRANDING_RELEASE)
-                constexpr uint8_t branding = 3;
-#elif defined(WT_BRANDING_PREVIEW)
-                constexpr uint8_t branding = 2;
-#elif defined(WT_BRANDING_CANARY)
-                constexpr uint8_t branding = 1;
-#else
-                constexpr uint8_t branding = 0;
-#endif
-                const uint8_t distribution = IsPackaged()                             ? 2 :
-                                             _app.Logic().Settings().IsPortableMode() ? 1 :
-                                                                                        0;
                 TraceLoggingWrite(
                     g_hWindowsTerminalProvider,
                     "SessionBecameInteractive",
@@ -742,6 +756,20 @@ void WindowEmperor::HandleCommandlineArgs(int nCmdShow)
                     TraceLoggingKeyword(MICROSOFT_KEYWORD_MEASURES),
                     TelemetryPrivacyDataTag(PDT_ProductAndServiceUsage));
                 loggedInteraction = true;
+            }
+
+            FILETIME now;
+            GetSystemTimeAsFileTime(&now);
+            const auto ticks = (static_cast<uint64_t>(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+            if (dailyInteraction.Observe(static_cast<uint32_t>(ticks / 864000000000ULL)))
+            {
+                TraceLoggingWrite(
+                    g_hWindowsTerminalProvider,
+                    "UserInteract",
+                    TraceLoggingValue(branding, "Branding"),
+                    TraceLoggingValue(distribution, "Distribution"),
+                    TraceLoggingKeyword(MICROSOFT_KEYWORD_MEASURES),
+                    TelemetryPrivacyDataTag(PDT_ProductAndServiceUsage));
             }
 
             const bool keyDown = (msg.message & 1) == 0;
@@ -783,6 +811,7 @@ void WindowEmperor::HandleCommandlineArgs(int nCmdShow)
     }
 
     _finalizeSessionPersistence();
+    _app.Logic().ShutdownBackgroundServices();
 
     if (_notificationIconShown)
     {
@@ -1144,10 +1173,63 @@ void WindowEmperor::_postQuitMessageIfNeeded() const
     if (
         _messageBoxCount <= 0 &&
         _windowCount <= 0 &&
+        (!_keptManager || !_keptManager.HasKeptSessions()) &&
         !_app.Logic().Settings().GlobalSettings().AllowHeadless())
     {
+        LOG_IF_FAILED(TerminalProtocolComServer::s_StopHookListening());
         PostQuitMessage(0);
     }
+}
+
+void WindowEmperor::_setupKeptSessions()
+{
+    _keptManager = _app.Logic().ContentManager();
+    _keptDispatcher = winrt::Windows::System::DispatcherQueue::GetForCurrentThread();
+    _keptChanged = _keptManager.KeptSessionsChanged(winrt::auto_revoke, [this](auto&&, auto&&) {
+        const auto pages = _keptManager.KeptPages();
+        {
+            std::lock_guard lock{ _keptPagesMutex };
+            _keptPages.assign(pages.begin(), pages.end());
+        }
+        LOG_IF_WIN32_BOOL_FALSE(PostMessageW(_window.get(), WM_KEPT_SESSIONS_CHANGED, 0, 0));
+    });
+    _keptEvents = _keptManager.DetachedSessionEvent(winrt::auto_revoke, [](auto&&, const winrt::hstring& eventJson) {
+        TerminalProtocolComServer::s_NotifyEventToComClients(winrt::to_string(eventJson));
+    });
+}
+
+std::vector<winrt::TerminalApp::TerminalPage> WindowEmperor::GetProtocolPages() const
+{
+    std::vector<winrt::TerminalApp::TerminalPage> pages;
+    for (const auto& host : GetWindows())
+    {
+        const auto logic = host->Logic();
+        const auto page = logic ? logic.GetRoot().try_as<winrt::TerminalApp::TerminalPage>() : nullptr;
+        if (page)
+        {
+            pages.emplace_back(page);
+        }
+    }
+    std::lock_guard lock{ _keptPagesMutex };
+    for (const auto& page : _keptPages)
+    {
+        if (std::ranges::find(pages, page) == pages.end())
+        {
+            pages.emplace_back(page);
+        }
+    }
+    return pages;
+}
+
+void WindowEmperor::TrackPaneAgentSession(const winrt::hstring& eventJson)
+{
+    LOG_HR_IF(E_ABORT, !_keptDispatcher.TryEnqueue([manager = _keptManager, eventJson]() {
+        try
+        {
+            manager.OnPaneAgentSessionChanged(eventJson);
+        }
+        CATCH_LOG()
+    }));
 }
 
 safe_void_coroutine WindowEmperor::_showMessageBox(winrt::hstring message, bool error)
@@ -1188,6 +1270,7 @@ LRESULT WindowEmperor::_messageHandler(HWND window, UINT const message, WPARAM c
             const auto shouldKeepWindow =
                 _windows.size() == 1 &&
                 globalSettings.ShouldUsePersistedLayout() &&
+                !_keptManager.HasKeptSessions() &&
                 !globalSettings.AllowHeadless();
 
             if (!shouldKeepWindow)
@@ -1220,14 +1303,23 @@ LRESULT WindowEmperor::_messageHandler(HWND window, UINT const message, WPARAM c
                         // deterministic window count management.
                         const auto strong = *it;
 
-                        // Before destroying a named window, persist its full
-                        // tab/buffer state as a workspace so it can be restored later.
+                        // The last visible window remains the startup snapshot
+                        // while kept tabs or AllowHeadless keep the process alive.
                         try
                         {
                             const auto windowName = strong->Logic().WindowProperties().WindowName();
+                            const auto layout = strong->ClosingLayout() ? strong->ClosingLayout() : strong->Logic().GetWindowLayout();
+                            if (_windows.size() == 1 && globalSettings.ShouldUsePersistedLayout())
+                            {
+                                _lastClosedWindow = { strong->Logic().GetStartupRestoreLayout(), windowName };
+                            }
+                            if (strong->ClosingLayout() && globalSettings.FirstWindowPreference() == FirstWindowPreference::PersistedLayoutAndContent)
+                            {
+                                _needsPersistenceCleanup = true;
+                            }
                             if (!windowName.empty())
                             {
-                                if (const auto layout = strong->Logic().GetWindowLayout())
+                                if (layout)
                                 {
                                     ApplicationState::SharedInstance().SaveWorkspace(windowName, layout);
                                 }
@@ -1239,6 +1331,14 @@ LRESULT WindowEmperor::_messageHandler(HWND window, UINT const message, WPARAM c
                             std::lock_guard lock{ _windowsMutex };
                             _windows.erase(it);
                         }
+                        try
+                        {
+                            if (_windows.empty())
+                            {
+                                _persistState(ApplicationState::SharedInstance());
+                            }
+                        }
+                        CATCH_LOG();
                         try
                         {
                             strong->Close();
@@ -1257,6 +1357,10 @@ LRESULT WindowEmperor::_messageHandler(HWND window, UINT const message, WPARAM c
         case WM_MESSAGE_BOX_CLOSED:
             // Counterpart specific to _showMessageBox().
             _messageBoxCount -= 1;
+            _postQuitMessageIfNeeded();
+            return 0;
+        case WM_KEPT_SESSIONS_CHANGED:
+            _checkWindowsForNotificationIcon();
             _postQuitMessageIfNeeded();
             return 0;
         case WM_IDENTIFY_ALL_WINDOWS:
@@ -1284,6 +1388,10 @@ LRESULT WindowEmperor::_messageHandler(HWND window, UINT const message, WPARAM c
             case NIN_SELECT:
             case NIN_KEYSELECT:
             {
+                if (_windows.empty() && _restoreAllKeptGroups())
+                {
+                    break;
+                }
                 SummonWindowSelectionArgs args;
                 args.SummonBehavior.MoveToCurrentDesktop(false);
                 args.SummonBehavior.ToMonitor(winrt::TerminalApp::MonitorBehavior::InPlace);
@@ -1371,9 +1479,13 @@ LRESULT WindowEmperor::_messageHandler(HWND window, UINT const message, WPARAM c
             RegisterApplicationRestart(nullptr, RESTART_NO_CRASH | RESTART_NO_HANG);
             return TRUE;
         case WM_ENDSESSION:
-            _finalizeSessionPersistence();
-            _skipPersistence = true;
-            PostQuitMessage(0);
+            if (wParam)
+            {
+                LOG_IF_FAILED(TerminalProtocolComServer::s_StopHookListening());
+                _finalizeSessionPersistence();
+                _skipPersistence = true;
+                PostQuitMessage(0);
+            }
             return 0;
         default:
             // We'll want to receive this message when explorer.exe restarts
@@ -1464,23 +1576,21 @@ void WindowEmperor::_persistState(const ApplicationState& state) const
         return;
     }
 
-    // Calling an `ApplicationState` setter triggers a write to state.json.
-    // With this if condition we avoid an unnecessary write when persistence is disabled.
-    if (state.PersistedWindowLayouts())
+    std::vector<::Microsoft::Terminal::WindowPersistence::Snapshot> windows;
+    const auto enabled = _app.Logic().Settings().GlobalSettings().ShouldUsePersistedLayout();
+    if (enabled)
     {
-        state.PersistedWindowLayouts(nullptr);
-    }
-
-    if (_app.Logic().Settings().GlobalSettings().FirstWindowPreference() != FirstWindowPreference::DefaultProfile)
-    {
-        for (const auto& w : _windows)
+        for (size_t index = 0; index < _windows.size(); ++index)
         {
-            w->Logic().PersistState();
+            const auto& w = _windows[index];
+            const auto logic = w->Logic();
+            const auto layout = index + 1 == _windows.size() ? logic.GetStartupRestoreLayout() :
+                                w->ClosingLayout()           ? w->ClosingLayout() :
+                                                               logic.GetWindowLayout();
+            windows.push_back({ layout, logic.WindowProperties().WindowName() });
         }
     }
-
-    // Ensure to write the state.json
-    state.Flush();
+    ::Microsoft::Terminal::WindowPersistence::PersistLayouts(state, windows, _lastClosedWindow, enabled);
 }
 
 void WindowEmperor::_finalizeSessionPersistence() const
@@ -1519,63 +1629,30 @@ void WindowEmperor::_finalizeSessionPersistence() const
     const auto admin = _app.Logic().IsRunningElevated();
     const auto filenamePrefix = admin ? L"elevated_"sv : L"buffer_"sv;
     const auto persistBuffers = firstWindowPreference == FirstWindowPreference::PersistedLayoutAndContent;
-    std::unordered_set<std::wstring, til::transparent_hstring_hash, til::transparent_hstring_equal_to> bufferFilenames;
+    ::Microsoft::Terminal::WindowPersistence::BufferFiles bufferFilenames;
 
     if (persistBuffers)
     {
-        // If the app is running elevated, we create files with a mandatory
-        // integrity label (ML) of "High" (HI) for reading and writing (NR, NW).
-        wil::unique_hlocal_security_descriptor sd;
-        SECURITY_ATTRIBUTES sa{};
-        if (admin)
+        if (_windows.empty())
         {
-            unsigned long cb;
-            THROW_IF_WIN32_BOOL_FALSE(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"S:(ML;;NRNW;;;HI)", SDDL_REVISION_1, wil::out_param_ptr<PSECURITY_DESCRIPTOR*>(sd), &cb));
-            sa.nLength = sizeof(SECURITY_ATTRIBUTES);
-            sa.lpSecurityDescriptor = sd.get();
+            bufferFilenames = ::Microsoft::Terminal::WindowPersistence::BufferFilesForLayout(_lastClosedWindow.Layout, admin);
         }
 
         // Persist all terminal buffers to "buffer_{guid}.txt" files.
         // We remember the filenames so that we can clean up old ones later.
-        for (const auto& w : _windows)
+        for (size_t index = 0; index < _windows.size(); ++index)
         {
-            const auto panes = w->Logic().Panes();
-            for (const auto pane : panes)
+            const auto& w = _windows[index];
+            bufferFilenames.merge(::Microsoft::Terminal::WindowPersistence::BufferFilesForLayout(w->ClosingLayout(), admin));
+            if (index + 1 == _windows.size())
             {
-                try
-                {
-                    const auto term = pane.try_as<winrt::TerminalApp::ITerminalPaneContent>();
-                    if (!term)
-                    {
-                        continue;
-                    }
-                    const auto control = term.GetTermControl();
-                    if (!control)
-                    {
-                        continue;
-                    }
-                    const auto connection = control.Connection();
-                    if (!connection)
-                    {
-                        continue;
-                    }
-                    const auto sessionId = connection.SessionId();
-                    if (sessionId == winrt::guid{})
-                    {
-                        continue;
-                    }
-
-                    auto filename = fmt::format(FMT_COMPILE(L"{}{}.txt"), filenamePrefix, sessionId);
-                    const auto path = settingsDirectory / filename;
-
-                    if (wil::unique_hfile file{ CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr) })
-                    {
-                        control.PersistTo(reinterpret_cast<int64_t>(file.get()));
-                        bufferFilenames.emplace(std::move(filename));
-                    }
-                }
-                CATCH_LOG();
+                bufferFilenames.merge(::Microsoft::Terminal::WindowPersistence::BufferFilesForLayout(w->Logic().GetStartupRestoreLayout(), admin));
             }
+            bufferFilenames.merge(::Microsoft::Terminal::WindowPersistence::PersistBuffers(w->Logic().Panes(), settingsDirectory, admin));
+        }
+        if (_keptManager)
+        {
+            bufferFilenames.merge(::Microsoft::Terminal::WindowPersistence::PersistBuffers(_keptManager.KeptPanes(), settingsDirectory, admin));
         }
     }
 
@@ -1627,6 +1704,35 @@ void WindowEmperor::_notificationAreaMenuRequested(const WPARAM wParam)
     AppendMenuW(menu, MF_STRING, 0, RS_(L"NotificationIconFocusTerminal").c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, L"");
 
+    _keptSessionMenus.clear();
+    for (const auto& group : _keptManager.KeptGroups())
+    {
+        const auto submenu = CreatePopupMenu();
+        THROW_LAST_ERROR_IF(!submenu);
+        MENUINFO groupMenuInfo{
+            .cbSize = sizeof(MENUINFO),
+            .fMask = MIM_STYLE,
+            .dwStyle = MNS_NOTIFYBYPOS,
+        };
+        SetMenuInfo(submenu, &groupMenuInfo);
+        AppendMenuW(submenu, MF_STRING, 0, RS_(L"NotificationIconRestoreKeptTab").c_str());
+        AppendMenuW(submenu, MF_STRING, 1, RS_(L"TabCloseSubMenu").c_str());
+        _keptSessionMenus.emplace(submenu, group.Key());
+        auto title = std::wstring{ group.Value() };
+        // Terminal titles are text, not menu accelerator markup.
+        for (size_t i = 0; (i = title.find(L'&', i)) != std::wstring::npos; i += 2)
+        {
+            title.insert(i, 1, L'&');
+        }
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(submenu), title.c_str());
+    }
+
+    if (!_keptSessionMenus.empty())
+    {
+        AppendMenuW(menu, MF_STRING, _closeAllKeptTabsMenuId, RS_(L"NotificationIconCloseAllKeptTabs").c_str());
+        AppendMenuW(menu, MF_SEPARATOR, 0, L"");
+    }
+
     // A submenu to focus a specific window. Lists all windows that we manage.
     if (const auto submenu = CreatePopupMenu())
     {
@@ -1670,7 +1776,6 @@ void WindowEmperor::_notificationAreaMenuRequested(const WPARAM wParam)
     // User can select menu items with the left and right buttons.
     const auto rightAlign = GetSystemMetrics(SM_MENUDROPALIGNMENT) != 0;
     const UINT uFlags = TPM_RIGHTBUTTON | (rightAlign ? TPM_RIGHTALIGN : TPM_LEFTALIGN);
-    TrackPopupMenuEx(menu, uFlags, GET_X_LPARAM(wParam), GET_Y_LPARAM(wParam), _window.get(), nullptr);
 
     if (_currentWindowMenu)
     {
@@ -1678,15 +1783,38 @@ void WindowEmperor::_notificationAreaMenuRequested(const WPARAM wParam)
         DestroyMenu(_currentWindowMenu);
     }
     _currentWindowMenu = menu;
+    TrackPopupMenuEx(menu, uFlags, GET_X_LPARAM(wParam), GET_Y_LPARAM(wParam), _window.get(), nullptr);
 }
 
-void WindowEmperor::_notificationAreaMenuClicked(const WPARAM wParam, const LPARAM lParam) const
+void WindowEmperor::_notificationAreaMenuClicked(const WPARAM wParam, const LPARAM lParam)
 {
     const auto menu = reinterpret_cast<HMENU>(lParam);
     const auto menuItemIndex = LOWORD(wParam);
     const auto windowId = GetMenuItemID(menu, menuItemIndex);
+    if (menu == _currentWindowMenu && windowId == _closeAllKeptTabsMenuId)
+    {
+        _keptManager.DiscardAllKeptGroups();
+        return;
+    }
+    if (const auto it = _keptSessionMenus.find(menu); it != _keptSessionMenus.end())
+    {
+        const auto groupId = it->second;
+        if (windowId == 0)
+        {
+            _restoreKeptGroup(groupId);
+        }
+        else if (windowId == 1 && _keptManager.KeptGroups().HasKey(groupId))
+        {
+            _keptManager.DiscardKeptGroup(groupId);
+        }
+        return;
+    }
+    if (windowId == 0 && _windows.empty() && _restoreAllKeptGroups())
+    {
+        return;
+    }
 
-    // _notificationAreaMenuRequested constructs each menu item with an ID
+    // The remaining menu items have an ID
     // that is either 0 for "Focus Terminal" or >0 for a specific window ID.
     // This works well for us because valid window IDs are always >0.
     SummonWindowSelectionArgs args;
@@ -1695,6 +1823,75 @@ void WindowEmperor::_notificationAreaMenuClicked(const WPARAM wParam, const LPAR
     args.SummonBehavior.MoveToCurrentDesktop(false);
     args.SummonBehavior.ToMonitor(winrt::TerminalApp::MonitorBehavior::InPlace);
     std::ignore = _summonWindow(std::move(args));
+}
+
+bool WindowEmperor::_restoreKeptGroup(const winrt::guid& groupId)
+try
+{
+    _assertIsMainThread();
+    if (!_keptManager.KeptGroups().HasKey(groupId))
+    {
+        return false;
+    }
+    const auto createWindow = _windows.empty();
+    if (createWindow)
+    {
+        _createWindowForKeptGroups({ groupId });
+        return true;
+    }
+    const auto recent = _mostRecentWindow();
+    const auto selected = std::ranges::find_if(_windows, [recent](const auto& window) {
+        return window.get() == recent;
+    });
+    THROW_HR_IF(E_UNEXPECTED, selected == _windows.end());
+    const auto host = *selected;
+    const auto page = host->Logic().GetRoot().as<winrt::TerminalApp::TerminalPage>();
+    const auto restored = page.RestoreKeptGroup(groupId);
+    if (restored)
+    {
+        SummonWindowSelectionArgs args;
+        args.WindowID = host->Logic().WindowProperties().WindowId();
+        args.SummonBehavior.ToggleVisibility(false);
+        std::ignore = _summonWindow(args);
+    }
+    return restored;
+}
+catch (...)
+{
+    LOG_CAUGHT_EXCEPTION();
+    return false;
+}
+
+void WindowEmperor::_createWindowForKeptGroups(std::vector<winrt::guid> groups)
+{
+    const auto args = _keptManager.KeptWindowRequest(winrt::single_threaded_vector<winrt::guid>(std::move(groups)).GetView());
+    CreateNewWindow(args);
+}
+
+bool WindowEmperor::_restoreAllKeptGroups()
+{
+    std::vector<winrt::guid> groups;
+    for (const auto& group : _keptManager.KeptGroups())
+    {
+        groups.emplace_back(group.Key());
+    }
+    if (groups.empty())
+    {
+        return false;
+    }
+    if (_windows.empty())
+    {
+        // One receiver owns the complete batch. Later groups must not race the
+        // first window's startup by attaching to its still-unmeasured page.
+        _createWindowForKeptGroups(std::move(groups));
+        return true;
+    }
+    bool restored = false;
+    for (const auto& group : groups)
+    {
+        restored = _restoreKeptGroup(group) || restored;
+    }
+    return restored;
 }
 
 #pragma endregion
@@ -1827,7 +2024,8 @@ void WindowEmperor::_checkWindowsForNotificationIcon()
     // RequestsTrayIcon setting value, and combine that with the result of each
     // window (which won't change during a settings reload).
     const auto globals = _app.Logic().Settings().GlobalSettings();
-    auto needsIcon = globals.AlwaysShowNotificationIcon() || globals.MinimizeToNotificationArea();
+    auto needsIcon = globals.AlwaysShowNotificationIcon() || globals.MinimizeToNotificationArea() ||
+                     (_keptManager && _keptManager.HasKeptSessions());
     if (!needsIcon)
     {
         for (const auto& host : _windows)
@@ -1872,15 +2070,15 @@ void WindowEmperor::_initializeProtocolServer()
     {
         // Stringify the CLSID so child processes can discover us via CoCreateInstance.
         wil::unique_cotaskmem_string clsidStr;
-        if (SUCCEEDED(StringFromCLSID(__uuidof(TerminalProtocolComServer), &clsidStr))
-            && clsidStr)
+        if (SUCCEEDED_LOG(StringFromCLSID(__uuidof(TerminalProtocolComServer), &clsidStr)))
         {
-            _comClsid = clsidStr.get();
-            SetEnvironmentVariableW(L"WT_COM_CLSID", _comClsid.c_str());
+            THROW_HR_IF_NULL(E_UNEXPECTED, clsidStr.get());
+            std::wstring comClsid{ clsidStr.get() };
+            THROW_IF_WIN32_BOOL_FALSE(SetEnvironmentVariableW(L"WT_COM_CLSID", comClsid.c_str()));
+            _comClsid.swap(comClsid);
+            OutputDebugStringA(fmt::format("WT Protocol Server started\n  WT_COM_CLSID={}\n",
+                                          winrt::to_string(_comClsid))
+                                   .c_str());
         }
     }
-
-    OutputDebugStringA(fmt::format("WT Protocol Server started\n  WT_COM_CLSID={}\n",
-                                   winrt::to_string(_comClsid))
-                           .c_str());
 }

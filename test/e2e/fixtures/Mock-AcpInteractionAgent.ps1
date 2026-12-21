@@ -1,6 +1,8 @@
 param(
     [Parameter(Mandatory)][string]$LogPath,
-    [string]$ResolverFixturePath
+    [string]$ResolverFixturePath,
+    [string]$TelemetryFixturePath,
+    [string]$SidebarHistoryFixturePath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -207,15 +209,20 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
     switch ($request.method) {
         'initialize' {
             Write-FixtureLog -Message 'initialize'
+            $capabilities = @{
+                mcpCapabilities = @{ http = $true; sse = $false }
+                sessionCapabilities = @{ close = @{} }
+            }
+            if ($SidebarHistoryFixturePath) {
+                $capabilities.loadSession = $true
+                $capabilities.sessionCapabilities.list = @{}
+            }
             Send-AcpMessage @{
                 jsonrpc = '2.0'
                 id = $request.id
                 result = @{
                     protocolVersion = 1
-                    agentCapabilities = @{
-                        mcpCapabilities = @{ http = $true; sse = $false }
-                        sessionCapabilities = @{ close = @{} }
-                    }
+                    agentCapabilities = $capabilities
                     agentInfo = @{
                         name = 'Interaction Fixture'
                         version = '1.0.0'
@@ -244,6 +251,33 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                     configOptions = @(Get-SessionConfigOptions)
                 }
             }
+        }
+        'session/list' {
+            if (-not $SidebarHistoryFixturePath) {
+                Send-AcpMessage @{ jsonrpc = '2.0'; id = $request.id; error = @{ code = -32601; message = 'Method not found' } }
+                break
+            }
+            $history = Get-Content -LiteralPath $SidebarHistoryFixturePath -Raw | ConvertFrom-Json
+            Send-AcpMessage @{ jsonrpc = '2.0'; id = $request.id; result = @{ sessions = @($history.sessions) } }
+        }
+        'session/load' {
+            $history = Get-Content -LiteralPath $SidebarHistoryFixturePath -Raw | ConvertFrom-Json
+            $sessionId = [string]$request.params.sessionId
+            $saved = @($history.sessions | Where-Object sessionId -eq $sessionId)
+            Write-FixtureLog -Message "sidebar-load-requested|$sessionId"
+            if ($saved.Count -ne 1 -or $saved[0].fail) {
+                Send-AcpMessage @{ jsonrpc = '2.0'; id = $request.id; error = @{ code = -32002; message = 'Controlled load failure' } }
+                break
+            }
+            $deadline = [DateTime]::UtcNow.AddSeconds(30)
+            while (-not (Test-Path -LiteralPath $history.releasePath)) {
+                if ([DateTime]::UtcNow -gt $deadline) { throw 'Sidebar load gate was not released' }
+                Start-Sleep -Milliseconds 100
+            }
+            $sessionMcpServers[$sessionId] = @($request.params.mcpServers) | Select-Object -First 1
+            Send-TextUpdate -SessionId $sessionId -Text 'SIDEBAR_RESUME_LOADED'
+            Send-AcpMessage @{ jsonrpc = '2.0'; id = $request.id; result = @{ configOptions = @(Get-SessionConfigOptions) } }
+            Write-FixtureLog -Message "sidebar-load-completed|$sessionId"
         }
         'session/close' {
             Write-FixtureLog -Message "session/close|$($request.params.sessionId)"
@@ -278,7 +312,37 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             $promptText = (@($request.params.prompt) | ForEach-Object text) -join "`n"
             Write-FixtureLog -Message "session/prompt|$sessionId|$promptText"
 
-            if ($resolverFixture) {
+            $telemetryCase = if ($TelemetryFixturePath -and (Test-Path -LiteralPath $TelemetryFixturePath)) {
+                Get-Content -LiteralPath $TelemetryFixturePath -Raw | ConvertFrom-Json
+            }
+            if ($telemetryCase -and $telemetryCase.mode -eq 'offer' -and
+                $promptText.Contains([string]$telemetryCase.marker)) {
+                try {
+                    $server = $sessionMcpServers[$sessionId]
+                    if (-not $server) { throw 'Telemetry Autofix session has no Session MCP server' }
+                    $output = ([string]$telemetryCase.outputPath).Replace("'", "''")
+                    $marker = [string]$telemetryCase.marker
+                    if ($marker -notmatch '^TELEMETRY_FIX_[0-9a-f]{32}$') { throw 'Invalid telemetry fixture marker' }
+                    Write-FixtureLog -Message "telemetry-proposal-start|$sessionId|$marker"
+                    $response = Invoke-SessionMcpTool -Server $server -Name 'run_command_in_current_shell' -Id 990 -Arguments @{
+                        summary = "$marker harmless file marker"
+                        command = "`$m='$marker'; Set-Content -LiteralPath '$output' -Value `$m; Write-Output `$m"
+                    }
+                    Write-FixtureLog -Message "telemetry-proposal-result|$marker|$($response | ConvertTo-Json -Depth 20 -Compress)"
+                    Send-AcpMessage @{ jsonrpc = '2.0'; id = $request.id; result = @{ stopReason = 'end_turn' } }
+                }
+                catch {
+                    Write-FixtureLog -Message "telemetry-proposal-error|$($_.Exception.Message)"
+                    Send-AcpMessage @{ jsonrpc = '2.0'; id = $request.id; error = @{ code = -32603; message = $_.Exception.Message } }
+                }
+            }
+            elseif ($promptText -match '(?m)TELEMETRY_CHAT_[0-9a-f]{32}') {
+                $marker = $Matches[0]
+                Send-TextUpdate -SessionId $sessionId -Text "ACK:$marker"
+                Send-AcpMessage @{ jsonrpc = '2.0'; id = $request.id; result = @{ stopReason = 'end_turn' } }
+                Write-FixtureLog -Message "telemetry-chat-complete|$sessionId|$marker"
+            }
+            elseif ($resolverFixture) {
                 try {
                     Invoke-ResolverFixtureTurn -SessionId $sessionId -PromptText $promptText
                     Send-AcpMessage @{
@@ -422,6 +486,26 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                 }
                 $result = $response.result.structuredContent | ConvertTo-Json -Depth 20 -Compress
                 Write-FixtureLog -Message "delegate-workspace-result|$result"
+                Send-AcpMessage @{
+                    jsonrpc = '2.0'
+                    id = $request.id
+                    result = @{ stopReason = 'end_turn' }
+                }
+            }
+            elseif ($promptText -match '(?m)^TELEMETRY_READY_REFRESH_[0-9a-f]{32}\s*$') {
+                Send-AcpMessage @{
+                    jsonrpc = '2.0'
+                    method = 'session/update'
+                    params = @{
+                        sessionId = $sessionId
+                        update = @{
+                            sessionUpdate = 'config_option_update'
+                            configOptions = @(Get-SessionConfigOptions)
+                        }
+                    }
+                }
+                Send-TextUpdate -SessionId $sessionId -Text 'TELEMETRY_READY_REFRESH_DONE'
+                Write-FixtureLog -Message "telemetry-ready-complete|$($Matches[0].Trim())"
                 Send-AcpMessage @{
                     jsonrpc = '2.0'
                     id = $request.id

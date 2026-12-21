@@ -12,6 +12,8 @@
 
     # §2 agent pane open/hide/focus + slash
     'Different positions work'          = 'at all four pane positions'
+    # The short position title must not match unrelated names such as "Stopping".
+    'Top'                              = 'at all four pane positions'
     'Focus hotkey works'                = 'Focus hotkey / focus works'
     '/model works'                      = '/model opens the model picker'
     '/agent picker works'               = '/agent appears in the slash menu and opens a keyboard-operable picker'
@@ -40,6 +42,7 @@
     'Custom delegate errors are clear'  = 'Custom delegate errors are clear'
 
     # §1 settings
+    'Settings follows UI direction'     = '^Feature Settings editor language direction\.Settings follows UI direction: complete matrix$'
     'Model control appears'             = 'Model control / model changes apply'
     'Model changes apply'               = 'Model control / model changes apply'
     # PR #481 profile-scoped WSL backend runtime. The profile picker UI is deliberately
@@ -94,13 +97,15 @@
     # 'Session view opens from chat' (C083): the checklist lists three triggers (`/sessions`, session
     # button, or Ctrl+Shift+/); the `/sessions` slash trigger is deterministically asserted by
     # Feature.SessionState's Idle test ("the /sessions slash command must open the session view",
-    # a hard Should -BeTrue before any skip path). The Ctrl+Shift+/ WT-accelerator variant (C110) is
-    # binding-covered by the Rust UT DefaultAgentKeybindings; its live open-behavior isn't stably
-    # observable in E2E (harness pane-resolution vs. the per-tab pre-warm's extra stashed pane).
+    # a hard Should -BeTrue before any skip path). The layout-aware Ctrl+Shift+/ path (C110)
+    # is separately covered by Feature.AgentHotkeys and the C++ DefaultAgentKeybindings test.
     'Session view opens from chat'      = 'Idle state is correct.*Idle badge'
     # C111 'Slash command works' (`/sessions` opens the session view) is the same hard assertion in
     # Feature.SessionState's Idle test as the C083 `/sessions` trigger above.
     'Slash command works'               = 'Idle state is correct.*Idle badge'
+    # AgentActionsParse pins openAgentSessions; the physical accelerator case exercises
+    # that same action's layout-specific dispatch, not WTA's independent /sessions command.
+    'Command action works'              = 'Feature: layout-aware agent history and sidebar hotkeys\.Agent history hotkey toggles the layout-appropriate history surface'
 
     # §0 FRE flow
     'FRE can be skipped or closed safely' = 'FRE can be closed safely'
@@ -210,6 +215,8 @@
     'Add custom ACP agent'              = 'A configured custom ACP agent connects and chats'
     'Edit custom ACP agent'             = 'Edit custom ACP agent updates the command used by new agent panes'
     'Delete custom ACP agent'           = 'Delete custom ACP agent returns to a valid built-in selection'
+    # The existing Settings UI case checks Startup's optional task before opening Agents.
+    'AI Agents page opens'             = 'AI Agents settings page opens and shows the agent picker'
     # §6 "Model selection visible" — the Settings editor IS drivable: Open-WtSettings opens it via
     # the Ctrl+, accelerator (OS-level key to the WT window), then winapp navigates to the AI Agents
     # page and asserts the Model control renders for a custom agent (Feature.SettingsUi).

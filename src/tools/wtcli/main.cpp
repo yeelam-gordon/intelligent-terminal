@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 #include <unknwn.h>
+#include <oleauto.h>
 #include <winrt/Windows.Foundation.h>
 
 #include "Formatting.h"
@@ -14,6 +15,10 @@
 // proxy/stub (NOT WinRT MBM), so activation/marshaling never hits the combase
 // WinRT activation catalog.
 #include "ITerminalProtocol.h"
+#include "../../cascadia/inc/TerminalProtocolProxyRegistration.h"
+#include "../../cascadia/inc/WslDistroName.h"
+#include "../../cascadia/inc/AgentPolicy.h"
+#include "../../cascadia/inc/CustomAcpAgentCommands.h"
 
 #include <CLI/CLI.hpp>
 
@@ -74,11 +79,18 @@ struct EventSink : ITerminalProtocolEventSink
 
 // ── Helpers ──
 
+enum class TerminalConnectionMode
+{
+    Activate,
+    ExistingOnly,
+};
+
 static winrt::com_ptr<ITerminalProtocol> ConnectToTerminal(bool* outAuthenticated = nullptr,
                                                            std::string* outVersion = nullptr,
                                                            bool skipAuthenticate = false,
                                                            bool quiet = false,
-                                                           bool requireProtocolVersion = false)
+                                                           bool requireProtocolVersion = false,
+                                                           TerminalConnectionMode mode = TerminalConnectionMode::Activate)
 {
     if (outAuthenticated)
         *outAuthenticated = false;
@@ -101,8 +113,51 @@ static winrt::com_ptr<ITerminalProtocol> ConnectToTerminal(bool* outAuthenticate
         return nullptr;
     }
 
+    wil::unique_hmodule proxyDll;
+    auto hr = Microsoft::Terminal::Protocol::LoadAndVerifyLocalProxyDll(proxyDll);
+    if (SUCCEEDED(hr))
+    {
+        // Set the process-local proxy factory used by activation and callbacks.
+        hr = Microsoft::Terminal::Protocol::RegisterProcessLocalProxyFactory(proxyDll);
+    }
+    if (FAILED(hr))
+    {
+        if (!quiet)
+            fprintf(stderr, "[wtcli] Failed to load or register protocol proxy: 0x%08X\n", static_cast<uint32_t>(hr));
+        return nullptr;
+    }
+
     winrt::com_ptr<ITerminalProtocol> server;
-    auto hr = CoCreateInstance(cls, nullptr, CLSCTX_LOCAL_SERVER, __uuidof(ITerminalProtocol), server.put_void());
+    const auto connectExisting = [&]() -> HRESULT {
+        // Keep the returned factory instead of probing then activating: shutdown
+        // can race either call, but must never launch a replacement Terminal.
+        winrt::com_ptr<IUnknown> running;
+        auto result = GetActiveObject(cls, nullptr, running.put());
+        if (SUCCEEDED(result))
+        {
+            winrt::com_ptr<IClassFactory> factory;
+            result = running->QueryInterface(__uuidof(IClassFactory), factory.put_void());
+            if (SUCCEEDED(result))
+            {
+                result = factory->CreateInstance(nullptr, __uuidof(ITerminalProtocol), server.put_void());
+            }
+        }
+        return result;
+    };
+    if (mode == TerminalConnectionMode::ExistingOnly)
+    {
+        hr = connectExisting();
+    }
+    else
+    {
+        hr = CoCreateInstance(cls, nullptr, CLSCTX_LOCAL_SERVER, __uuidof(ITerminalProtocol), server.put_void());
+        if (hr == REGDB_E_CLASSNOTREG)
+        {
+            // Elevated unpackaged shells cannot discover the packaged class,
+            // but can use an already-running factory at their integrity level.
+            hr = connectExisting();
+        }
+    }
     if (FAILED(hr))
     {
         if (!quiet)
@@ -285,6 +340,43 @@ static std::string EnvironmentValue(const wchar_t* name)
     return winrt::to_string(winrt::hstring{ value });
 }
 
+static bool IsRegisteredWslDistro(const std::string_view name)
+{
+    if (!::Microsoft::Terminal::WslDistroName::IsSafe(name))
+    {
+        return false;
+    }
+    wil::unique_hkey root;
+    const auto opened = RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Lxss", 0, KEY_READ, root.put());
+    if (opened != ERROR_SUCCESS)
+    {
+        return false;
+    }
+    const std::wstring expected{ name.begin(), name.end() };
+    for (DWORD index = 0;; ++index)
+    {
+        wchar_t keyName[256]{};
+        DWORD keyLength = ARRAYSIZE(keyName);
+        const auto result = RegEnumKeyExW(root.get(), index, keyName, &keyLength, nullptr, nullptr, nullptr, nullptr);
+        if (result == ERROR_NO_MORE_ITEMS)
+        {
+            return false;
+        }
+        if (result != ERROR_SUCCESS)
+        {
+            LOG_WIN32(result);
+            return false;
+        }
+        wchar_t registeredName[257]{};
+        DWORD bytes = sizeof(registeredName);
+        if (RegGetValueW(root.get(), keyName, L"DistributionName", RRF_RT_REG_SZ, nullptr, registeredName, &bytes) == ERROR_SUCCESS &&
+            CompareStringOrdinal(registeredName, -1, expected.c_str(), -1, TRUE) == CSTR_EQUAL)
+        {
+            return true;
+        }
+    }
+}
+
 static std::string AgentSessionIdFromEnvironment(const std::string& cliSource)
 {
     if (cliSource == "copilot")
@@ -376,6 +468,9 @@ static HRESULT SupportsCapability(ITerminalProtocol* server, const std::string_v
 int wmain(int argc, wchar_t** argv)
 {
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    const auto unregisterProxy = wil::scope_exit([]() noexcept {
+        LOG_IF_FAILED(Microsoft::Terminal::Protocol::UnregisterTerminalProtocolProxy());
+    });
 
     CLI::App app{ "wtcli - Windows Terminal CLI" };
     app.require_subcommand(0, 1);
@@ -386,8 +481,8 @@ int wmain(int argc, wchar_t** argv)
     app.add_flag("--json", jsonMode, "Output raw JSON");
     app.add_flag("--skip-authenticate", skipAuthenticate, "Skip the compatibility handshake (testing only)");
 
-    auto connect = [&]() -> winrt::com_ptr<ITerminalProtocol> {
-        auto server = ConnectToTerminal(nullptr, nullptr, skipAuthenticate);
+    auto connect = [&](TerminalConnectionMode mode = TerminalConnectionMode::Activate) -> winrt::com_ptr<ITerminalProtocol> {
+        auto server = ConnectToTerminal(nullptr, nullptr, skipAuthenticate, false, false, mode);
         if (!server)
             exitCode = 1;
         return server;
@@ -516,9 +611,68 @@ int wmain(int argc, wchar_t** argv)
         }
     });
 
+    auto* listProfilesCmd = app.add_subcommand("list-profiles", "List effective terminal profiles, including dynamically generated agent profiles");
+    listProfilesCmd->callback([&]() {
+        auto server = connect();
+        if (!server)
+            return;
+
+        const auto support = SupportsCapability(server.get(), "list_profiles");
+        if (support != S_OK)
+        {
+            if (support == S_FALSE)
+            {
+                fprintf(stderr, "[wtcli] WT_PROTOCOL_UNSUPPORTED_LIST_PROFILES: update Terminal to query runtime profiles\n");
+                exitCode = 2;
+            }
+            else
+            {
+                fprintf(stderr, "[wtcli] GetCapabilities failed or returned malformed capabilities: 0x%08X\n", static_cast<uint32_t>(support));
+                exitCode = 1;
+            }
+            return;
+        }
+
+        Json::Value profiles;
+        const auto hr = CallJson([&](BSTR* json) { return server->ListProfiles(json); }, profiles);
+        if (FAILED(hr))
+        {
+            fprintf(stderr, "ListProfiles failed: 0x%08X\n", static_cast<uint32_t>(hr));
+            exitCode = 1;
+            return;
+        }
+        if (!profiles.isArray())
+        {
+            fprintf(stderr, "[wtcli] ListProfiles returned malformed profiles\n");
+            exitCode = 1;
+            return;
+        }
+        if (jsonMode)
+        {
+            Json::Value result(Json::objectValue);
+            result["profiles"] = std::move(profiles);
+            PrintJson(result);
+        }
+        else
+        {
+            FormatProfilesHuman(profiles);
+        }
+    });
+
     // ── get-settings ──
     auto* getSettingsCmd = app.add_subcommand("get-settings", "Read the current Terminal settings");
+    bool customAcpCommands = false;
+    getSettingsCmd->add_flag("--custom-acp-commands", customAcpCommands, "Project the policy-allowed configured custom ACP commands");
     getSettingsCmd->callback([&]() {
+        if (customAcpCommands)
+        {
+            Microsoft::Terminal::Settings::Model::AgentPolicy::Reload();
+            if (!Microsoft::Terminal::Settings::Model::AgentPolicy::IsCustomAgentAllowed())
+            {
+                PrintJson(Json::Value{ Json::objectValue });
+                return;
+            }
+        }
         auto server = connect();
         if (!server) return;
         Json::Value settings;
@@ -528,6 +682,19 @@ int wmain(int argc, wchar_t** argv)
             fprintf(stderr, "GetSettings failed: 0x%08X\n", static_cast<uint32_t>(hr));
             exitCode = 1;
             return;
+        }
+        if (customAcpCommands)
+        {
+            try
+            {
+                settings = Microsoft::Terminal::Settings::Model::ProjectCustomAcpAgentCommands(settings);
+            }
+            catch (...)
+            {
+                fprintf(stderr, "Custom ACP catalog projection failed: invalid catalog settings\n");
+                exitCode = 1;
+                return;
+            }
         }
         PrintJson(settings);
     });
@@ -691,20 +858,36 @@ int wmain(int argc, wchar_t** argv)
     });
 
     // ── new-tab ──
-    std::string newTabCommand, newTabTitle, newTabCwd, newTabProfile;
+    std::string newTabCommand, newTabTitle, newTabCwd, newTabProfile, newTabAgentProvider;
+    uint64_t newTabWindowId = 0;
+    bool newTabBackground = false;
     auto* newTabCmd = app.add_subcommand("new-tab", "Create a new tab")->alias("neww");
     newTabCmd->add_option("-c,--command", newTabCommand, "Command to run");
     newTabCmd->add_option("-n,--title", newTabTitle, "Tab title");
     newTabCmd->add_option("-d,--cwd", newTabCwd, "Starting directory");
     newTabCmd->add_option("-p,--profile", newTabProfile, "Profile");
+    newTabCmd->add_option("--agent-provider", newTabAgentProvider, "Native interactive agent CLI provider ID");
+    newTabCmd->add_option("-w,--window-id", newTabWindowId, "Target window ID (0 uses the most recent window)");
+    newTabCmd->add_flag("--background", newTabBackground, "Create the tab without selecting it");
     newTabCmd->callback([&]() {
         auto server = connect();
         if (!server) return;
         wil::unique_bstr profile{ Bstr(newTabProfile) }, command{ Bstr(newTabCommand) }, title{ Bstr(newTabTitle) }, cwd{ Bstr(newTabCwd) };
         Json::Value result;
         auto hr = CallJson([&](BSTR* j) {
-            return server->CreateTab(0, profile.get(), command.get(), title.get(), cwd.get(), false, true, j);
-        }, result);
+            if (newTabCmd->get_option("--agent-provider")->count())
+            {
+                const auto support = SupportsCapability(server.get(), "create_agent_cli_tab");
+                RETURN_IF_FAILED(support);
+                RETURN_HR_IF(E_NOINTERFACE, support != S_OK);
+                winrt::com_ptr<ITerminalProtocolNativeAgent> nativeAgent;
+                RETURN_IF_FAILED(server->QueryInterface(__uuidof(ITerminalProtocolNativeAgent), nativeAgent.put_void()));
+                wil::unique_bstr provider{ Bstr(newTabAgentProvider) };
+                return nativeAgent->CreateAgentCliTab(newTabWindowId, profile.get(), command.get(), title.get(), cwd.get(), false, newTabBackground, provider.get(), j);
+            }
+            return server->CreateTab(newTabWindowId, profile.get(), command.get(), title.get(), cwd.get(), false, newTabBackground, j);
+        },
+                           result);
         if (FAILED(hr)) { fprintf(stderr, "CreateTab failed: 0x%08X\n", static_cast<uint32_t>(hr)); exitCode = 1; return; }
         if (jsonMode)
             PrintJson(result);
@@ -712,8 +895,42 @@ int wmain(int argc, wchar_t** argv)
             FormatCreatedTabHuman(result);
     });
 
+    // Internal native resume creation uses the same direct result transport as new-tab.
+    std::string nativeResumeJson;
+    uint64_t nativeResumeWindowId = 0;
+    auto* nativeResumeCmd = app.add_subcommand("native-profile-resume", "Create a native profile resume tab and return its receipt");
+    nativeResumeCmd->add_option("json", nativeResumeJson, "Native resume request JSON")->required();
+    nativeResumeCmd->add_option("-w,--window-id", nativeResumeWindowId, "Exact target window ID")->required();
+    nativeResumeCmd->callback([&]() {
+        auto server = ConnectToTerminal(nullptr, nullptr, false, false, false, TerminalConnectionMode::ExistingOnly);
+        if (!server)
+        {
+            fprintf(stderr, "Native profile resume requires a running Terminal.\n");
+            exitCode = 1;
+            return;
+        }
+        Json::Value result;
+        auto hr = CallJson([&](BSTR* j) {
+            const auto support = SupportsCapability(server.get(), "create_native_profile_resume_tab");
+            RETURN_IF_FAILED(support);
+            RETURN_HR_IF(E_NOINTERFACE, support != S_OK);
+            winrt::com_ptr<ITerminalProtocolNativeAgent> nativeAgent;
+            RETURN_IF_FAILED(server->QueryInterface(__uuidof(ITerminalProtocolNativeAgent), nativeAgent.put_void()));
+            wil::unique_bstr request{ Bstr(nativeResumeJson) };
+            return nativeAgent->CreateNativeProfileResumeTab(nativeResumeWindowId, request.get(), j);
+        },
+                           result);
+        if (FAILED(hr))
+        {
+            fprintf(stderr, "Native profile resume failed: 0x%08X\n", static_cast<uint32_t>(hr));
+            exitCode = 1;
+            return;
+        }
+        PrintJson(result);
+    });
+
     // ── split-pane ──
-    std::string splitPaneTarget, splitPaneCommand, splitPaneDirection, splitPaneProfile;
+    std::string splitPaneTarget, splitPaneCommand, splitPaneDirection, splitPaneProfile, splitPaneAgentProvider;
     bool splitHorizontal = false, splitVertical = false;
     double splitSize = 0.5;
     auto* splitPaneCmd = app.add_subcommand("split-pane", "Split a pane")->alias("splitw");
@@ -724,6 +941,7 @@ int wmain(int argc, wchar_t** argv)
     splitPaneCmd->add_option("-s,--size", splitSize, "Size fraction");
     splitPaneCmd->add_option("-c,--command", splitPaneCommand, "Command to run");
     splitPaneCmd->add_option("-p,--profile", splitPaneProfile, "Profile");
+    splitPaneCmd->add_option("--agent-provider", splitPaneAgentProvider, "Native interactive agent CLI provider ID");
     splitPaneCmd->callback([&]() {
         auto server = connect();
         if (!server) return;
@@ -740,8 +958,19 @@ int wmain(int argc, wchar_t** argv)
         wil::unique_bstr dirB{ Bstr(dir) }, profile{ Bstr(splitPaneProfile) }, command{ Bstr(splitPaneCommand) };
         Json::Value result;
         auto hr = CallJson([&](BSTR* j) {
+            if (splitPaneCmd->get_option("--agent-provider")->count())
+            {
+                const auto support = SupportsCapability(server.get(), "split_agent_cli_pane");
+                RETURN_IF_FAILED(support);
+                RETURN_HR_IF(E_NOINTERFACE, support != S_OK);
+                winrt::com_ptr<ITerminalProtocolNativeAgent> nativeAgent;
+                RETURN_IF_FAILED(server->QueryInterface(__uuidof(ITerminalProtocolNativeAgent), nativeAgent.put_void()));
+                wil::unique_bstr provider{ Bstr(splitPaneAgentProvider) };
+                return nativeAgent->SplitAgentCliPane(sessionId, dirB.get(), static_cast<float>(splitSize), profile.get(), command.get(), true, provider.get(), j);
+            }
             return server->SplitPane(sessionId, dirB.get(), static_cast<float>(splitSize), profile.get(), command.get(), true, j);
-        }, result);
+        },
+                           result);
         if (FAILED(hr)) { fprintf(stderr, "SplitPane failed: 0x%08X\n", static_cast<uint32_t>(hr)); exitCode = 1; return; }
         if (jsonMode)
             PrintJson(result);
@@ -996,11 +1225,14 @@ int wmain(int argc, wchar_t** argv)
     // Low-level "pass this JSON through to SendEvent verbatim" escape hatch.
     std::string publishJson;
     bool publishFromStdin = false;
+    bool publishExistingOnly = false;
     auto* publishCmd = app.add_subcommand("publish", "Forward raw JSON to SendEvent");
     auto* publishJsonOption = publishCmd->add_option("json", publishJson, "Full event JSON (e.g. {\"method\":\"autofix_state\",\"params\":{...}})");
     auto* publishStdinOption = publishCmd->add_flag("--stdin", publishFromStdin, "Read the full UTF-8 event JSON from stdin");
+    publishCmd->add_flag("--existing-only", publishExistingOnly, "Connect only to a running Terminal; never activate a new server");
     publishJsonOption->excludes(publishStdinOption);
-    publishCmd->require_option(1, 1);
+    // The connection flag can accompany either mutually exclusive input form.
+    publishCmd->require_option(1, 2);
     publishCmd->callback([&]() {
         if (publishFromStdin)
         {
@@ -1030,7 +1262,7 @@ int wmain(int argc, wchar_t** argv)
             exitCode = 1;
             return;
         }
-        auto server = connect();
+        auto server = connect(publishExistingOnly ? TerminalConnectionMode::ExistingOnly : TerminalConnectionMode::Activate);
         if (!server) return;
         wil::unique_bstr evt{ Bstr(publishJson) };
         auto hr = server->SendEvent(evt.get());
@@ -1052,7 +1284,8 @@ int wmain(int argc, wchar_t** argv)
     sendEventCmd->add_option("-e,--event", sendEventType, "Event type (e.g. agent.task.started)")->required();
     sendEventCmd->add_option("json", sendEventJson, "Event params as JSON object");
     sendEventCmd->callback([&]() {
-        auto server = connect();
+        // Cached hook bundles still publish agent lifecycle events here.
+        auto server = connect(sendEventType.starts_with("agent.") ? TerminalConnectionMode::ExistingOnly : TerminalConnectionMode::Activate);
         if (!server)
             return;
         // No `--pane` publishes an empty `pane_id`, meaning "this event has no
@@ -1140,15 +1373,58 @@ int wmain(int argc, wchar_t** argv)
                 return;
             }
 
-            auto server = ConnectToTerminal(nullptr, nullptr, skipAuthenticate, true);
+            auto server = ConnectToTerminal(nullptr, nullptr, skipAuthenticate, true, false, TerminalConnectionMode::ExistingOnly);
             if (!server)
             {
                 return;
             }
 
+            if (event["params"]["cli_source"].asString() == "antigravity")
+            {
+                const auto distro = EnvironmentValue(L"WSL_DISTRO_NAME");
+                const auto hookCwd = EnvironmentValue(L"WTA_HOOK_CWD");
+                Json::Value context;
+                const auto hr = CallJson([&](BSTR* json) {
+                    return server->GetPaneContext(paneGuid, true, 0, 0, json);
+                },
+                                         context);
+                if (FAILED(hr))
+                {
+                    LOG_HR(hr);
+                    return;
+                }
+                const auto& shellValue = context["pane"]["shell"];
+                const auto shell = shellValue.isString() ? shellValue.asString() : std::string{};
+                if (shell.starts_with("wsl:"))
+                {
+                    const auto actualDistro = shell.substr(4);
+                    if (!IsRegisteredWslDistro(actualDistro) ||
+                        (!distro.empty() && hookCwd.starts_with('/') && _stricmp(distro.c_str(), actualDistro.c_str()) != 0))
+                    {
+                        return;
+                    }
+                    event["params"]["wsl_distro"] = actualDistro;
+                }
+                else if (!distro.empty() && hookCwd.starts_with('/'))
+                {
+                    if (!shell.empty() || !IsRegisteredWslDistro(distro))
+                    {
+                        return;
+                    }
+                    event["params"]["wsl_distro"] = distro;
+                }
+                wtcli::ApplyAgentHookPaneCwd(
+                    event["params"]["payload"], context["pane"], event["params"].isMember("wsl_distro"));
+            }
+
             Json::StreamWriterBuilder writer;
             writer["indentation"] = "";
-            wil::unique_bstr eventJson{ Bstr(Json::writeString(writer, event)) };
+            const auto serialized = Json::writeString(writer, event);
+            if (serialized.size() > wtcli::kMaxHookEventChars)
+            {
+                return;
+            }
+            wil::unique_bstr eventJson{ Bstr(serialized) };
             if (eventJson)
             {
                 server->SendEvent(eventJson.get());
@@ -1164,12 +1440,14 @@ int wmain(int argc, wchar_t** argv)
     std::string listenTarget;
     std::string listenEventFilter;
     std::string listenReadyToken;
+    bool listenExistingOnly = false;
     DWORD listenParentPid = 0;
     auto* listenCmd = app.add_subcommand("listen", "Stream real-time events from Windows Terminal");
     listenCmd->add_option("-t,--target", listenTarget, "Filter by session ID (GUID)");
     listenCmd->add_option("--event", listenEventFilter, "Filter by event type (supports trailing wildcard, e.g. agent.*)");
     listenCmd->add_option("--parent-pid", listenParentPid, "Exit when the specified parent process exits");
     listenCmd->add_option("--ready-token", listenReadyToken, "Emit an internal JSON readiness marker after Subscribe succeeds");
+    listenCmd->add_flag("--existing-only", listenExistingOnly, "Connect only to a running Terminal; never activate a new server");
     listenCmd->callback([&]() {
         wil::unique_handle parentProcess;
         if (listenParentPid != 0)
@@ -1183,7 +1461,7 @@ int wmain(int argc, wchar_t** argv)
             }
         }
 
-        auto server = connect();
+        auto server = connect(listenExistingOnly ? TerminalConnectionMode::ExistingOnly : TerminalConnectionMode::Activate);
         if (!server)
         {
             exitCode = 1;
@@ -1213,7 +1491,18 @@ int wmain(int argc, wchar_t** argv)
         sink.attach(new EventSink([&](const std::string& eventUtf8) {
             if (!wtcli::MatchesEventFilter(eventUtf8, listenTarget, listenEventFilter))
                 return;
-            printf("%s\n", eventUtf8.c_str());
+            std::string formattedJson;
+            const auto result = wtcli::FormatListenEvent(eventUtf8, jsonMode, formattedJson);
+            if (result == wtcli::ListenEventFormatResult::InvalidJson)
+            {
+                fprintf(stderr, "[wtcli] listen: invalid event JSON; forwarding unchanged\n");
+            }
+            else if (result == wtcli::ListenEventFormatResult::InvalidTimestamp)
+            {
+                fprintf(stderr, "[wtcli] listen: unsupported hook timestamp; forwarding unchanged\n");
+            }
+            const auto& output = result == wtcli::ListenEventFormatResult::Normalized ? formattedJson : eventUtf8;
+            printf("%s\n", output.c_str());
             fflush(stdout);
         }));
 

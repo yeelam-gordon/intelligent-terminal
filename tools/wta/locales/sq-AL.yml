@@ -8,9 +8,13 @@ setup.title.sign_in: "Kërkohet identifikimi"
 # %{agent} is replaced with the agent display name at runtime.
 setup.subtitle.copilot_missing: "Agjenti juaj \"%{agent}\" nuk është i instaluar. Ndiqni hapat më poshtë për ta instaluar. Për të ndryshuar agjentin, shkoni te Terminali inteligjent Settings > Agent."
 setup.subtitle.agent_missing: "Agjenti juaj \"%{agent}\" nuk është i instaluar. Riinstalojeni manualisht dhe provoni përsëri. Për të ndryshuar agjentin, shkoni te Terminali inteligjent Settings > Agent."
-setup.subtitle.copilot_auth: "Agjenti juaj \"%{agent}\" kërkon vërtetim. Ndiqni hapat më poshtë për t'u identifikuar. Për të ndryshuar agjentin, shkoni te Terminali inteligjent Settings > Agent."
-setup.subtitle.agent_auth: "Agjenti juaj \"%{agent}\" kërkon vërtetim. Identifikohuni përmes agjentit dhe zgjidhni \"U identifikova\" më poshtë. Për të ndryshuar agjentin, shkoni te Terminali inteligjent Settings > Agent."
+setup.subtitle.authentication_required: "Agjenti juaj \"%{agent}\" kërkon vërtetim."  # Shared AI-agent auth intro; %{agent} is the display name. May stand alone; when available, a space and flow-specific guidance follow.
+setup.auth.sign_in: "Ndiqni hapat më poshtë për t'u identifikuar."  # Shared guidance for device login and initial protocol SignIn; follows the auth intro.
+setup.auth.external_sign_in: "Identifikohuni përmes agjentit dhe zgjidhni \"U identifikova\" më poshtë."  # External-agent sign-in, then the setup.option.retry_auth confirmation; follows the auth intro.
+setup.auth.select_method: "Zgjidhni një metodë identifikimi për të vazhduar këtu."  # Shown only inside the actual sign-in method picker; follows the auth intro.
+setup.auth.switch_agent: "Për të ndryshuar agjentin, shkoni te Terminali inteligjent Settings > Agent."  # Shared auth guidance; "Agent" names the selector on the Settings "Agents" page, not the navigation label. {Locked="Settings","Agent"}
 setup.subtitle.connection_failed: "Nuk mundëm ta nisnim %{agent}."
+setup.subtitle.acp_missing: "Serveri ACP për %{agent} nuk është i instaluar. Ai do të instalohet automatikisht."  # Shown when the ordinary CLI exists but its separate ACP server is missing. %{agent} is the AI agent display name. {Locked="ACP"}
 
 # {Locked=qps-ploc,qps-ploca,qps-plocm}
 
@@ -22,6 +26,7 @@ setup.option.retry_auth: "U identifikova — provoni të lidheni përsëri"
 setup.option.retry_connection: "Provoni të lidheni përsëri"
 setup.status.installing: "Po instalohet..."
 setup.status.installing_copilot_cli: "Po instalohet GitHub Copilot CLI"
+setup.status.installing_acp: "Po instalohet ACP për %{agent}"  # Busy status while downloading and preparing the separate ACP server; %{agent} is the AI agent display name. {Locked="ACP"}
 setup.status.connecting_agent: "Po lidhet me %{agent}"
 setup.status.install_failed: "Instalimi dështoi: "
 setup.status.installing_winget: " Po instalohet përmes winget..."
@@ -43,6 +48,11 @@ auth.enterprise_domain_label: "  Domeni Enterprise: "
 auth.enterprise_hint_footer: "  Enter = identifikohu · Esc = github.com"  # {Locked="Enter","Esc","github.com"}
 auth.login_failed_help_enterprise: "  Shtypni Enter për të riprovuar, ose Esc për github.com. Shkaqe të zakonshme: domen i shkruar gabim ose i paarritshëm, kod i skaduar, ose mungesë e aksesit Copilot në atë pritës."  # {Locked="Enter","Esc","github.com","Copilot"}
 auth.login_failed_help_default: "  Shtypni Enter për të riprovuar, ose Esc për t'u kthyer prapa."  # {Locked="Enter","Esc"}
+auth.browser_wait_hint: "Përfundoni hyrjen në shfletuesin tuaj. Shtypni Esc për të anuluar pritjen."  # Browser sign-in progress; Esc cancels waiting. {Locked="Esc"}
+auth.browser_link_hint: "Shfletuesi nuk u hap? Përdorni këtë lidhje hyrjeje. O: hap · Y: kopjo."  # Manual fallback for the current sign-in URL; keyboard actions. {Locked="O","Y"}
+auth.browser_open_failed: "Shfletuesi nuk mund të hapej. Hapeni lidhjen e hyrjes manualisht."  # Keep waiting for authorization after the default browser fails.
+auth.browser_copy_failed: "Lidhja e hyrjes nuk mund të kopjohej. Përzgjidheni dhe kopjojeni manualisht."  # Clipboard failure; the displayed current sign-in URL remains usable.
+auth.failure_wait_timeout: "Hyrja nuk përfundoi në kohë. Provoni përsëri kur të jeni gati."  # Sign-in wait timeout; the user can retry later.
 
 # ── Chat view (src/ui/chat.rs) ──────────────────────────────────────────────
 chat.activity_thinking: "Po mendoj..."
@@ -116,19 +126,52 @@ agent.install.launch_failed: "Failed to launch winget: %{error}"
 agent.install.winget_exited: "winget exited unexpectedly: %{error}"
 agent.install.winget_failed_code: "winget install failed (exit code %{code})"
 agent.install.unsupported: "Automatic install not supported for %{agent}"
+agent.install.acp_failed: "Nuk u arrit të instalohej serveri ACP për %{agent}: %{error}"  # Installation failure; %{agent} is the AI agent display name and %{error} is a diagnostic description. {Locked="ACP"}
 agent.custom.auth_hint: "Sigurohuni që %{name} është i instaluar dhe në PATH."  # {Locked="PATH"}
 
 # ── Agents view (src/ui/agents_view.rs) ─────────────────────────────────────
 agents.loading: "Po ngarkohet..."
 # {Locked="Enter","Esc","F5","↑","↓","/"} - key combinations, do not translate
 agents.footer_hint: "(↑ ↓ për të naviguar • Enter për të nisur seancën • Esc për të dalë • F5 për të rifreskuar • / për të kërkuar)"
-agents.status.active: "Aktiv"
+agents.status.active: "Duke punuar"
 agents.status.waiting_for_input: "Po pret hyrjen"
 agents.status.error: "Gabim"
 agents.status.idle: "Joaktiv"
+# Program status: a terminal program has completed work. This is not process exit or connection closure.
+agents.status.completed: "Përfundoi"
+# Status badge for a session in use outside Intelligent Terminal's live registrations; detailed activity is not shown.
+agents.status.in_use: "Në përdorim"
 
 # ── Layout welcome hint (src/ui/layout.rs) ──────────────────────────────────
 layout.welcome_hint: "  (Ctrl+Shift+. shfaq/fshih panelin e agjentit • Ctrl+Shift+/ shfaq/fshih seancën e agjentit)"  # {Locked="Ctrl+Shift+.","Ctrl+Shift+/"}
+
+# ── Prompt queue (agent pane) ───────────────────────────────────────────────
+# Pending input has not been sent to the AI agent.
+queue.header: "Mesazhe në radhë: %{count}"  # Single-line pending count above input; includes user and automatic requests; hidden when empty
+queue.header_one: "Mesazhe në radhë: %{count}"  # Same count indicator when exactly one request is waiting; %{count} is 1
+queue.full: "Radha është plot. Teksti i futur është ruajtur."
+queue.enqueued: "Mesazhi u shtua në radhë."  # Info notification when a user message must wait before being sent to the AI agent
+queue.cancelled: "U anuluan %{count} mesazhe në radhë. Mund të dërgoni një mesazh të ri."  # Info notification when waiting requests are discarded after cancellation, failure, or session reset
+queue.session_busy: "Mesazhet në radhë i përkasin kësaj bisede. Dërgojini ose hiqini përpara se të ndryshoni seancën ose konfigurimin."
+queue.paused_header: "Në pauzë: %{count} në pritje; nuk dërgohen automatikisht"  # Pinned heading: automatic sending is stopped
+queue.recall: "Rikthe të fundit"  # Button: restore the newest pending request to the editor
+queue.send_remaining: "Dërgo të mbeturat"  # Button: resume sending pending requests
+queue.discard: "Hiq të mbeturat"  # Button: discard pending requests, not the draft or active task
+queue.draft_busy: "Dërgoni ose pastroni draftin aktual përpara se të riktheni një kërkesë nga radha."
+queue.enqueued_paused: "U shtua në radhën e ndaluar. Zgjidhni Dërgo të mbeturat për ta nisur."
+queue.resubmit: "Duhet ridërguar"  # Prefix: fix evidence expired; recall and submit again
+queue.resume_blocked: "Kërkesat në pritje nuk mund të dërgohen ende. Zgjidhni problemin e lidhjes ose përfundoni ndërveprimin aktiv; riktheni dhe ridërgoni kërkesat e skaduara për rregullim."
+queue.stopped: "Dërgimi automatik u ndalua. Kërkesat në pritje të përdoruesit u ruajtën."
+queue.capture_failed: "Konteksti i gabimit nuk mund të ruhej: %{error}"
+queue.auto: "Rregullim automatik"  # Label for a queued, automatically requested analysis of a failed shell command
+# Auto-fix diagnostic capture errors for the source terminal pane, shown through queue.capture_failed.
+# Capture collects shell context, working directory and output, not a screenshot. %{pane} is a pane ID.
+queue.snapshot_source_required: "Mbledhja e të dhënave për rregullimin automatik kërkon një panel burimor të përcaktuar shprehimisht."
+queue.snapshot_source_unavailable: "Paneli burimor %{pane} për rregullimin automatik nuk është i disponueshëm."
+queue.snapshot_shell_unavailable: "Paneli burimor %{pane} për rregullimin automatik nuk ka kontekst të shell-it."
+queue.snapshot_cwd_unavailable: "Paneli burimor %{pane} për rregullimin automatik nuk ka direktori pune."
+queue.snapshot_output_unavailable: "Paneli burimor %{pane} për rregullimin automatik nuk ka dalje të lexueshme."
+queue.snapshot_context_changed: "Komanda në panelin burimor %{pane} ndryshoi para se të mund të ruhej konteksti i gabimit të saj."
 
 # ── Connection state ────────────────────────────────────────────────────────
 # Preparing the AI agent connection, including preflight and reuse of a cached agent.
@@ -266,3 +309,5 @@ system.config_update_failed: "Dështoi përditësimi i %{option}: %{error}"
 system.yolo_disable_pending: "ofruesi nuk e ka konfirmuar gjendjen e kërkuar të sesionit pa privilegje"  # Shown after the localized failure prefix while prompts remain blocked until the AI agent provider confirms that its privileged session mode is off. Provider means an AI agent provider, not a network provider.
 system.provider_command_blocked_by_policy: "%{command}: Miratimi automatik është çaktivizuar nga politika e organizatës suaj."  # {Locked="%{command}"} Shown when AllowAutomaticApproval blocks a provider-advertised privileged command.
 system.model_unknown: "Model i panjohur %{model} — shkruani /model për të parë listën e disponueshme."  # {Locked="%{model}","/model"}
+
+setup.subtitle.wsl_agent_missing: "Nuk mundëm të gjenim \"%{agent}\" në mjedisin e hyrjes së %{distro}. Kontrolloni instalimin, PATH dhe profilin e shell-it të këtij përdoruesi Linux, pastaj provoni përsëri."  # WSL login-shell detection; %{agent} is the agent display name, %{distro} is the Linux distribution name. {Locked="PATH"}

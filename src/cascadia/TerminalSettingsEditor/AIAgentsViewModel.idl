@@ -74,6 +74,9 @@ namespace Microsoft.Terminal.Settings.Editor
         // in that case so custom agents remain usable.
         Windows.Foundation.Collections.IObservableVector<AcpModelEntry> AcpModelList { get; };
         Boolean HasAcpModelList { get; };
+        Boolean IsAcpPreparing { get; };
+        Boolean AcpPreparationFailed { get; };
+        void RetryAcpPreparation();
         // Convenience for XAML: true when the dropdown is empty so the
         // free-form TextBox should take its place. Avoids needing a
         // bool-to-bool converter resource in the page.
@@ -131,5 +134,11 @@ namespace Microsoft.Terminal.Settings.Editor
         Boolean ShowGeminiYoloInfo { get; };
         Boolean CanEnableAgentPaneYoloMode { get; };
         Windows.UI.Xaml.Visibility AgentPaneYoloModeVisibility { get; };
+        PERMANENT_OBSERVABLE_PROJECTED_SETTING(Boolean, RenderAgentMarkdown);
+        String AcpPreparationErrorText { get; };
+        String AcpPreparationErrorDetails { get; };
+        Boolean HasAcpPreparationErrorDetails { get; };
+
+        Boolean TryUpdateSettings(Microsoft.Terminal.Settings.Model.GlobalAppSettings globalSettings);
     }
 }

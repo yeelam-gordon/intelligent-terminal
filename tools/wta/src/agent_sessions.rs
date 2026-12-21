@@ -25,11 +25,37 @@
 // (e.g. Copilot CLI doesn't fire any hooks). Such a row cannot be
 // resumed — it's only valid while the pane is live.
 
+use agent_client_protocol as acp;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::SystemTime;
 
 pub type AgentKey = String;
+
+pub(crate) const COPILOT_ATTENTION_COOLDOWN_MS: u64 = 10_000;
+
+pub(crate) fn system_time_ms(time: SystemTime) -> u64 {
+    match time
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| duration.as_millis().try_into().ok())
+    {
+        Some(value) => value,
+        None => {
+            tracing::warn!(target: "agent_session_registry", "invalid system clock for session activity");
+            0
+        }
+    }
+}
+
+pub(crate) fn is_safe_cli_resume_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && !value.starts_with("sidekick-")
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
+}
 
 /// Canonical pane identity across native GUIDs, WT_SESSION and registry keys.
 /// Preserve non-GUID identifiers used by synthetic panes, apart from case.
@@ -46,6 +72,7 @@ pub enum CliSource {
     Copilot,
     Gemini,
     OpenCode,
+    Antigravity,
     Unknown(String),
 }
 
@@ -57,6 +84,7 @@ impl CliSource {
             "copilot" => Self::Copilot,
             "gemini" => Self::Gemini,
             "opencode" => Self::OpenCode,
+            "antigravity" => Self::Antigravity,
             "" => Self::Unknown(String::new()),
             other => Self::Unknown(other.to_string()),
         }
@@ -74,8 +102,22 @@ impl CliSource {
             "copilot" => Some(Self::Copilot),
             "gemini" => Some(Self::Gemini),
             "opencode" => Some(Self::OpenCode),
+            "antigravity" => Some(Self::Antigravity),
             _ => None,
         }
+    }
+
+    pub fn canonical_provider_id(&self) -> Option<String> {
+        let id = match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Copilot => "copilot",
+            Self::Gemini => "gemini",
+            Self::OpenCode => "opencode",
+            Self::Antigravity => "antigravity",
+            Self::Unknown(id) => id.trim(),
+        };
+        (!id.is_empty()).then(|| id.to_ascii_lowercase())
     }
 }
 
@@ -108,6 +150,8 @@ pub enum AgentStatus {
     Error,
     Ended,
     Historical,
+    /// Response-only evidence of use without a live IT registration.
+    InUse,
 }
 
 /// 2D session-state model — **activity** dimension.
@@ -126,6 +170,8 @@ pub enum AgentStatus {
 /// variants imply liveness vs. activity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActivityState {
+    /// The session is in use, but IT does not track its activity.
+    Unknown,
     /// Sitting waiting for input.
     Idle,
     /// Running an autonomous tool.
@@ -153,6 +199,8 @@ pub enum LivenessState {
     Ended,
     /// Reconstructed from on-disk history; no live pane.
     Historical,
+    /// In use without a live IT registration or an authoritative pane binding.
+    InUse,
 }
 
 /// Where this session was first created from, used purely as UX metadata
@@ -180,28 +228,36 @@ pub enum SessionOrigin {
 
 /// Where this session's on-disk artefacts live. `Host` = the Windows
 /// user profile (`%USERPROFILE%`); `Wsl` = inside a WSL distro's ext4
-/// `$HOME`. Used for the `/sessions` row prefix and to route resume
-/// back into the distro. Defaults to `Host`; only the WSL history
-/// scanner stamps `Wsl`.
+/// `$HOME`. `Unknown` means provenance was not supplied and must not be
+/// guessed for resume routing.
 ///
 /// Serde-serializable so `SessionInfo` can carry it across the
 /// master→helper `sessions/list` wire boundary (the `/sessions` view
 /// renders from master's `SessionInfo` snapshot, not the helper's
 /// `AgentSession` registry).  `#[serde(default)]` on the `SessionInfo`
-/// field ensures that older peers without the field deserialize as `Host`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// field ensures that older peers without the field deserialize as `Unknown`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum SessionLocation {
-    #[default]
     Host,
     Wsl {
         distro: String,
     },
+    #[default]
+    Unknown,
 }
 
 impl SessionLocation {
     /// True for in-distro sessions.
     pub fn is_wsl(&self) -> bool {
         matches!(self, SessionLocation::Wsl { .. })
+    }
+
+    pub fn is_actionable(&self) -> bool {
+        match self {
+            SessionLocation::Host => true,
+            SessionLocation::Wsl { distro } => !distro.trim().is_empty(),
+            SessionLocation::Unknown => false,
+        }
     }
 
     /// The distro name for `Wsl`, else `None`.
@@ -211,7 +267,7 @@ impl SessionLocation {
     pub fn distro(&self) -> Option<&str> {
         match self {
             SessionLocation::Wsl { distro } => Some(distro.as_str()),
-            SessionLocation::Host => None,
+            SessionLocation::Host | SessionLocation::Unknown => None,
         }
     }
 }
@@ -286,6 +342,10 @@ pub struct AgentSession {
     pub last_error: Option<String>,
     pub current_tool: Option<String>,
     pub attention_reason: Option<String>,
+    /// Newest waiting hook's source time, not its COM delivery time.
+    pub attention_timestamp_ms: Option<u64>,
+    /// Receipt-time deadline, independent of the provider's source timestamp.
+    pub attention_cooldown_until_ms: Option<u64>,
     pub log_path: Option<PathBuf>,
     /// Provenance for this session — populated for historical rows from
     /// the agent-pane origin index. See [`SessionOrigin`].
@@ -295,15 +355,33 @@ pub struct AgentSession {
 }
 
 impl AgentSession {
+    pub(crate) fn identity(&self) -> crate::session_registry::SessionIdentity {
+        crate::session_registry::SessionIdentity {
+            session_id: acp::schema::v1::SessionId::new(self.key.clone()),
+            history_key: self
+                .cli_source
+                .canonical_provider_id()
+                .and_then(|provider| {
+                    crate::session_registry::HistoryRowKey::new(
+                        provider,
+                        self.location.clone(),
+                        &self.key,
+                        None,
+                    )
+                }),
+        }
+    }
     /// Derive the [`ActivityState`] dimension from the legacy
     /// one-dimensional `status` field.
     ///
-    /// For non-Live rows (`Ended`/`Historical`) this returns
+    /// For `InUse` rows this returns [`ActivityState::Unknown`].
+    /// For other non-Live rows (`Ended`/`Historical`) this returns
     /// [`ActivityState::Idle`] — the caller should consult
     /// [`Self::liveness`] first and only read `activity` when
     /// liveness is `Live`.
     pub fn activity(&self) -> ActivityState {
         match self.status {
+            AgentStatus::InUse => ActivityState::Unknown,
             AgentStatus::Working => ActivityState::Working,
             AgentStatus::Attention => ActivityState::Attention,
             AgentStatus::Error => ActivityState::Error,
@@ -321,18 +399,58 @@ impl AgentSession {
             | AgentStatus::Error => LivenessState::Live,
             AgentStatus::Ended => LivenessState::Ended,
             AgentStatus::Historical => LivenessState::Historical,
+            AgentStatus::InUse => LivenessState::InUse,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum QualifiedResumeEvent {
+    Dispatched,
+    Failed { reason: String },
+    PaneAssigned { pane_session_id: String },
+}
+
+impl QualifiedResumeEvent {
+    pub(crate) fn into_event(self, key: AgentKey) -> SessionEvent {
+        match self {
+            Self::Dispatched => SessionEvent::ResumeDispatched { key },
+            Self::Failed { reason } => SessionEvent::ResumeFailed { key, reason },
+            Self::PaneAssigned { pane_session_id } => SessionEvent::ResumePaneAssigned {
+                key,
+                pane_session_id,
+            },
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionEvent {
+    QualifiedHook {
+        identity: crate::session_registry::SessionIdentity,
+        pane_session_id: String,
+        event: QualifiedHookActivity,
+    },
+    QualifiedResume {
+        identity: crate::session_registry::SessionIdentity,
+        event: QualifiedResumeEvent,
+    },
     SessionStarted {
         key: AgentKey,
         cli_source: CliSource,
         pane_session_id: String,
         cwd: PathBuf,
         title: String,
+    },
+    SessionRenamed {
+        key: AgentKey,
+        pane_session_id: String,
+        title: String,
+    },
+    WorkingDirectoryChanged {
+        key: AgentKey,
+        pane_session_id: String,
+        cwd: PathBuf,
     },
     ToolStarting {
         key: AgentKey,
@@ -341,12 +459,37 @@ pub enum SessionEvent {
     ToolCompleted {
         key: AgentKey,
     },
+    /// A Copilot tool succeeded; the agent may continue until its Stop hook.
+    ToolReturned {
+        key: AgentKey,
+        timestamp_ms: Option<u64>,
+    },
     Notification {
         key: AgentKey,
         message: String,
+        timestamp_ms: Option<u64>,
+    },
+    /// A notification emitted while an authoritative user interaction may be pending.
+    /// Helpers leave `interaction_epoch` empty; master binds it to its exact ledger.
+    InteractionNotification {
+        key: AgentKey,
+        message: String,
+        timestamp_ms: Option<u64>,
+        interaction_epoch: Option<u64>,
     },
     SessionStopped {
         key: AgentKey,
+        reason: String,
+    },
+    /// TUI pane detachment does not imply the server-owned session ended.
+    SessionUnbound {
+        key: AgentKey,
+        pane_session_id: String,
+    },
+    /// Server deletion must still match the owner observed when planned.
+    SessionStoppedIfOwner {
+        key: AgentKey,
+        pane_session_id: Option<String>,
         reason: String,
     },
     ConnectionFailed {
@@ -356,6 +499,11 @@ pub enum SessionEvent {
     PaneClosed {
         pane_session_id: String,
     },
+    ShellPrompt {
+        pane_session_id: String,
+        key: AgentKey,
+        context: Option<serde_json::Value>,
+    },
     /// Optimistic transition: a resume command for this key was just dispatched.
     /// Bumps a Historical/Ended row to Idle so a rapid second Enter on the same
     /// row doesn't dispatch another `wtcli split-pane` and create a duplicate
@@ -364,6 +512,12 @@ pub enum SessionEvent {
     /// focus-pane branch is a no-op while pane_session_id is None.
     ResumeDispatched {
         key: AgentKey,
+    },
+    /// A dispatched resume attempt failed. Revert an optimistic
+    /// live-without-pane row to a retryable historical state.
+    ResumeFailed {
+        key: AgentKey,
+        reason: String,
     },
     /// Bind a freshly-spawned resume pane's GUID to its session row, BEFORE
     /// any SessionStarted hook fires. Sourced from the JSON output of
@@ -382,6 +536,105 @@ pub enum SessionEvent {
         key: AgentKey,
         pane_session_id: String,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum QualifiedHookActivity {
+    ToolStarting {
+        tool_name: String,
+    },
+    ToolCompleted,
+    ToolReturned {
+        timestamp_ms: Option<u64>,
+    },
+    Notification {
+        message: String,
+        timestamp_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        interaction_candidate: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interaction_epoch: Option<u64>,
+    },
+}
+
+pub(crate) fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl QualifiedHookActivity {
+    pub(crate) fn into_event(self, key: AgentKey) -> SessionEvent {
+        match self {
+            Self::ToolStarting { tool_name } => SessionEvent::ToolStarting { key, tool_name },
+            Self::ToolCompleted => SessionEvent::ToolCompleted { key },
+            Self::ToolReturned { timestamp_ms } => SessionEvent::ToolReturned { key, timestamp_ms },
+            Self::Notification {
+                message,
+                timestamp_ms,
+                interaction_candidate,
+                interaction_epoch,
+            } => {
+                if interaction_candidate {
+                    SessionEvent::InteractionNotification {
+                        key,
+                        message,
+                        timestamp_ms,
+                        interaction_epoch,
+                    }
+                } else {
+                    SessionEvent::Notification {
+                        key,
+                        message,
+                        timestamp_ms,
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl SessionEvent {
+    pub(crate) fn qualify_hook(
+        self,
+        identity: crate::session_registry::SessionIdentity,
+        pane_session_id: &str,
+    ) -> Self {
+        let event = match self {
+            Self::ToolStarting { tool_name, .. } => {
+                QualifiedHookActivity::ToolStarting { tool_name }
+            }
+            Self::ToolCompleted { .. } => QualifiedHookActivity::ToolCompleted,
+            Self::ToolReturned { timestamp_ms, .. } => {
+                QualifiedHookActivity::ToolReturned { timestamp_ms }
+            }
+            Self::Notification {
+                message,
+                timestamp_ms,
+                ..
+            } => QualifiedHookActivity::Notification {
+                message,
+                timestamp_ms,
+                interaction_candidate: false,
+                interaction_epoch: None,
+            },
+            Self::InteractionNotification {
+                message,
+                timestamp_ms,
+                interaction_epoch,
+                ..
+            } => QualifiedHookActivity::Notification {
+                message,
+                timestamp_ms,
+                interaction_candidate: true,
+                interaction_epoch,
+            },
+            other => return other,
+        };
+        Self::QualifiedHook {
+            identity,
+            pane_session_id: pane_key(pane_session_id),
+            event,
+        }
+    }
 }
 
 /// Tool names that mean "the agent is soliciting input from the user".
@@ -410,6 +663,7 @@ pub const USER_INPUT_TOOL_NAMES: &[&str] = &[
     "user_input",
     "prompt_user",
     "clarification_request",
+    "question",
 ];
 
 /// Returns `true` for tool names that represent the agent soliciting input
@@ -421,6 +675,7 @@ pub const USER_INPUT_TOOL_NAMES: &[&str] = &[
 /// Known matches (verified against actual hook payloads / transcripts):
 ///   - Copilot CLI: `ask_user` (carries `tool_input.question` + `choices`)
 ///   - Claude CLI: `AskUserQuestion` (assistant `tool_use`, `caller.type=direct`)
+///   - OpenCode: `question` (`tool.execute.before`, paired with `question.asked`)
 /// Speculative aliases for other CLIs are included so the heuristic catches
 /// the common variants without needing per-CLI plumbing.
 pub fn is_user_input_tool(name: &str) -> bool {
@@ -430,6 +685,8 @@ pub fn is_user_input_tool(name: &str) -> bool {
 
 #[derive(Default)]
 pub struct AgentSessionRegistry {
+    // Native resume candidates use private qualified storage keys. AgentSession::key
+    // and every outward-facing key remain the provider's unchanged raw ID.
     sessions: HashMap<AgentKey, AgentSession>,
     active_by_pane: HashMap<String, AgentKey>, // pane Guid (text) -> AgentKey
     /// Union of pane GUIDs ever seen in any alive-mirror snapshot
@@ -450,7 +707,184 @@ impl AgentSessionRegistry {
     }
 
     pub fn apply(&mut self, ev: SessionEvent) {
-        let now = SystemTime::now();
+        self.apply_at(ev, SystemTime::now());
+    }
+
+    pub(crate) fn apply_with_location(
+        &mut self,
+        ev: SessionEvent,
+        location: SessionLocation,
+    ) -> bool {
+        let SessionEvent::SessionStarted {
+            key,
+            cli_source,
+            pane_session_id,
+            ..
+        } = &ev
+        else {
+            self.apply(ev);
+            return true;
+        };
+        if pane_session_id.is_empty() && location.is_wsl() {
+            return false;
+        }
+        let existing = self
+            .owner_for_pane(pane_session_id)
+            .filter(|row| row.key == *key && row.cli_source == *cli_source);
+        if location.is_wsl()
+            && (existing.is_some_and(|row| row.location != location)
+                || (existing.is_none()
+                    && self.sessions.values().any(|row| {
+                        row.key == *key
+                            && (row.cli_source != *cli_source || row.location != location)
+                    })))
+        {
+            return false;
+        }
+        let fresh = !self
+            .sessions
+            .values()
+            .any(|row| row.key == *key && row.cli_source == *cli_source);
+        let (key, cli_source, pane) = (key.clone(), cli_source.clone(), pane_key(pane_session_id));
+        self.apply(ev);
+        if pane.is_empty() {
+            return true;
+        }
+        // A rejected start must not relabel an unrelated raw-ID match.
+        if let Some(row) = self
+            .active_by_pane
+            .get(&pane)
+            .and_then(|stored| self.sessions.get_mut(stored))
+            .filter(|row| row.key == key && row.cli_source == cli_source)
+        {
+            if fresh {
+                row.location = location;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn apply_at(&mut self, ev: SessionEvent, now: SystemTime) {
+        let qualified_resume = matches!(
+            &ev,
+            SessionEvent::QualifiedResume { .. } | SessionEvent::QualifiedHook { .. }
+        );
+        let mut ev = match ev {
+            SessionEvent::QualifiedHook {
+                identity,
+                pane_session_id,
+                event,
+            } => {
+                let Some(key) = self.identity_storage_key(&identity) else {
+                    return;
+                };
+                if self.active_by_pane.get(&pane_key(&pane_session_id)) != Some(&key) {
+                    return;
+                }
+                event.into_event(key)
+            }
+            SessionEvent::QualifiedResume { identity, event } => {
+                let Some(key) = self.identity_storage_key(&identity) else {
+                    return;
+                };
+                event.into_event(key)
+            }
+            SessionEvent::SessionStarted {
+                key,
+                cli_source,
+                pane_session_id,
+                cwd,
+                title,
+            } => {
+                let bound_key = self.active_by_pane.get(&pane_key(&pane_session_id));
+                if let Some(owner) = bound_key.and_then(|key| self.sessions.get(key)) {
+                    if owner.key == key && owner.cli_source != cli_source {
+                        return;
+                    }
+                }
+                let storage_key = bound_key
+                    .filter(|stored| {
+                        self.sessions
+                            .get(*stored)
+                            .is_some_and(|row| row.key == key && row.cli_source == cli_source)
+                    })
+                    .cloned()
+                    .or_else(|| {
+                        self.sessions.iter().find_map(|(stored, row)| {
+                            (row.key == key
+                                && row.cli_source == cli_source
+                                && row.location == SessionLocation::Host)
+                                .then(|| stored.clone())
+                        })
+                    })
+                    .unwrap_or(key);
+                SessionEvent::SessionStarted {
+                    key: storage_key,
+                    cli_source,
+                    pane_session_id,
+                    cwd,
+                    title,
+                }
+            }
+            other => other,
+        };
+        let pane = match &ev {
+            SessionEvent::WorkingDirectoryChanged {
+                pane_session_id, ..
+            }
+            | SessionEvent::SessionRenamed {
+                pane_session_id, ..
+            }
+            | SessionEvent::SessionUnbound {
+                pane_session_id, ..
+            } => Some(pane_key(pane_session_id)),
+            SessionEvent::SessionStoppedIfOwner {
+                pane_session_id: Some(pane),
+                ..
+            } => Some(pane_key(pane)),
+            _ => None,
+        };
+        let raw_key = match &mut ev {
+            SessionEvent::ToolStarting { key, .. }
+            | SessionEvent::ToolReturned { key, .. }
+            | SessionEvent::ToolCompleted { key }
+            | SessionEvent::Notification { key, .. }
+            | SessionEvent::SessionStopped { key, .. }
+            | SessionEvent::SessionStoppedIfOwner { key, .. }
+            | SessionEvent::SessionUnbound { key, .. }
+            | SessionEvent::WorkingDirectoryChanged { key, .. }
+            | SessionEvent::SessionRenamed { key, .. }
+            | SessionEvent::ResumeDispatched { key }
+            | SessionEvent::ResumeFailed { key, .. }
+            | SessionEvent::ResumePaneAssigned { key, .. } => Some(key),
+            _ => None,
+        };
+        if let Some(key) = raw_key {
+            if !qualified_resume {
+                let bound = pane
+                    .as_ref()
+                    .and_then(|pane| self.active_by_pane.get(pane))
+                    .filter(|stored| {
+                        self.sessions
+                            .get(*stored)
+                            .is_some_and(|row| row.key == *key)
+                    });
+                if let Some(bound) = bound {
+                    *key = bound.clone();
+                } else {
+                    let mut matching = self.sessions.iter().filter(|(_, row)| row.key == *key);
+                    if let Some((stored, _)) = matching.next() {
+                        if matching.next().is_some() {
+                            return;
+                        }
+                        *key = stored.clone();
+                    }
+                }
+            }
+        }
+        let received_at_ms = system_time_ms(now);
         // Native events and hooks differ in GUID braces and case. Use the
         // same canonical identity for stored rows and every pane-keyed lookup.
         let ev = match ev {
@@ -474,6 +908,40 @@ impl AgentSessionRegistry {
                     title,
                 }
             }
+            SessionEvent::WorkingDirectoryChanged {
+                key,
+                pane_session_id,
+                cwd,
+            } => SessionEvent::WorkingDirectoryChanged {
+                key,
+                pane_session_id: pane_key(&pane_session_id),
+                cwd,
+            },
+            SessionEvent::SessionRenamed {
+                key,
+                pane_session_id,
+                title,
+            } => SessionEvent::SessionRenamed {
+                key,
+                pane_session_id: pane_key(&pane_session_id),
+                title,
+            },
+            SessionEvent::SessionUnbound {
+                key,
+                pane_session_id,
+            } => SessionEvent::SessionUnbound {
+                key,
+                pane_session_id: pane_key(&pane_session_id),
+            },
+            SessionEvent::SessionStoppedIfOwner {
+                key,
+                pane_session_id,
+                reason,
+            } => SessionEvent::SessionStoppedIfOwner {
+                key,
+                pane_session_id: pane_session_id.map(|pane| pane_key(&pane)),
+                reason,
+            },
             SessionEvent::ConnectionFailed {
                 pane_session_id,
                 reason,
@@ -494,6 +962,7 @@ impl AgentSessionRegistry {
             other => other,
         };
         match ev {
+            SessionEvent::QualifiedResume { .. } | SessionEvent::QualifiedHook { .. } => return,
             SessionEvent::SessionStarted {
                 key,
                 cli_source,
@@ -535,6 +1004,8 @@ impl AgentSessionRegistry {
                                     prev.pane_session_id = None;
                                     prev.current_tool = None;
                                     prev.attention_reason = None;
+                                    prev.attention_timestamp_ms = None;
+                                    prev.attention_cooldown_until_ms = None;
                                     prev.last_activity_at = now;
                                     tracing::info!(
                                         target: "agent_session_registry",
@@ -568,6 +1039,8 @@ impl AgentSessionRegistry {
                         last_error: None,
                         current_tool: None,
                         attention_reason: None,
+                        attention_timestamp_ms: None,
+                        attention_cooldown_until_ms: None,
                         log_path: None,
                         origin: SessionOrigin::default(),
                         location: SessionLocation::Host,
@@ -625,12 +1098,17 @@ impl AgentSessionRegistry {
                 if is_new_entry
                     || matches!(
                         entry.status,
-                        AgentStatus::Ended | AgentStatus::Error | AgentStatus::Historical
+                        AgentStatus::Ended
+                            | AgentStatus::Error
+                            | AgentStatus::Historical
+                            | AgentStatus::InUse
                     )
                 {
                     entry.status = AgentStatus::Idle;
                     entry.last_error = None;
                     entry.attention_reason = None;
+                    entry.attention_timestamp_ms = None;
+                    entry.attention_cooldown_until_ms = None;
                     entry.current_tool = None;
                 }
                 entry.last_activity_at = now;
@@ -639,11 +1117,81 @@ impl AgentSessionRegistry {
                 }
                 self.dirty = true;
             }
+            SessionEvent::SessionRenamed {
+                key,
+                pane_session_id,
+                title,
+            } => {
+                if let Some(entry) = self.sessions.get_mut(&key) {
+                    if entry.cli_source == CliSource::OpenCode
+                        && entry.liveness() == LivenessState::Live
+                        && entry.pane_session_id.as_deref() == Some(pane_session_id.as_str())
+                        && !title.trim().is_empty()
+                        && entry.title != title
+                    {
+                        entry.title = title;
+                        entry.last_activity_at = now;
+                        self.dirty = true;
+                    }
+                }
+            }
+
+            SessionEvent::WorkingDirectoryChanged {
+                key,
+                pane_session_id,
+                cwd,
+            } => {
+                if !cwd.as_os_str().is_empty()
+                    && self.active_by_pane.get(&pane_session_id) == Some(&key)
+                {
+                    if let Some(entry) = self.sessions.get_mut(&key) {
+                        if entry.liveness() == LivenessState::Live && entry.cwd != cwd {
+                            entry.cwd = cwd;
+                            entry.last_activity_at = now;
+                            self.dirty = true;
+                        }
+                    }
+                }
+            }
 
             SessionEvent::ToolStarting { key, tool_name } => {
                 if let Some(entry) = self.sessions.get_mut(&key) {
                     entry.status = AgentStatus::Working;
+                    entry.attention_cooldown_until_ms = None;
                     entry.current_tool = Some(tool_name);
+                    entry.last_activity_at = now;
+                    self.dirty = true;
+                }
+            }
+
+            SessionEvent::ToolReturned { key, timestamp_ms } => {
+                if let Some(entry) = self.sessions.get_mut(&key) {
+                    if entry.cli_source != CliSource::Copilot
+                        || !matches!(entry.status, AgentStatus::Working | AgentStatus::Attention)
+                    {
+                        return;
+                    }
+                    if entry.status == AgentStatus::Attention
+                        && entry
+                            .attention_cooldown_until_ms
+                            .is_some_and(|until| received_at_ms < until)
+                    {
+                        tracing::debug!(target: "agent_session_registry", key, attention_cooldown_until_ms = entry.attention_cooldown_until_ms, "ignored tool return during attention cooldown");
+                        return;
+                    }
+                    if entry.status == AgentStatus::Attention
+                        && timestamp_ms
+                            .zip(entry.attention_timestamp_ms)
+                            .is_some_and(|(returned, attention)| returned < attention)
+                    {
+                        tracing::debug!(target: "agent_session_registry", key, timestamp_ms, attention_timestamp_ms = entry.attention_timestamp_ms, "ignored tool return predating waiting notification");
+                        return;
+                    }
+                    entry.status = AgentStatus::Working;
+                    entry.current_tool = None;
+                    entry.attention_reason = None;
+                    entry.attention_timestamp_ms = None;
+                    entry.attention_cooldown_until_ms = None;
                     entry.last_activity_at = now;
                     self.dirty = true;
                 }
@@ -651,22 +1199,15 @@ impl AgentSessionRegistry {
 
             SessionEvent::ToolCompleted { key } => {
                 if let Some(entry) = self.sessions.get_mut(&key) {
-                    // Demote to Idle when this completion resolves an active
-                    // wait. Two cases produce Attention:
-                    //   1. A user-input tool started (e.g. Copilot's `ask_user`)
-                    //      — its matching ToolCompleted means the user replied.
-                    //   2. A `Notification` event from a permission_prompt hook
-                    //      escalated us mid-tool — the matching tool.completed
-                    //      / tool.failed (approve / reject) resolves it.
-                    // Both cases mean "next event clears Attention", so we
-                    // demote on any ToolCompleted while in Attention. The Error
-                    // state is separate (set by ConnectionFailed) and is NOT
-                    // touched here, so transient-error UX still works.
+                    // Turn completion owns Idle. Ordinary Copilot tool returns
+                    // use ToolReturned so between-tool work remains Active.
                     let demotable = entry.status == AgentStatus::Working
                         || entry.status == AgentStatus::Attention;
                     if demotable {
                         entry.status = AgentStatus::Idle;
                         entry.attention_reason = None;
+                        entry.attention_timestamp_ms = None;
+                        entry.attention_cooldown_until_ms = None;
                     }
                     entry.current_tool = None;
                     entry.last_activity_at = now;
@@ -674,15 +1215,66 @@ impl AgentSessionRegistry {
                 }
             }
 
-            SessionEvent::Notification { key, message } => {
+            SessionEvent::Notification {
+                key,
+                message,
+                timestamp_ms,
+            }
+            | SessionEvent::InteractionNotification {
+                key,
+                message,
+                timestamp_ms,
+                ..
+            } => {
                 if let Some(entry) = self.sessions.get_mut(&key) {
+                    entry.attention_timestamp_ms = if entry.status == AgentStatus::Attention {
+                        entry.attention_timestamp_ms.max(timestamp_ms)
+                    } else {
+                        timestamp_ms
+                    };
                     entry.status = AgentStatus::Attention;
+                    entry.attention_cooldown_until_ms = (entry.cli_source == CliSource::Copilot)
+                        .then_some(received_at_ms.saturating_add(COPILOT_ATTENTION_COOLDOWN_MS));
                     entry.attention_reason = Some(message);
                     entry.last_activity_at = now;
                     self.dirty = true;
                 }
             }
 
+            SessionEvent::SessionUnbound {
+                key,
+                pane_session_id,
+            } => {
+                if self.active_by_pane.get(&pane_session_id) == Some(&key)
+                    && self.sessions.get(&key).is_some_and(|entry| {
+                        entry.cli_source == CliSource::OpenCode
+                            && entry.pane_session_id.as_deref() == Some(&pane_session_id)
+                            && entry.liveness() == LivenessState::Live
+                    })
+                {
+                    self.active_by_pane.remove(&pane_session_id);
+                    if let Some(entry) = self.sessions.get_mut(&key) {
+                        entry.pane_session_id = None;
+                    }
+                    self.dirty = true;
+                }
+            }
+            SessionEvent::SessionStoppedIfOwner {
+                key,
+                pane_session_id,
+                reason,
+            } => {
+                if self.sessions.get(&key).is_some_and(|entry| {
+                    entry.cli_source == CliSource::OpenCode
+                        && entry.liveness() == LivenessState::Live
+                        && entry.pane_session_id == pane_session_id
+                        && pane_session_id
+                            .as_deref()
+                            .is_none_or(|pane| self.active_by_pane.get(pane) == Some(&key))
+                }) {
+                    self.apply_at(SessionEvent::SessionStopped { key, reason }, now);
+                }
+            }
             SessionEvent::SessionStopped { key, reason } => {
                 // `reason` distinguishes two very different end-of-session
                 // events from the same CLI hook:
@@ -742,6 +1334,8 @@ impl AgentSessionRegistry {
                     }
                     entry.current_tool = None;
                     entry.attention_reason = None;
+                    entry.attention_timestamp_ms = None;
+                    entry.attention_cooldown_until_ms = None;
                     entry.last_activity_at = now;
                     self.dirty = true;
                 }
@@ -754,12 +1348,15 @@ impl AgentSessionRegistry {
                         entry.pane_session_id = None;
                         entry.current_tool = None;
                         entry.attention_reason = None;
+                        entry.attention_timestamp_ms = None;
+                        entry.attention_cooldown_until_ms = None;
                         entry.last_activity_at = now;
                         self.dirty = true;
                     }
                 }
             }
 
+            SessionEvent::ShellPrompt { .. } => {}
             SessionEvent::ConnectionFailed {
                 pane_session_id,
                 reason,
@@ -774,6 +1371,7 @@ impl AgentSessionRegistry {
                             && entry.last_error.as_deref() == Some(reason.as_str());
                         if !unchanged {
                             entry.status = AgentStatus::Error;
+                            entry.attention_cooldown_until_ms = None;
                             entry.last_error = Some(reason);
                             entry.last_activity_at = now;
                             self.dirty = true;
@@ -783,14 +1381,38 @@ impl AgentSessionRegistry {
             }
 
             SessionEvent::ResumeDispatched { key } => {
+                let snapshot_in_use = qualified_resume
+                    && !self.active_by_pane.values().any(|owner| owner == &key)
+                    && self.sessions.get(&key).is_some_and(|entry| {
+                        entry.status == AgentStatus::InUse
+                            && entry.origin == SessionOrigin::Unknown
+                            && entry.location == SessionLocation::Host
+                    });
                 if let Some(entry) = self.sessions.get_mut(&key) {
                     // Only flip when the row genuinely had no live pane to
                     // begin with. If a SessionStarted event won the race and
                     // already populated pane_session_id with the new pane's
                     // Guid, leave the row alone — the hook layer is the
                     // source of truth for live state.
-                    if matches!(entry.status, AgentStatus::Historical | AgentStatus::Ended) {
+                    if snapshot_in_use {
+                        // Snapshot pane hints are not verified live ownership.
+                        entry.pane_session_id = None;
+                    }
+                    if snapshot_in_use
+                        || matches!(entry.status, AgentStatus::Historical | AgentStatus::Ended)
+                    {
                         entry.status = AgentStatus::Idle;
+                        entry.last_activity_at = now;
+                        self.dirty = true;
+                    }
+                }
+            }
+
+            SessionEvent::ResumeFailed { key, reason } => {
+                if let Some(entry) = self.sessions.get_mut(&key) {
+                    if entry.status == AgentStatus::Idle && entry.pane_session_id.is_none() {
+                        entry.status = AgentStatus::Historical;
+                        entry.last_error = Some(reason);
                         entry.last_activity_at = now;
                         self.dirty = true;
                     }
@@ -801,6 +1423,14 @@ impl AgentSessionRegistry {
                 key,
                 pane_session_id,
             } => {
+                // A late callback cannot reopen an attempt that has ended.
+                // A new resume must first deliver ResumeDispatched.
+                if matches!(
+                    self.sessions.get(&key).map(|entry| &entry.status),
+                    Some(AgentStatus::Historical | AgentStatus::Ended)
+                ) {
+                    return;
+                }
                 // Same orphan-handover as SessionStarted: if another session
                 // currently holds this pane, demote it first. In practice
                 // ResumePaneAssigned binds a freshly-created pane, so this
@@ -815,6 +1445,8 @@ impl AgentSessionRegistry {
                                 prev.pane_session_id = None;
                                 prev.current_tool = None;
                                 prev.attention_reason = None;
+                                prev.attention_timestamp_ms = None;
+                                prev.attention_cooldown_until_ms = None;
                                 prev.last_activity_at = now;
                             }
                         }
@@ -911,13 +1543,15 @@ impl AgentSessionRegistry {
         }
         let pane_lc = pane_key(pane_session_id);
         if let Some(existing) = self.active_by_pane.get(&pane_lc) {
-            return existing.clone();
+            if let Some(row) = self.sessions.get(existing) {
+                return row.key.clone();
+            }
         }
         format!("pane:{}", pane_lc)
     }
 
     pub fn has_session(&self, key: &AgentKey) -> bool {
-        self.sessions.contains_key(key)
+        self.get(key).is_some()
     }
 
     /// Returns the [`AgentKey`] of the most-recently-active *live* session
@@ -950,7 +1584,7 @@ impl AgentSessionRegistry {
             .iter()
             .filter(|(_, s)| &s.cli_source == cli && s.liveness() == LivenessState::Live)
             .max_by_key(|(_, s)| s.last_activity_at)
-            .map(|(k, _)| k.clone())
+            .map(|(_, row)| row.key.clone())
     }
 
     /// Read-only borrow of the [`AgentSession`] for `key`, or `None` if
@@ -959,21 +1593,90 @@ impl AgentSessionRegistry {
     /// to decide whether to prune (e.g. dropping a "phantom" row whose
     /// on-disk artefact has no resumable content).
     pub fn get(&self, key: &AgentKey) -> Option<&AgentSession> {
-        self.sessions.get(key)
+        self.raw_storage_key(key)
+            .and_then(|key| self.sessions.get(key))
     }
 
-    /// Update the `origin` field on an existing session entry. No-op if
-    /// `key` is not in the registry. Used by the routing layer to stamp
-    /// `AgentPane` on live rows once the agent-pane origin index has
-    /// confirmed the session was started by WTA on behalf of an agent
-    /// pane. Kept as a focused setter (rather than a parameter on
-    /// `SessionEvent::SessionStarted`) so we don't have to thread the
-    /// flag through every test fixture and demo path that constructs
-    /// SessionStarted events.
+    pub(crate) fn raw_key_is_ambiguous(&self, key: &str) -> bool {
+        self.sessions
+            .values()
+            .filter(|row| row.key == key)
+            .take(2)
+            .count()
+            > 1
+    }
+
+    fn raw_storage_key(&self, raw: &str) -> Option<&str> {
+        let mut rows = self.sessions.iter().filter(|(_, row)| row.key == raw);
+        let (key, _) = rows.next()?;
+        rows.next().is_none().then_some(key.as_str())
+    }
+
+    fn identity_storage_key(
+        &self,
+        identity: &crate::session_registry::SessionIdentity,
+    ) -> Option<String> {
+        self.sessions
+            .iter()
+            .find_map(|(key, row)| (row.identity() == *identity).then(|| key.clone()))
+    }
+
+    pub(crate) fn get_identity(
+        &self,
+        identity: &crate::session_registry::SessionIdentity,
+    ) -> Option<&AgentSession> {
+        self.identity_storage_key(identity)
+            .and_then(|key| self.sessions.get(&key))
+    }
+
+    /// Master snapshot rows are not otherwise mirrored into the helper registry.
+    /// Retain the selected candidate before applying its local pending transition.
+    pub(crate) fn retain_resume_candidate(&mut self, candidate: &AgentSession) {
+        let identity = candidate.identity();
+        if self.get_identity(&identity).is_none() {
+            let key = format!("native-resume:{identity:?}");
+            self.sessions.insert(key, candidate.clone());
+            self.dirty = true;
+        }
+    }
+
+    pub(crate) fn mark_agent_pane_origin(
+        &mut self,
+        pane_id: &str,
+        key: &crate::session_registry::HistoryRowKey,
+    ) {
+        let Some(entry) = self
+            .active_by_pane
+            .get(&pane_key(pane_id))
+            .and_then(|stored| self.sessions.get_mut(stored))
+        else {
+            return;
+        };
+        if entry.origin != SessionOrigin::AgentPane
+            && entry.identity().history_key.as_ref() == Some(key)
+        {
+            entry.origin = SessionOrigin::AgentPane;
+            self.dirty = true;
+        }
+    }
+
+    #[cfg(test)]
     pub fn set_origin(&mut self, key: &str, origin: SessionOrigin) {
-        if let Some(entry) = self.sessions.get_mut(key) {
+        let stored = self.raw_storage_key(key).map(str::to_owned);
+        if let Some(entry) = stored.and_then(|key| self.sessions.get_mut(&key)) {
             if entry.origin != origin {
                 entry.origin = origin;
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Update the execution location on an existing session entry.
+    pub fn set_location(&mut self, key: &str, location: SessionLocation) {
+        let stored = self.raw_storage_key(key).map(str::to_owned);
+        if let Some(entry) = stored.and_then(|key| self.sessions.get_mut(&key)) {
+            if entry.location != location {
+                entry.location = location;
                 self.dirty = true;
             }
         }
@@ -995,26 +1698,23 @@ impl AgentSessionRegistry {
     /// Callers that want to act on a key *just before* `PaneClosed`
     /// unbinds it must take this lookup before applying the event.
     pub fn key_for_pane(&self, pane_session_id: &str) -> Option<AgentKey> {
-        self.active_by_pane.get(&pane_key(pane_session_id)).cloned()
+        let key = self.active_by_pane.get(&pane_key(pane_session_id))?;
+        self.sessions.get(key).map(|row| row.key.clone())
     }
 
-    /// Look up the [`SessionOrigin`] of whatever session is currently
-    /// bound to `pane_session_id`, if any. Returns `None` for panes
-    /// that aren't tracked.
-    ///
-    /// Used by the helper's OSC 133;A handler to distinguish between
-    /// "agent running inside a shell pane (origin Unknown) — shell
-    /// prompt-start really does mean the agent exited" and "agent
-    /// pane (origin AgentPane) — there's no shell underneath, so any
-    /// OSC 133;A is spurious (likely a focus/window-switch artifact
-    /// emitted by WT itself) and must NOT trigger PaneClosed".
+    pub(crate) fn owner_for_pane(&self, pane_session_id: &str) -> Option<&AgentSession> {
+        let key = self.active_by_pane.get(&pane_key(pane_session_id))?;
+        self.sessions.get(key)
+    }
+
     pub fn origin_for_pane(&self, pane_session_id: &str) -> Option<SessionOrigin> {
         let key = self.active_by_pane.get(&pane_key(pane_session_id))?;
         self.sessions.get(key).map(|s| s.origin.clone())
     }
 
     pub fn remove(&mut self, key: &AgentKey) {
-        if let Some(s) = self.sessions.remove(key) {
+        let stored = self.raw_storage_key(key).map(str::to_owned);
+        if let Some(s) = stored.and_then(|key| self.sessions.remove(&key)) {
             if let Some(pane) = s.pane_session_id {
                 self.active_by_pane.remove(&pane);
             }
@@ -1071,6 +1771,8 @@ impl AgentSessionRegistry {
                         entry.pane_session_id = None;
                         entry.current_tool = None;
                         entry.attention_reason = None;
+                        entry.attention_timestamp_ms = None;
+                        entry.attention_cooldown_until_ms = None;
                         entry.last_activity_at = now;
                         self.dirty = true;
                         tracing::info!(
@@ -1129,6 +1831,8 @@ impl AgentSessionRegistry {
         entry.status = AgentStatus::Ended;
         entry.current_tool = None;
         entry.attention_reason = None;
+        entry.attention_timestamp_ms = None;
+        entry.attention_cooldown_until_ms = None;
         entry.last_activity_at = now;
         self.dirty = true;
         if let Some(pane) = pane_to_clear {
@@ -1238,11 +1942,13 @@ impl AgentSessionRegistry {
                         "alive snapshot bound pane to Live-without-pane row",
                     );
                 }
-                LivenessState::Historical => {
+                LivenessState::Historical | LivenessState::InUse => {
                     entry.status = AgentStatus::Idle;
                     entry.last_activity_at = now;
                     entry.current_tool = None;
                     entry.attention_reason = None;
+                    entry.attention_timestamp_ms = None;
+                    entry.attention_cooldown_until_ms = None;
                     entry.last_error = None;
                     if let Some(pane) = pane_opt {
                         let pane_lc = pane_key(pane);
@@ -1367,6 +2073,7 @@ impl AgentSessionRegistry {
         self.apply(SessionEvent::Notification {
             key: "demo-claude-attention".to_string(),
             message: "Allow tool: write_file ./src/lib.rs?".to_string(),
+            timestamp_ms: None,
         });
 
         // 4. Idle — gemini waiting for next prompt
@@ -1426,6 +2133,8 @@ impl AgentSessionRegistry {
                 last_error: None,
                 current_tool: None,
                 attention_reason: None,
+                attention_timestamp_ms: None,
+                attention_cooldown_until_ms: None,
                 log_path: Some(PathBuf::from("~/.gemini/logs/2026-05-03-1530.log")),
                 origin: SessionOrigin::default(),
                 location: SessionLocation::Host,
@@ -1460,6 +2169,32 @@ impl AgentSessionRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_resume_identifier_grammar_is_bounded_and_shell_safe() {
+        for id in ["session-123", "session_id.part:one", "A", "9"] {
+            assert!(is_safe_cli_resume_id(id), "{id}");
+        }
+        assert!(is_safe_cli_resume_id(&"a".repeat(256)));
+        assert!(!is_safe_cli_resume_id(&"a".repeat(257)));
+        for id in [
+            "",
+            "sidekick-worker",
+            "bad id",
+            "bad;id",
+            "bad&id",
+            "bad%id",
+            "bad$id",
+            "bad`id",
+            "bad\"id",
+            "bad/id",
+            "bad\\id",
+            "bad\nid",
+            "\u{e9}",
+        ] {
+            assert!(!is_safe_cli_resume_id(id), "{id:?}");
+        }
+    }
     use std::path::PathBuf;
 
     fn k(s: &str) -> AgentKey {
@@ -1467,6 +2202,196 @@ mod tests {
     }
     fn pane(s: &str) -> String {
         s.to_string()
+    }
+
+    fn cooldown_time(ms: u64) -> SystemTime {
+        std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms)
+    }
+
+    fn cooldown_registry() -> AgentSessionRegistry {
+        let mut reg = AgentSessionRegistry::new();
+        reg.apply_at(
+            SessionEvent::SessionStarted {
+                key: k("cooldown"),
+                cli_source: CliSource::Copilot,
+                pane_session_id: pane("owner"),
+                cwd: PathBuf::from("/repo"),
+                title: "copilot".into(),
+            },
+            cooldown_time(0),
+        );
+        reg.apply_at(
+            SessionEvent::ToolStarting {
+                key: k("cooldown"),
+                tool_name: "prompt".into(),
+            },
+            cooldown_time(0),
+        );
+        reg.take_dirty();
+        reg
+    }
+
+    #[test]
+    fn copilot_attention_cooldown_uses_receipt_time_and_expires_on_a_later_event() {
+        for (attention_timestamp, return_timestamp) in [
+            (Some(100), Some(200)),
+            (Some(100), None),
+            (None, Some(200)),
+            (None, None),
+        ] {
+            let mut reg = cooldown_registry();
+            reg.apply_at(
+                SessionEvent::Notification {
+                    key: k("cooldown"),
+                    message: "approve command".into(),
+                    timestamp_ms: attention_timestamp,
+                },
+                cooldown_time(10_000),
+            );
+            reg.apply_at(
+                SessionEvent::WorkingDirectoryChanged {
+                    key: k("cooldown"),
+                    pane_session_id: pane("owner"),
+                    cwd: PathBuf::from("/other"),
+                },
+                cooldown_time(15_000),
+            );
+            let before = reg.get(&k("cooldown")).unwrap().clone();
+            assert_eq!(before.attention_cooldown_until_ms, Some(20_000));
+            reg.take_dirty();
+            reg.apply_at(
+                SessionEvent::ToolReturned {
+                    key: k("cooldown"),
+                    timestamp_ms: return_timestamp,
+                },
+                cooldown_time(19_999),
+            );
+            let blocked = reg.get(&k("cooldown")).unwrap();
+            assert_eq!(blocked.status, AgentStatus::Attention);
+            assert_eq!(blocked.attention_reason, before.attention_reason);
+            assert_eq!(blocked.current_tool, before.current_tool);
+            assert_eq!(blocked.last_activity_at, before.last_activity_at);
+            assert_eq!(blocked.attention_cooldown_until_ms, Some(20_000));
+            assert!(!reg.take_dirty());
+            reg.apply_at(
+                SessionEvent::WorkingDirectoryChanged {
+                    key: k("cooldown"),
+                    pane_session_id: pane("owner"),
+                    cwd: PathBuf::from("/at-expiry"),
+                },
+                cooldown_time(20_000),
+            );
+            assert_eq!(
+                reg.get(&k("cooldown")).unwrap().status,
+                AgentStatus::Attention
+            );
+            reg.apply_at(
+                SessionEvent::ToolReturned {
+                    key: k("cooldown"),
+                    timestamp_ms: return_timestamp,
+                },
+                cooldown_time(20_000),
+            );
+            let recovered = reg.get(&k("cooldown")).unwrap();
+            assert_eq!(recovered.status, AgentStatus::Working);
+            assert!(recovered.attention_reason.is_none());
+            assert!(recovered.attention_cooldown_until_ms.is_none());
+        }
+    }
+
+    #[test]
+    fn copilot_attention_cooldown_resets_and_does_not_block_stop_or_new_activity() {
+        let mut reg = cooldown_registry();
+        for (received, source) in [(10_000, Some(100)), (40_000, Some(90))] {
+            reg.apply_at(
+                SessionEvent::Notification {
+                    key: k("cooldown"),
+                    message: "waiting".into(),
+                    timestamp_ms: source,
+                },
+                cooldown_time(received),
+            );
+        }
+        assert_eq!(
+            reg.get(&k("cooldown")).unwrap().attention_cooldown_until_ms,
+            Some(50_000)
+        );
+        reg.apply_at(
+            SessionEvent::ToolReturned {
+                key: k("cooldown"),
+                timestamp_ms: Some(200),
+            },
+            cooldown_time(40_000),
+        );
+        assert_eq!(
+            reg.get(&k("cooldown")).unwrap().status,
+            AgentStatus::Attention
+        );
+        reg.apply_at(
+            SessionEvent::ToolCompleted { key: k("cooldown") },
+            cooldown_time(40_001),
+        );
+        assert_eq!(reg.get(&k("cooldown")).unwrap().status, AgentStatus::Idle);
+        assert!(reg
+            .get(&k("cooldown"))
+            .unwrap()
+            .attention_cooldown_until_ms
+            .is_none());
+        reg.apply_at(
+            SessionEvent::ToolReturned {
+                key: k("cooldown"),
+                timestamp_ms: Some(200),
+            },
+            cooldown_time(40_002),
+        );
+        assert_eq!(reg.get(&k("cooldown")).unwrap().status, AgentStatus::Idle);
+        reg.apply_at(
+            SessionEvent::Notification {
+                key: k("cooldown"),
+                message: "another wait".into(),
+                timestamp_ms: None,
+            },
+            cooldown_time(80_000),
+        );
+        reg.apply_at(
+            SessionEvent::ToolStarting {
+                key: k("cooldown"),
+                tool_name: "prompt".into(),
+            },
+            cooldown_time(80_001),
+        );
+        assert_eq!(
+            reg.get(&k("cooldown")).unwrap().status,
+            AgentStatus::Working
+        );
+        assert!(reg
+            .get(&k("cooldown"))
+            .unwrap()
+            .attention_cooldown_until_ms
+            .is_none());
+        reg.apply_at(
+            SessionEvent::Notification {
+                key: k("cooldown"),
+                message: "waiting before error".into(),
+                timestamp_ms: None,
+            },
+            cooldown_time(90_000),
+        );
+        reg.apply_at(
+            SessionEvent::ConnectionFailed {
+                pane_session_id: pane("owner"),
+                reason: "connection failed".into(),
+            },
+            cooldown_time(90_001),
+        );
+        reg.apply_at(
+            SessionEvent::ToolReturned {
+                key: k("cooldown"),
+                timestamp_ms: None,
+            },
+            cooldown_time(90_002),
+        );
+        assert_eq!(reg.get(&k("cooldown")).unwrap().status, AgentStatus::Error);
     }
 
     #[test]
@@ -1585,6 +2510,7 @@ mod tests {
         reg.apply(SessionEvent::Notification {
             key: k("s"),
             message: "approve: rm -rf foo".into(),
+            timestamp_ms: None,
         });
         assert_eq!(
             reg.sessions.get("s").unwrap().status,
@@ -1620,6 +2546,7 @@ mod tests {
         reg.apply(SessionEvent::Notification {
             key: k("s"),
             message: "approve: rm -rf foo".into(),
+            timestamp_ms: None,
         });
         let s = reg.sessions.get("s").unwrap();
         assert_eq!(s.status, AgentStatus::Attention);
@@ -2170,6 +3097,56 @@ mod tests {
     }
 
     #[test]
+    fn resume_failed_restores_retryable_historical_state() {
+        let mut reg = AgentSessionRegistry::new();
+        reg.merge_historical(vec![make_historical("retry")]);
+        reg.apply(SessionEvent::ResumeDispatched { key: k("retry") });
+        reg.apply(SessionEvent::ResumeFailed {
+            key: k("retry"),
+            reason: "target rejected session/load".into(),
+        });
+
+        let session = reg.sessions.get("retry").unwrap();
+        assert_eq!(session.status, AgentStatus::Historical);
+        assert!(session.pane_session_id.is_none());
+        assert_eq!(
+            session.last_error.as_deref(),
+            Some("target rejected session/load")
+        );
+    }
+
+    #[test]
+    fn resume_failed_does_not_demote_live_row_with_pane() {
+        let mut reg = AgentSessionRegistry::new();
+        reg.apply(SessionEvent::SessionStarted {
+            key: k("live"),
+            cli_source: CliSource::Copilot,
+            pane_session_id: "pane".into(),
+            cwd: PathBuf::new(),
+            title: "Live session".into(),
+        });
+        reg.apply(SessionEvent::ResumeFailed {
+            key: k("live"),
+            reason: "stale failure".into(),
+        });
+
+        let session = reg.sessions.get("live").unwrap();
+        assert_eq!(session.status, AgentStatus::Idle);
+        assert_eq!(session.pane_session_id.as_deref(), Some("pane"));
+        assert!(session.last_error.is_none());
+    }
+
+    #[test]
+    fn resume_failed_for_unknown_key_is_noop() {
+        let mut reg = AgentSessionRegistry::new();
+        reg.apply(SessionEvent::ResumeFailed {
+            key: k("ghost"),
+            reason: "not found".into(),
+        });
+        assert!(reg.sessions.is_empty());
+    }
+
+    #[test]
     fn resume_pane_assigned_binds_pane_so_pane_closed_demotes_row() {
         // The Gemini-without-hooks scenario: user presses Enter on a
         // Historical Gemini row, dispatch_resume fires ResumeDispatched
@@ -2192,6 +3169,8 @@ mod tests {
             last_error: None,
             current_tool: None,
             attention_reason: None,
+            attention_timestamp_ms: None,
+            attention_cooldown_until_ms: None,
             log_path: None,
             origin: SessionOrigin::default(),
             location: SessionLocation::Host,
@@ -2238,6 +3217,47 @@ mod tests {
         );
         assert!(s.pane_session_id.is_none());
         assert!(reg.active_by_pane.is_empty());
+    }
+
+    #[test]
+    fn resume_pane_callback_after_started_then_closed_does_not_rebind() {
+        let mut reg = AgentSessionRegistry::new();
+        let pane_id = "{ABCDEFAB-1234-5678-9ABC-DEFABCDEFABC}";
+        reg.apply(SessionEvent::SessionStarted {
+            key: k("resumed"),
+            cli_source: CliSource::Copilot,
+            pane_session_id: pane_id.into(),
+            cwd: PathBuf::from("C:\\repo"),
+            title: "Resumed session".into(),
+        });
+        reg.apply(SessionEvent::PaneClosed {
+            pane_session_id: pane_id.to_ascii_lowercase(),
+        });
+        let ended_at = reg.sessions.get("resumed").unwrap().last_activity_at;
+        let _ = reg.take_dirty();
+        reg.apply(SessionEvent::ResumePaneAssigned {
+            key: k("resumed"),
+            pane_session_id: pane_id.trim_matches(['{', '}']).into(),
+        });
+        let ended = reg.sessions.get("resumed").unwrap();
+        assert_eq!(ended.status, AgentStatus::Ended);
+        assert!(ended.pane_session_id.is_none());
+        assert_eq!(ended.last_activity_at, ended_at);
+        assert!(reg.active_by_pane.is_empty());
+        assert!(!reg.take_dirty());
+
+        reg.apply(SessionEvent::ResumeDispatched { key: k("resumed") });
+        reg.apply(SessionEvent::ResumePaneAssigned {
+            key: k("resumed"),
+            pane_session_id: "FRESH-PANE".into(),
+        });
+        let retried = reg.sessions.get("resumed").unwrap();
+        assert_eq!(retried.status, AgentStatus::Idle);
+        assert_eq!(retried.pane_session_id.as_deref(), Some("fresh-pane"));
+        assert_eq!(
+            reg.active_by_pane.get("fresh-pane").map(String::as_str),
+            Some("resumed")
+        );
     }
 
     #[test]
@@ -2473,6 +3493,8 @@ mod tests {
             last_error: None,
             current_tool: None,
             attention_reason: None,
+            attention_timestamp_ms: None,
+            attention_cooldown_until_ms: None,
             log_path: None,
             origin: SessionOrigin::default(),
             location: SessionLocation::Host,
@@ -2494,8 +3516,11 @@ mod tests {
 
     #[test]
     fn is_user_input_tool_recognises_known_aliases() {
-        // Verified Copilot CLI alias.
+        // Verified CLI tool names.
         assert!(is_user_input_tool("ask_user"));
+        assert!(is_user_input_tool("AskUserQuestion"));
+        assert!(is_user_input_tool("question"));
+        assert!(is_user_input_tool("Question"));
         // Speculative aliases (case-insensitive, hyphen/underscore variants).
         assert!(is_user_input_tool("Ask_User"));
         assert!(is_user_input_tool("ask-user"));
@@ -2506,6 +3531,7 @@ mod tests {
         assert!(!is_user_input_tool("shell.run"));
         assert!(!is_user_input_tool("read_file"));
         assert!(!is_user_input_tool("bash"));
+        assert!(!is_user_input_tool("questionnaire"));
         assert!(!is_user_input_tool(""));
     }
 
@@ -2532,6 +3558,7 @@ mod tests {
         reg.apply(SessionEvent::Notification {
             key: k("s"),
             message: "Which folder?".into(),
+            timestamp_ms: None,
         });
         assert_eq!(
             reg.sessions.get("s").unwrap().status,
@@ -2806,6 +3833,8 @@ mod tests {
             last_error: None,
             current_tool: None,
             attention_reason: None,
+            attention_timestamp_ms: None,
+            attention_cooldown_until_ms: None,
             log_path: None,
             origin: SessionOrigin::Unknown,
             location: SessionLocation::Host,
@@ -2837,6 +3866,11 @@ mod tests {
                 AgentStatus::Historical,
                 ActivityState::Idle,
                 LivenessState::Historical,
+            ),
+            (
+                AgentStatus::InUse,
+                ActivityState::Unknown,
+                LivenessState::InUse,
             ),
         ];
         for (st, want_act, want_live) in cases {
@@ -3067,6 +4101,8 @@ mod tests {
             last_error: None,
             current_tool: None,
             attention_reason: None,
+            attention_timestamp_ms: None,
+            attention_cooldown_until_ms: None,
             log_path: None,
             origin: SessionOrigin::AgentPane,
             location: SessionLocation::Host,
@@ -3596,15 +4632,19 @@ mod tests {
     }
 
     #[test]
-    fn session_location_defaults_to_host_and_reports_wsl() {
+    fn session_location_defaults_to_unknown_and_reports_actionability() {
         use super::SessionLocation;
-        assert_eq!(SessionLocation::default(), SessionLocation::Host);
+        assert_eq!(SessionLocation::default(), SessionLocation::Unknown);
+        assert!(!SessionLocation::Unknown.is_actionable());
         assert!(!SessionLocation::Host.is_wsl());
+        assert!(SessionLocation::Host.is_actionable());
         let w = SessionLocation::Wsl {
             distro: "Ubuntu".to_string(),
         };
         assert!(w.is_wsl());
+        assert!(w.is_actionable());
         assert_eq!(w.distro(), Some("Ubuntu"));
         assert_eq!(SessionLocation::Host.distro(), None);
+        assert_eq!(SessionLocation::Unknown.distro(), None);
     }
 }

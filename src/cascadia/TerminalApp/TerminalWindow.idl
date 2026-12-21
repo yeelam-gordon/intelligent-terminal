@@ -81,7 +81,6 @@ namespace TerminalApp
         Boolean FocusTab(TerminalApp.Tab tab);
         void SetPersistedLayoutIdx(UInt32 idx);
         void RequestExitFullscreen();
-
         Windows.Foundation.Size GetLaunchDimensions(UInt32 dpi);
         Boolean CenterOnLaunch { get; };
 
@@ -154,5 +153,16 @@ namespace TerminalApp
 
         // Protocol bridge
         UInt32 TabCount { get; };
+
+        void SetStartupKeptGroups(Windows.Foundation.Collections.IVectorView<Guid> groups,
+                                  Windows.Foundation.IReference<Windows.Foundation.Rect> bounds,
+                                  Windows.Foundation.IReference<Microsoft.Terminal.Settings.Model.LaunchPosition> position);
+        Boolean HasStartupKeptPosition { get; };
+
+        Microsoft.Terminal.Settings.Model.WindowLayout GetStartupRestoreLayout();
+        void WindowMoved();
+
+        Boolean ShouldConstrainFreLaunchToWorkArea();
+        Boolean IsFreRequired();
     }
 }

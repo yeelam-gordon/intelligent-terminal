@@ -38,7 +38,6 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
-use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, Weak};
 
 /// Per-helper notification channel capacity. Sized for bursty chunk
@@ -48,10 +47,11 @@ use std::sync::{Arc, OnceLock, Weak};
 /// back-pressure the agent CLI's I/O loop and freeze every other
 /// helper sharing this master.
 const NOTIF_CHANNEL_CAPACITY: usize = 1024;
+const AGENT_INITIALIZE_TIMEOUT_SECS: u64 = 60;
 const SESSION_NEW_TIMEOUT_SECS: u64 = 120;
 const SESSION_LOAD_TIMEOUT_SECS: u64 = 55;
 const SESSION_ROLLBACK_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-const MASTER_PIPE_DISCOVERY_FILE: &str = "master-pipe.txt";
+const HISTORY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 use agent_client_protocol as acp;
 use anyhow::{anyhow, Context, Result};
@@ -60,14 +60,20 @@ use tokio::sync::{mpsc, watch, Mutex, OnceCell};
 use tokio::task::LocalSet;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
+use crate::protocol::acp::authentication::{
+    authentication_result_for_helper, browser_notification, take_auth_attempt_id, AUTH_TIMEOUT,
+};
 use crate::protocol::acp::conn;
 use crate::protocol::acp::spawn::{
     spawn_agent_process_for_source_with_provider, AgentStderrLog, ChildEnvironmentPolicy,
     SharedProviderSelection,
 };
+use crate::telemetry::ColdStartFailureKind;
 
 pub(crate) mod config;
+mod history;
 mod session_mcp;
+mod shutdown;
 
 use config::MasterConfig;
 
@@ -98,6 +104,23 @@ enum ProviderBinding {
 }
 
 impl ProviderBinding {
+    fn admission_binding_key(&self) -> String {
+        let inherited;
+        let (selection, config) = match self {
+            Self::Native => return "native".to_string(),
+            Self::LegacyEnvironment => {
+                inherited = crate::custom_model_provider::Config::shared_from_env();
+                ("legacy", &inherited)
+            }
+            Self::Custom {
+                selection_id,
+                config,
+                ..
+            } => (selection_id.as_str(), config),
+        };
+        crate::agent_lifecycle::provider_binding_key(selection, config)
+    }
+
     fn pool_key(&self) -> String {
         match self {
             Self::LegacyEnvironment => "legacy".to_string(),
@@ -265,15 +288,419 @@ struct HelperRoute {
     consecutive_drops: Arc<std::sync::atomic::AtomicU64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct LiveRouteKey {
+    agent_instance_id: AgentInstanceId,
+    session_id: acp::schema::v1::SessionId,
+}
+
+impl LiveRouteKey {
+    fn new(agent_instance_id: AgentInstanceId, session_id: acp::schema::v1::SessionId) -> Self {
+        Self {
+            agent_instance_id,
+            session_id,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct InteractionRouteKey {
+    identity: crate::session_registry::SessionIdentity,
+    agent_instance_id: AgentInstanceId,
+}
+
+struct InteractionEpoch {
+    epoch: u64,
+    tokens: HashSet<String>,
+}
+
+#[derive(Default)]
+struct InteractionLedger {
+    next_epoch: u64,
+    routes: HashMap<InteractionRouteKey, InteractionEpoch>,
+}
+
+impl InteractionLedger {
+    fn begin(&mut self, route: InteractionRouteKey, token: String) -> u64 {
+        let epoch = if let Some(active) = self.routes.get_mut(&route) {
+            active.tokens.insert(token);
+            return active.epoch;
+        } else {
+            self.next_epoch = self.next_epoch.saturating_add(1).max(1);
+            self.next_epoch
+        };
+        self.routes.insert(
+            route,
+            InteractionEpoch {
+                epoch,
+                tokens: HashSet::from([token]),
+            },
+        );
+        epoch
+    }
+
+    fn remove_token(&mut self, route: &InteractionRouteKey, epoch: u64, token: &str) -> bool {
+        let Some(active) = self.routes.get_mut(route) else {
+            return false;
+        };
+        if active.epoch != epoch || !active.tokens.remove(token) {
+            return false;
+        }
+        let empty = active.tokens.is_empty();
+        if empty {
+            self.routes.remove(route);
+        }
+        empty
+    }
+
+    fn active_epoch_for(&self, identity: &crate::session_registry::SessionIdentity) -> Option<u64> {
+        let mut matches = self
+            .routes
+            .iter()
+            .filter(|(route, _)| &route.identity == identity)
+            .map(|(_, active)| active.epoch);
+        let epoch = matches.next()?;
+        matches.next().is_none().then_some(epoch)
+    }
+}
+
+struct InteractionFinish {
+    identity: crate::session_registry::SessionIdentity,
+    epoch: u64,
+    epoch_empty: bool,
+}
+
+struct InteractionLease {
+    ledger: Arc<std::sync::Mutex<InteractionLedger>>,
+    route: InteractionRouteKey,
+    epoch: u64,
+    token: Option<String>,
+}
+
+impl InteractionLease {
+    fn begin(
+        ledger: Arc<std::sync::Mutex<InteractionLedger>>,
+        route: InteractionRouteKey,
+        token: String,
+    ) -> Self {
+        let epoch = ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .begin(route.clone(), token.clone());
+        Self {
+            ledger,
+            route,
+            epoch,
+            token: Some(token),
+        }
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    fn finish(mut self) -> InteractionFinish {
+        let token = self.token.take().expect("interaction lease finished once");
+        let epoch_empty = self
+            .ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove_token(&self.route, self.epoch, &token);
+        InteractionFinish {
+            identity: self.route.identity.clone(),
+            epoch: self.epoch,
+            epoch_empty,
+        }
+    }
+}
+
+impl Drop for InteractionLease {
+    fn drop(&mut self) {
+        let Some(token) = self.token.take() else {
+            return;
+        };
+        self.ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove_token(&self.route, self.epoch, &token);
+    }
+}
+
+fn bind_interaction_epoch(
+    ledger: &Arc<std::sync::Mutex<InteractionLedger>>,
+    event: &mut crate::agent_sessions::SessionEvent,
+) {
+    let crate::agent_sessions::SessionEvent::QualifiedHook {
+        identity,
+        event:
+            crate::agent_sessions::QualifiedHookActivity::Notification {
+                interaction_candidate: true,
+                interaction_epoch,
+                ..
+            },
+        ..
+    } = event
+    else {
+        return;
+    };
+    if interaction_epoch.is_none() {
+        *interaction_epoch = ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_epoch_for(identity);
+    }
+}
+
+#[derive(Default)]
+struct LiveRouteTable {
+    routes: HashMap<LiveRouteKey, HelperRoute>,
+}
+
+impl LiveRouteTable {
+    fn get(&self, session_id: &acp::schema::v1::SessionId) -> Option<&HelperRoute> {
+        let mut matches = self
+            .routes
+            .iter()
+            .filter(|(key, _)| &key.session_id == session_id)
+            .map(|(_, route)| route);
+        let route = matches.next()?;
+        matches.next().is_none().then_some(route)
+    }
+
+    fn get_for_instance(
+        &self,
+        session_id: &acp::schema::v1::SessionId,
+        agent_instance_id: AgentInstanceId,
+    ) -> Option<&HelperRoute> {
+        self.routes
+            .get(&LiveRouteKey::new(agent_instance_id, session_id.clone()))
+    }
+
+    fn get_for_helper(
+        &self,
+        session_id: &acp::schema::v1::SessionId,
+        helper_id: HelperId,
+    ) -> Option<&HelperRoute> {
+        let mut matches = self
+            .routes
+            .iter()
+            .filter(|(key, route)| &key.session_id == session_id && route.helper_id == helper_id)
+            .map(|(_, route)| route);
+        let route = matches.next()?;
+        matches.next().is_none().then_some(route)
+    }
+
+    fn insert(
+        &mut self,
+        session_id: acp::schema::v1::SessionId,
+        route: HelperRoute,
+    ) -> Option<HelperRoute> {
+        self.routes.insert(
+            LiveRouteKey::new(route.agent_instance_id, session_id),
+            route,
+        )
+    }
+
+    fn remove(&mut self, session_id: &acp::schema::v1::SessionId) -> Option<HelperRoute> {
+        let mut matches = self
+            .routes
+            .keys()
+            .filter(|key| &key.session_id == session_id);
+        let key = matches.next()?.clone();
+        if matches.next().is_some() {
+            return None;
+        }
+        self.routes.remove(&key)
+    }
+
+    fn remove_for_instance(
+        &mut self,
+        session_id: &acp::schema::v1::SessionId,
+        agent_instance_id: AgentInstanceId,
+    ) -> Option<HelperRoute> {
+        self.routes
+            .remove(&LiveRouteKey::new(agent_instance_id, session_id.clone()))
+    }
+
+    fn contains_key(&self, session_id: &acp::schema::v1::SessionId) -> bool {
+        self.routes.keys().any(|key| &key.session_id == session_id)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&acp::schema::v1::SessionId, &HelperRoute)> {
+        self.routes
+            .iter()
+            .map(|(key, route)| (&key.session_id, route))
+    }
+
+    fn iter_qualified(&self) -> impl Iterator<Item = (&LiveRouteKey, &HelperRoute)> {
+        self.routes.iter()
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &acp::schema::v1::SessionId> {
+        self.routes.keys().map(|key| &key.session_id)
+    }
+
+    fn len(&self) -> usize {
+        self.routes.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.routes.is_empty()
+    }
+}
+
+impl std::ops::Index<&acp::schema::v1::SessionId> for LiveRouteTable {
+    type Output = HelperRoute;
+
+    fn index(&self, session_id: &acp::schema::v1::SessionId) -> &Self::Output {
+        self.get(session_id)
+            .expect("raw SessionId must resolve to exactly one live route")
+    }
+}
+
+type PendingUsage = (HelperId, acp::schema::v1::SessionNotification);
+
+#[derive(Default)]
+struct PendingUsageTable {
+    entries: HashMap<LiveRouteKey, PendingUsage>,
+}
+
+impl PendingUsageTable {
+    #[cfg(test)]
+    fn insert(
+        &mut self,
+        session_id: acp::schema::v1::SessionId,
+        value: PendingUsage,
+    ) -> Option<PendingUsage> {
+        self.insert_for_instance(session_id, AgentInstanceId::nil(), value)
+    }
+
+    fn insert_for_instance(
+        &mut self,
+        session_id: acp::schema::v1::SessionId,
+        agent_instance_id: AgentInstanceId,
+        value: PendingUsage,
+    ) -> Option<PendingUsage> {
+        self.entries
+            .insert(LiveRouteKey::new(agent_instance_id, session_id), value)
+    }
+
+    fn get_for_instance(
+        &self,
+        session_id: &acp::schema::v1::SessionId,
+        agent_instance_id: AgentInstanceId,
+    ) -> Option<&PendingUsage> {
+        self.entries
+            .get(&LiveRouteKey::new(agent_instance_id, session_id.clone()))
+    }
+
+    #[cfg(test)]
+    fn get(&self, session_id: &acp::schema::v1::SessionId) -> Option<&PendingUsage> {
+        let mut matches = self
+            .entries
+            .iter()
+            .filter(|(key, _)| &key.session_id == session_id)
+            .map(|(_, value)| value);
+        let value = matches.next()?;
+        matches.next().is_none().then_some(value)
+    }
+
+    fn remove_for_instance(
+        &mut self,
+        session_id: &acp::schema::v1::SessionId,
+        agent_instance_id: AgentInstanceId,
+    ) -> Option<PendingUsage> {
+        self.entries
+            .remove(&LiveRouteKey::new(agent_instance_id, session_id.clone()))
+    }
+
+    fn remove_all(&mut self, session_id: &acp::schema::v1::SessionId) {
+        self.entries.retain(|key, _| &key.session_id != session_id);
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, session_id: &acp::schema::v1::SessionId) -> bool {
+        self.entries.keys().any(|key| &key.session_id == session_id)
+    }
+
+    fn take_for_helper(&mut self, helper_id: HelperId) -> Vec<PendingUsage> {
+        let keys = self
+            .entries
+            .iter()
+            .filter_map(|(key, (owner, _))| (*owner == helper_id).then(|| key.clone()))
+            .collect::<Vec<_>>();
+        keys.into_iter()
+            .filter_map(|key| self.entries.remove(&key))
+            .collect()
+    }
+}
+
+#[derive(Default)]
+struct SessionLifecycleGateTable {
+    raw_barriers: HashMap<acp::schema::v1::SessionId, Weak<tokio::sync::RwLock<()>>>,
+    exact_gates: HashMap<LiveRouteKey, Weak<tokio::sync::Mutex<()>>>,
+}
+
+#[derive(Clone)]
+enum SessionLifecycleGate {
+    Legacy {
+        raw_barrier: Arc<tokio::sync::RwLock<()>>,
+    },
+    Exact {
+        raw_barrier: Arc<tokio::sync::RwLock<()>>,
+        exact_gate: Arc<tokio::sync::Mutex<()>>,
+    },
+}
+
+enum SessionLifecycleGuard {
+    Legacy {
+        _raw_barrier: tokio::sync::OwnedRwLockWriteGuard<()>,
+    },
+    Exact {
+        _raw_barrier: tokio::sync::OwnedRwLockReadGuard<()>,
+        _exact_gate: tokio::sync::OwnedMutexGuard<()>,
+    },
+}
+
+impl SessionLifecycleGate {
+    async fn lock(&self) -> SessionLifecycleGuard {
+        match self {
+            Self::Legacy { raw_barrier } => SessionLifecycleGuard::Legacy {
+                _raw_barrier: Arc::clone(raw_barrier).write_owned().await,
+            },
+            Self::Exact {
+                raw_barrier,
+                exact_gate,
+            } => {
+                let raw_barrier = Arc::clone(raw_barrier).read_owned().await;
+                let exact_gate = Arc::clone(exact_gate).lock_owned().await;
+                SessionLifecycleGuard::Exact {
+                    _raw_barrier: raw_barrier,
+                    _exact_gate: exact_gate,
+                }
+            }
+        }
+    }
+}
+
 /// State shared between the master's `acp::Client` impl (receives
 /// notifications from the agent CLI) and each helper's `acp::Agent`
 /// impl (receives requests from one helper).
 struct MasterStateInner {
-    /// Weak cache of per-SessionId lifecycle gates. Route mutations take the
-    /// corresponding gate before `session_to_helper`; physical close holds it
-    /// across the ACP round-trip without blocking unrelated SessionIds.
-    session_lifecycle_gates:
-        Mutex<HashMap<acp::schema::v1::SessionId, Weak<tokio::sync::Mutex<()>>>>,
+    startup_registry: Arc<crate::agent_lifecycle::StartupRegistry>,
+    native_observation_receiver_generation: Option<u64>,
+    native_observation_listener_ready: std::sync::atomic::AtomicBool,
+    /// Weak cache of lifecycle gates. Qualified operations share a raw-ID
+    /// read barrier and take an instance-specific mutex, so equal raw IDs from
+    /// different agent processes can proceed independently. Legacy raw-ID
+    /// operations take the write barrier and conservatively exclude every
+    /// qualified operation for that raw ID.
+    session_lifecycle_gates: Mutex<SessionLifecycleGateTable>,
+    /// Raw session identities currently being resumed from the sidebar. This
+    /// reservation spans the terminal request without holding a lifecycle
+    /// gate, so hook events can bind the session while tab creation is pending.
+    pending_sidebar_resumes:
+        std::sync::Mutex<HashMap<crate::session_registry::SessionIdentity, String>>,
     /// Routes inbound traffic from the agent CLI back to the helper
     /// that owns the session. Inserted by the helper's `new_session`
     /// / `load_session` handlers atomically (before responding to
@@ -296,15 +723,14 @@ struct MasterStateInner {
     /// `await`-blocking the agent CLI's I/O loop — head-of-line
     /// blocking would freeze notification delivery for every other
     /// helper sharing this master.
-    session_to_helper: Mutex<HashMap<acp::schema::v1::SessionId, HelperRoute>>,
+    session_to_helper: Mutex<LiveRouteTable>,
     session_mcp_endpoints: session_mcp::Endpoints,
     session_mcp_capabilities: session_mcp::CapabilityRegistry,
+    interactions: Arc<std::sync::Mutex<InteractionLedger>>,
     /// Latest Usage waiting for its owning helper. Context is replaced by
     /// SessionId while an omitted optional cost is retained from an
     /// undelivered prior update.
-    pending_usage: Mutex<
-        HashMap<acp::schema::v1::SessionId, (HelperId, acp::schema::v1::SessionNotification)>,
-    >,
+    pending_usage: Mutex<PendingUsageTable>,
     usage_generation: watch::Sender<u64>,
     /// Authoritative live-session set, owned by master. Mirrors what
     /// helpers learn via ext-notifications and what the session management view sees
@@ -318,6 +744,7 @@ struct MasterStateInner {
     /// `session_to_helper`, then subordinate state such as `registry`.
     /// Route reads do not need the lifecycle gate.
     pub(crate) registry: Arc<dyn crate::session_registry::SessionRegistry>,
+    session_activation_receipts: Mutex<HashMap<String, SessionActivationReceipt>>,
     /// Per-helper subscribers for `intellterm.wta/*` ExtNotifications
     /// fanned out from master. Populated by `serve_helper` on connect
     /// and removed on disconnect (or whenever a send fails). Keyed by
@@ -331,6 +758,7 @@ struct MasterStateInner {
     /// of the registry.
     pub(crate) helper_ext_subscribers:
         Mutex<HashMap<HelperId, mpsc::UnboundedSender<acp::schema::v1::ExtNotification>>>,
+    agent_authentication: Mutex<HashMap<AgentInstanceId, Arc<AgentAuthenticationBridge>>>,
     /// Shared `WtChannel` for outbound wtcli/COM calls — currently
     /// used only for `intellterm.wta/focus_session` (resolves a
     /// SessionId → pane_session_id via `registry`, then issues
@@ -345,8 +773,9 @@ struct MasterStateInner {
     pub(crate) wt: Option<Arc<dyn crate::shell::wt_channel::WtChannel>>,
     /// The pool of agent CLI subprocesses master is multiplexing,
     /// keyed by agent identity, execution source, and command line
-    /// (`AgentCmdKey`). Lazily
-    /// populated: a helper declares its agent *id* in the `initialize`
+    /// (`AgentCmdKey`). Installed, policy-allowed native host agents are
+    /// initialized in the background at master startup. Other selections are
+    /// populated on demand: a helper declares its agent *id* in the `initialize`
     /// handshake (`_meta.wta.agent_id`), the master reconstructs the
     /// command from that id (`agent_registry::build_acp_command`), and
     /// `get_or_spawn_agent` spawns the CLI on first use and reuses it for
@@ -372,6 +801,14 @@ struct MasterStateInner {
     /// a background process at the cost of cold-start latency for the next
     /// tab switch; that trade-off favors warm agents for a terminal app.
     pub(crate) agents: Mutex<HashMap<AgentCmdKey, AgentCell>>,
+    history_refresh: Arc<Mutex<()>>,
+    history_discovery_state: std::sync::atomic::AtomicU8,
+    history_discovery_errors: Mutex<HashMap<AgentCmdKey, HistoryRefreshFailure>>,
+    history_discovery_retries: Mutex<HashMap<AgentCmdKey, HistoryRefreshState>>,
+    history_queries: Mutex<HashMap<AgentCmdKey, Arc<Mutex<HistoryRefreshState>>>>,
+    history_status: watch::Sender<HistorySyncStatus>,
+    history_status_gate: Mutex<()>,
+    helper_roles: Mutex<HashMap<HelperId, HelperRole>>,
     /// Master-only BYOK configurations keyed by the credential-free selection
     /// ID. A changed endpoint/model/credential reference advances the
     /// generation and therefore gets a new agent-pool entry.
@@ -384,6 +821,8 @@ struct MasterStateInner {
     /// so a rejected/unknown helper request safely falls back to it.
     pub(crate) default_agent_cmd: String,
     pub(crate) default_agent_id: Option<String>,
+    /// Only the master's host settings projection can establish discovery authority.
+    custom_agent_commands: Mutex<CustomAcpCatalog>,
     /// Allowlist of agent ids a helper may select over the pipe, from the
     /// host's GPO-filtered set (`--allowed-agent-ids`). `None` = the flag was
     /// absent (manual runs / older hosts): any *known* agent id is accepted.
@@ -470,15 +909,11 @@ struct MasterStateInner {
     /// id appears here, its watcher-emitted events are dropped in
     /// [`apply_watcher_event`] so hooks and the watcher never double-track the
     /// same session.
-    /// double-track the same session. This is what lets a CLI that ships hooks
-    /// (and the WTA-launched born-bound sessions) keep their exact, hook-sourced
-    /// pane binding while the watcher still covers user-typed CLIs that have no
-    /// hook installed (notably Codex's Restart-Manager fallback).
     ///
     /// Grow-only for the master's lifetime: a dead session id costs a few bytes
     /// and re-adding is idempotent, so no eviction is needed. Independent lock —
     /// touched only on the session_hook ingest path and the watcher apply path.
-    hook_owned: Mutex<HashSet<acp::schema::v1::SessionId>>,
+    hook_owned: Mutex<HashSet<crate::session_registry::SessionIdentity>>,
     /// Sessions loaded on a shared agent CLI whose owning helper has
     /// disconnected (its tab/pane closed) — the CLI keeps them loaded as
     /// "orphans". Keyed by `AgentCmdKey` so orphans belong to a specific
@@ -514,6 +949,12 @@ struct MasterStateInner {
     born_bound: Mutex<HashSet<acp::schema::v1::SessionId>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelperRole {
+    Agent,
+    SidebarHistoryControl,
+}
+
 #[cfg(test)]
 #[derive(Default)]
 struct DisconnectOrphanPublicationPause {
@@ -531,15 +972,61 @@ struct ReapAgentOrphanCleanupPause {
 async fn session_lifecycle_gate(
     state: &MasterStateInner,
     session_id: &acp::schema::v1::SessionId,
-) -> Arc<tokio::sync::Mutex<()>> {
+) -> SessionLifecycleGate {
     let mut gates = state.session_lifecycle_gates.lock().await;
-    gates.retain(|_, gate| gate.strong_count() > 0);
-    if let Some(gate) = gates.get(session_id).and_then(Weak::upgrade) {
-        return gate;
+    gates
+        .raw_barriers
+        .retain(|_, barrier| barrier.strong_count() > 0);
+    gates.exact_gates.retain(|_, gate| gate.strong_count() > 0);
+    let raw_barrier = gates
+        .raw_barriers
+        .get(session_id)
+        .and_then(Weak::upgrade)
+        .unwrap_or_else(|| {
+            let barrier = Arc::new(tokio::sync::RwLock::new(()));
+            gates
+                .raw_barriers
+                .insert(session_id.clone(), Arc::downgrade(&barrier));
+            barrier
+        });
+    SessionLifecycleGate::Legacy { raw_barrier }
+}
+
+async fn session_lifecycle_gate_for_instance(
+    state: &MasterStateInner,
+    session_id: &acp::schema::v1::SessionId,
+    agent_instance_id: AgentInstanceId,
+) -> SessionLifecycleGate {
+    let mut gates = state.session_lifecycle_gates.lock().await;
+    gates
+        .raw_barriers
+        .retain(|_, barrier| barrier.strong_count() > 0);
+    gates.exact_gates.retain(|_, gate| gate.strong_count() > 0);
+    let raw_barrier = gates
+        .raw_barriers
+        .get(session_id)
+        .and_then(Weak::upgrade)
+        .unwrap_or_else(|| {
+            let barrier = Arc::new(tokio::sync::RwLock::new(()));
+            gates
+                .raw_barriers
+                .insert(session_id.clone(), Arc::downgrade(&barrier));
+            barrier
+        });
+    let key = LiveRouteKey::new(agent_instance_id, session_id.clone());
+    let exact_gate = gates
+        .exact_gates
+        .get(&key)
+        .and_then(Weak::upgrade)
+        .unwrap_or_else(|| {
+            let gate = Arc::new(tokio::sync::Mutex::new(()));
+            gates.exact_gates.insert(key, Arc::downgrade(&gate));
+            gate
+        });
+    SessionLifecycleGate::Exact {
+        raw_barrier,
+        exact_gate,
     }
-    let gate = Arc::new(tokio::sync::Mutex::new(()));
-    gates.insert(session_id.clone(), Arc::downgrade(&gate));
-    gate
 }
 
 async fn bind_session_route(
@@ -547,11 +1034,12 @@ async fn bind_session_route(
     session_id: acp::schema::v1::SessionId,
     route: HelperRoute,
 ) -> usize {
-    let gate = session_lifecycle_gate(state, &session_id).await;
+    let gate =
+        session_lifecycle_gate_for_instance(state, &session_id, route.agent_instance_id).await;
     let _guard = gate.lock().await;
     let mut routes = state.session_to_helper.lock().await;
     let mut pending_usage = state.pending_usage.lock().await;
-    pending_usage.remove(&session_id);
+    pending_usage.remove_for_instance(&session_id, route.agent_instance_id);
     routes.insert(session_id, route);
     routes.len()
 }
@@ -561,20 +1049,26 @@ async fn swap_session_route(
     session_id: acp::schema::v1::SessionId,
     route: HelperRoute,
 ) -> Option<HelperRoute> {
-    let gate = session_lifecycle_gate(state, &session_id).await;
+    let gate =
+        session_lifecycle_gate_for_instance(state, &session_id, route.agent_instance_id).await;
     let _guard = gate.lock().await;
     let mut routes = state.session_to_helper.lock().await;
-    state.pending_usage.lock().await.remove(&session_id);
+    state
+        .pending_usage
+        .lock()
+        .await
+        .remove_for_instance(&session_id, route.agent_instance_id);
     routes.insert(session_id, route)
 }
 
 async fn rollback_swapped_session_route(
     state: &MasterStateInner,
     helper_id: HelperId,
+    agent_instance_id: AgentInstanceId,
     session_id: &acp::schema::v1::SessionId,
     previous: Option<HelperRoute>,
 ) -> SwappedSessionRouteRollback {
-    let gate = session_lifecycle_gate(state, session_id).await;
+    let gate = session_lifecycle_gate_for_instance(state, session_id, agent_instance_id).await;
     let _guard = gate.lock().await;
     let mut routes = state.session_to_helper.lock().await;
     rollback_swapped_session_route_locked(&mut routes, helper_id, session_id, previous)
@@ -624,23 +1118,23 @@ enum SwappedSessionRouteRollback {
 }
 
 fn rollback_swapped_session_route_locked(
-    routes: &mut HashMap<acp::schema::v1::SessionId, HelperRoute>,
+    routes: &mut LiveRouteTable,
     helper_id: HelperId,
     session_id: &acp::schema::v1::SessionId,
     previous: Option<HelperRoute>,
 ) -> SwappedSessionRouteRollback {
-    if !routes
-        .get(session_id)
-        .is_some_and(|route| route.helper_id == helper_id)
-    {
+    let current_agent_instance_id = routes
+        .get_for_helper(session_id, helper_id)
+        .map(|route| route.agent_instance_id);
+    let Some(current_agent_instance_id) = current_agent_instance_id else {
         return SwappedSessionRouteRollback::OwnershipChanged {
             current_agent_instance_id: routes.get(session_id).map(|route| route.agent_instance_id),
         };
-    }
+    };
     if let Some(previous) = previous {
         routes.insert(session_id.clone(), previous);
     } else {
-        routes.remove(session_id);
+        routes.remove_for_instance(session_id, current_agent_instance_id);
     }
     SwappedSessionRouteRollback::Restored
 }
@@ -687,6 +1181,173 @@ async fn close_and_retire_replaced_session(
     .await
 }
 
+fn session_identity_for_agent(
+    agent: &AgentCli,
+    session_id: &acp::schema::v1::SessionId,
+) -> crate::session_registry::SessionIdentity {
+    crate::session_registry::SessionIdentity {
+        session_id: session_id.clone(),
+        history_key: crate::session_registry::HistoryRowKey::new(
+            &agent.resolved_agent_id,
+            agent.source.session_location(),
+            session_id.to_string(),
+            None,
+        ),
+    }
+}
+
+async fn begin_interaction(
+    state: &MasterStateInner,
+    route: &LiveRouteKey,
+    token: String,
+) -> Option<InteractionLease> {
+    let agent = state
+        .agents
+        .lock()
+        .await
+        .values()
+        .filter_map(|agent| agent.get())
+        .find(|agent| agent.instance_id == route.agent_instance_id)
+        .cloned()?;
+    let identity = session_identity_for_agent(&agent, &route.session_id);
+    state.registry.lookup_identity(&identity).await?;
+    let lease = InteractionLease::begin(
+        Arc::clone(&state.interactions),
+        InteractionRouteKey {
+            identity: identity.clone(),
+            agent_instance_id: route.agent_instance_id,
+        },
+        token,
+    );
+    state
+        .registry
+        .bind_interaction_attention(&identity, lease.epoch())
+        .await;
+    Some(lease)
+}
+
+async fn finish_interaction(state: &MasterStateInner, lease: Option<InteractionLease>) {
+    let Some(lease) = lease else {
+        return;
+    };
+    let finished = lease.finish();
+    if finished.epoch_empty
+        && state
+            .registry
+            .finish_interaction_attention(&finished.identity, finished.epoch)
+            .await
+    {
+        broadcast_session_status_change(state, Some(finished.identity.session_id.0.as_ref())).await;
+    }
+}
+
+fn is_live_routed_registry_row(row: &crate::session_registry::SessionInfo) -> bool {
+    !matches!(
+        row.status,
+        Some(
+            crate::agent_sessions::AgentStatus::Historical
+                | crate::agent_sessions::AgentStatus::Ended
+        )
+    )
+}
+
+async fn remove_routed_registry_identity(
+    state: &MasterStateInner,
+    identity: &crate::session_registry::SessionIdentity,
+) -> bool {
+    let removed = state
+        .registry
+        .remove_identity_if(identity, &is_live_routed_registry_row)
+        .await;
+    if removed.is_none() {
+        tracing::warn!(
+            target: "master_retirement",
+            session_id = %identity.session_id,
+            history_key = ?identity.history_key,
+            "exact routed registry row was not present during retirement; notifying mirrors from route identity"
+        );
+    }
+    broadcast_ext_to_helpers(
+        state,
+        crate::session_registry::build_session_removed_notification(identity),
+    )
+    .await;
+    removed.is_some()
+}
+
+async fn live_route_survives_identity(
+    state: &MasterStateInner,
+    identity: &crate::session_registry::SessionIdentity,
+) -> bool {
+    let agent_instance_ids = {
+        let routes = state.session_to_helper.lock().await;
+        routes
+            .iter_qualified()
+            .filter(|(key, _)| key.session_id == identity.session_id)
+            .map(|(key, _)| key.agent_instance_id)
+            .collect::<Vec<_>>()
+    };
+    if agent_instance_ids.is_empty() {
+        return false;
+    }
+    let agents = state.agents.lock().await;
+    agent_instance_ids.into_iter().any(|instance_id| {
+        agents
+            .values()
+            .filter_map(|cell| cell.get())
+            .find(|agent| agent.instance_id == instance_id)
+            .is_some_and(|agent| {
+                session_identity_for_agent(agent, &identity.session_id) == *identity
+            })
+    })
+}
+
+async fn retire_exact_session_state_gate_held(
+    state: &MasterStateInner,
+    route_key: &LiveRouteKey,
+    identity: Option<&crate::session_registry::SessionIdentity>,
+) {
+    state
+        .pending_usage
+        .lock()
+        .await
+        .remove_for_instance(&route_key.session_id, route_key.agent_instance_id);
+    state
+        .session_mcp_capabilities
+        .remove_for_instance(&route_key.session_id, route_key.agent_instance_id)
+        .await;
+    let mut registry_retired = false;
+    if let Some(identity) = identity {
+        if live_route_survives_identity(state, identity).await {
+            tracing::info!(
+                target: "master_retirement",
+                session_id = %identity.session_id,
+                history_key = ?identity.history_key,
+                retired_agent_instance_id = %route_key.agent_instance_id,
+                "preserving shared registry identity because an equivalent live route survives"
+            );
+        } else {
+            remove_routed_registry_identity(state, identity).await;
+            registry_retired = true;
+        }
+    }
+    if registry_retired {
+        broadcast_ext_to_helpers(
+            state,
+            crate::session_registry::build_sessions_changed_notification(),
+        )
+        .await;
+    }
+    if !state
+        .session_to_helper
+        .lock()
+        .await
+        .contains_key(&route_key.session_id)
+    {
+        retire_unbound_session_state_gate_held(state, &route_key.session_id).await;
+    }
+}
+
 async fn close_and_retire_owned_session(
     state: &MasterStateInner,
     helper_id: HelperId,
@@ -695,15 +1356,16 @@ async fn close_and_retire_owned_session(
     deadline: tokio::time::Instant,
     retire_on_close_failure: bool,
 ) -> acp::Result<ReplacedSessionCleanup> {
-    let gate = session_lifecycle_gate(state, session_id).await;
+    let gate = session_lifecycle_gate_for_instance(state, session_id, agent.instance_id).await;
     let _guard = tokio::time::timeout_at(deadline, gate.lock())
         .await
         .map_err(|_| retirement_deadline_error(session_id, "lifecycle_gate"))?;
     {
         let routes = state.session_to_helper.lock().await;
-        if !routes.get(session_id).is_some_and(|route| {
-            route.helper_id == helper_id && route.agent_instance_id == agent.instance_id
-        }) {
+        if !routes
+            .get_for_instance(session_id, agent.instance_id)
+            .is_some_and(|route| route.helper_id == helper_id)
+        {
             return Ok(ReplacedSessionCleanup::NotOwned);
         }
     }
@@ -860,30 +1522,18 @@ async fn close_and_retire_owned_session(
 
     {
         let mut routes = state.session_to_helper.lock().await;
-        if !routes.get(session_id).is_some_and(|route| {
-            route.helper_id == helper_id && route.agent_instance_id == agent.instance_id
-        }) {
+        if !routes
+            .get_for_instance(session_id, agent.instance_id)
+            .is_some_and(|route| route.helper_id == helper_id)
+        {
             unreachable!("session route cannot change while its lifecycle gate is held");
         }
-        routes.remove(session_id);
+        routes.remove_for_instance(session_id, agent.instance_id);
     }
 
-    state.pending_usage.lock().await.remove(session_id);
-    state
-        .session_mcp_capabilities
-        .remove_session(session_id)
-        .await;
-    state.registry.remove(session_id).await;
-    broadcast_ext_to_helpers(
-        state,
-        crate::session_registry::build_session_removed_notification(session_id),
-    )
-    .await;
-    broadcast_ext_to_helpers(
-        state,
-        crate::session_registry::build_sessions_changed_notification(),
-    )
-    .await;
+    let route_key = LiveRouteKey::new(agent.instance_id, session_id.clone());
+    let identity = session_identity_for_agent(agent, session_id);
+    retire_exact_session_state_gate_held(state, &route_key, Some(&identity)).await;
     Ok(cleanup)
 }
 
@@ -914,23 +1564,45 @@ async fn retire_unbound_session_state(
 async fn retire_unbound_session_state_gate_held(
     state: &MasterStateInner,
     session_id: &acp::schema::v1::SessionId,
-) {
-    state.pending_usage.lock().await.remove(session_id);
+) -> bool {
+    if state
+        .session_to_helper
+        .lock()
+        .await
+        .contains_key(session_id)
+    {
+        tracing::warn!(
+            target: "master_retirement",
+            session_id = %session_id,
+            "skipping raw ownerless cleanup because a qualified live route remains"
+        );
+        return false;
+    }
+    state.pending_usage.lock().await.remove_all(session_id);
     state
         .session_mcp_capabilities
-        .remove_session(session_id)
+        .remove_all_sessions(session_id)
         .await;
-    state.registry.remove(session_id).await;
-    broadcast_ext_to_helpers(
-        state,
-        crate::session_registry::build_session_removed_notification(session_id),
-    )
-    .await;
-    broadcast_ext_to_helpers(
-        state,
-        crate::session_registry::build_sessions_changed_notification(),
-    )
-    .await;
+    let identities = state
+        .registry
+        .snapshot()
+        .await
+        .into_iter()
+        .filter(|row| row.session_id == *session_id && is_live_routed_registry_row(row))
+        .map(|row| crate::session_registry::SessionIdentity::from_info(&row))
+        .collect::<Vec<_>>();
+    let mut registry_changed = false;
+    for identity in identities {
+        registry_changed |= remove_routed_registry_identity(state, &identity).await;
+    }
+    if registry_changed {
+        broadcast_ext_to_helpers(
+            state,
+            crate::session_registry::build_sessions_changed_notification(),
+        )
+        .await;
+    }
+    true
 }
 
 async fn force_retire_owned_session_state(
@@ -940,25 +1612,44 @@ async fn force_retire_owned_session_state(
 ) -> ReplacedSessionCleanup {
     let gate = session_lifecycle_gate(state, session_id).await;
     let _guard = gate.lock().await;
-    let removed = {
+    let removed_route = {
         let mut routes = state.session_to_helper.lock().await;
-        if routes
-            .get(session_id)
-            .is_some_and(|route| route.helper_id == helper_id)
-        {
-            routes.remove(session_id);
-            true
-        } else {
-            false
-        }
+        let agent_instance_id = routes
+            .get_for_helper(session_id, helper_id)
+            .map(|route| route.agent_instance_id);
+        agent_instance_id
+            .and_then(|instance_id| routes.remove_for_instance(session_id, instance_id))
     };
-    if !removed {
+    let Some(removed_route) = removed_route else {
         return ReplacedSessionCleanup::NotOwned;
+    };
+    let agent = {
+        let agents = state.agents.lock().await;
+        agents
+            .values()
+            .filter_map(|cell| cell.get())
+            .find(|agent| agent.instance_id == removed_route.agent_instance_id)
+            .cloned()
+    };
+    let route_key = LiveRouteKey::new(removed_route.agent_instance_id, session_id.clone());
+    let identity = agent
+        .as_deref()
+        .map(|agent| session_identity_for_agent(agent, session_id));
+    retire_exact_session_state_gate_held(state, &route_key, identity.as_ref()).await;
+    if identity.is_none()
+        && state
+            .session_to_helper
+            .lock()
+            .await
+            .contains_key(session_id)
+    {
+        tracing::warn!(
+            target: "master_retirement",
+            session_id = %session_id,
+            agent_instance_id = %removed_route.agent_instance_id,
+            "retired an exact route without registry provenance; preserving colliding live registry rows"
+        );
     }
-    // Keep the SessionId gate across ownership validation, route removal,
-    // registry/MCP cleanup, and broadcasts. A rebound route cannot appear
-    // between the absence check and destructive cleanup.
-    retire_unbound_session_state_gate_held(state, session_id).await;
     ReplacedSessionCleanup::LogicalFallback
 }
 
@@ -1035,9 +1726,9 @@ async fn retire_tab_session(
         Some((owner_helper_id, Some(session_id))) => {
             let agent_instance_id = {
                 let routes = state.session_to_helper.lock().await;
-                routes.get(&session_id).and_then(|route| {
-                    (route.helper_id == owner_helper_id).then_some(route.agent_instance_id)
-                })
+                routes
+                    .get_for_helper(&session_id, owner_helper_id)
+                    .map(|route| route.agent_instance_id)
             };
             agent_instance_id
                 .map(|agent_instance_id| (owner_helper_id, session_id, agent_instance_id))
@@ -1045,10 +1736,11 @@ async fn retire_tab_session(
         Some((owner_helper_id, None)) => {
             let route = {
                 let routes = state.session_to_helper.lock().await;
-                routes.iter().find_map(|(session_id, route)| {
+                let found = routes.iter().find_map(|(session_id, route)| {
                     (route.helper_id == owner_helper_id)
                         .then_some((session_id.clone(), route.agent_instance_id))
-                })
+                });
+                found
             };
             route.map(|(session_id, agent_instance_id)| {
                 (owner_helper_id, session_id, agent_instance_id)
@@ -1116,6 +1808,10 @@ async fn retire_tab_session(
                 let agents = state.agents.lock().await;
                 agents.get(&agent_key).and_then(|cell| cell.get()).cloned()
             };
+            let orphan_agent_instance_id = agent.as_ref().map(|agent| agent.instance_id);
+            let orphan_identity = agent
+                .as_deref()
+                .map(|agent| session_identity_for_agent(agent, &orphan_session_id));
 
             let cleanup = if let Some(agent) = agent {
                 let cancel = tokio::time::timeout_at(
@@ -1233,30 +1929,22 @@ async fn retire_tab_session(
                 }
             }
             state.orphaned_tabs.lock().await.remove(&tab_id);
-            state.pending_usage.lock().await.remove(&orphan_session_id);
-            state
-                .session_mcp_capabilities
-                .remove_session(&orphan_session_id)
+            if let Some(agent_instance_id) = orphan_agent_instance_id {
+                retire_exact_session_state_gate_held(
+                    state,
+                    &LiveRouteKey::new(agent_instance_id, orphan_session_id.clone()),
+                    orphan_identity.as_ref(),
+                )
                 .await;
-            state.registry.remove(&orphan_session_id).await;
+            } else {
+                retire_unbound_session_state_gate_held(state, &orphan_session_id).await;
+            }
             state.helper_meta.lock().await.remove(&orphan_helper_id);
             state
                 .pending_session_helpers
                 .lock()
                 .await
                 .remove(&orphan_helper_id);
-            // Disconnect consumes the closing tombstone after its orphan
-            // publication phase has observed this physical retirement.
-            broadcast_ext_to_helpers(
-                state,
-                crate::session_registry::build_session_removed_notification(&orphan_session_id),
-            )
-            .await;
-            broadcast_ext_to_helpers(
-                state,
-                crate::session_registry::build_sessions_changed_notification(),
-            )
-            .await;
             tracing::info!(
                 target: "master",
                 tab_id,
@@ -1390,16 +2078,178 @@ fn agent_cmd_key_with_provider(
     source: &crate::agent_source::AgentSource,
     provider_binding: &ProviderBinding,
 ) -> AgentCmdKey {
-    let lifecycle =
-        if requested_model_is_explicit(command, agent_id) || provider_binding.is_model_scoped() {
-            "model:"
-        } else {
-            "warm:"
-        };
-    format!(
-        "{lifecycle}{:?}",
-        (source, agent_id, command, provider_binding.pool_key())
+    crate::agent_lifecycle::agent_key(
+        command,
+        agent_id,
+        source,
+        &provider_binding.pool_key(),
+        provider_binding.is_model_scoped(),
     )
+}
+
+fn agent_admission_key_with_provider(
+    command: &str,
+    agent_id: Option<&str>,
+    source: &crate::agent_source::AgentSource,
+    provider_binding: &ProviderBinding,
+) -> String {
+    crate::agent_lifecycle::agent_key(
+        command,
+        agent_id,
+        source,
+        &provider_binding.admission_binding_key(),
+        provider_binding.is_model_scoped(),
+    )
+}
+
+#[derive(Default)]
+struct CustomAcpCatalog {
+    known: bool,
+    epoch: u64,
+    bindings: HashMap<String, CustomAcpBinding>,
+    discovery_commands: HashMap<String, String>,
+    unknown_cancelled: tokio_util::sync::CancellationToken,
+    inventories: HashMap<String, HashSet<String>>,
+}
+
+struct CustomAcpBinding {
+    command: String,
+    epoch: u64,
+    cancelled: tokio_util::sync::CancellationToken,
+    needs_complete_inventory: bool,
+}
+
+impl CustomAcpCatalog {
+    fn permit(
+        &self,
+        agent: &AgentCli,
+        state: &MasterStateInner,
+    ) -> Option<(u64, tokio_util::sync::CancellationToken)> {
+        if !uses_custom_acp_catalog(agent)
+            || agent
+                .history_refresh
+                .retired
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return None;
+        }
+        if !self.known {
+            return (state
+                .default_agent_id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(&agent.resolved_agent_id))
+                && matches_history_command(agent, &state.default_agent_cmd))
+            .then(|| (0, self.unknown_cancelled.clone()));
+        }
+        let binding = self
+            .bindings
+            .get(&agent.resolved_agent_id.to_ascii_lowercase())?;
+        let matches = matches_history_command(agent, &binding.command);
+        matches.then(|| (binding.epoch, binding.cancelled.clone()))
+    }
+
+    fn commands(&self) -> HashMap<String, String> {
+        self.discovery_commands.clone()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.discovery_commands.is_empty()
+    }
+}
+
+fn matches_history_command(agent: &AgentCli, command: &str) -> bool {
+    agent.cmd_key == agent_cmd_key(command, Some(&agent.resolved_agent_id), &agent.source)
+        && agent
+            .history_refresh
+            .target
+            .get()
+            .is_none_or(|target| target.command == command)
+}
+
+fn uses_custom_acp_catalog(agent: &AgentCli) -> bool {
+    agent.resolved_agent_id.starts_with("custom:")
+        && agent.source == crate::agent_source::AgentSource::Host
+}
+
+#[derive(Default)]
+struct AgentHistoryRefresh {
+    gate: Arc<Mutex<HistoryRefreshState>>,
+    mutation_gate: Mutex<()>,
+    generation: std::sync::atomic::AtomicU64,
+    retired: std::sync::atomic::AtomicBool,
+    failure: Mutex<Option<HistoryRefreshFailure>>,
+    target: OnceLock<history::HistoryTarget>,
+    cancelled: tokio_util::sync::CancellationToken,
+    worker_started: std::sync::atomic::AtomicBool,
+    retry_requested: tokio::sync::Notify,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistoryRefreshFailure {
+    Timeout,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HistorySyncStatus {
+    status: crate::session_registry::HistoryLoadStatus,
+    error_kind: Option<crate::session_registry::HistoryErrorKind>,
+}
+
+impl From<crate::session_registry::HistoryLoadStatus> for HistorySyncStatus {
+    fn from(status: crate::session_registry::HistoryLoadStatus) -> Self {
+        Self {
+            status,
+            error_kind: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct HistoryRefreshState {
+    catalog_epoch: Option<u64>,
+    next_refresh_at: Option<tokio::time::Instant>,
+    failures: u32,
+    startup_exhausted: bool,
+    retry_epoch: u64,
+    last_count: Option<usize>,
+    query: history::HistoryQuery,
+    listing_started_at_ms: Option<u64>,
+    owner: Option<AgentInstanceId>,
+    cwd_baseline: Option<HashMap<crate::session_registry::SessionIdentity, u64>>,
+}
+
+impl HistoryRefreshState {
+    fn retry_paused_history(&mut self) -> bool {
+        if !self.query.retry_paused() {
+            return false;
+        }
+        self.failures = 0;
+        self.next_refresh_at = None;
+        true
+    }
+
+    fn observe_retry_epoch(&mut self, epoch: u64) {
+        if epoch > self.retry_epoch {
+            self.retry_epoch = epoch;
+            self.startup_exhausted = false;
+            self.failures = 0;
+            self.next_refresh_at = None;
+        }
+    }
+
+    fn record_failure(&mut self) -> std::time::Duration {
+        self.failures = self.failures.saturating_add(1).min(5);
+        std::time::Duration::from_secs((5u64 << (self.failures - 1)).min(60))
+    }
+
+    fn retry_due(&self) -> bool {
+        !self.startup_exhausted
+            && self
+                .next_refresh_at
+                .is_none_or(|at| at <= tokio::time::Instant::now())
+    }
 }
 
 /// One spawned agent CLI subprocess and everything a helper needs to
@@ -1421,23 +2271,7 @@ struct AgentCli {
     /// F2 view labels each row with its real CLI (Gemini vs Claude),
     /// not one process-wide value.
     cli_source: Option<crate::agent_sessions::CliSource>,
-    /// Short-TTL cache of THIS CLI's raw `session/list` response.
-    /// `Some(Some(sessions))` = the agent listed (possibly empty);
-    /// `Some(None)` = the last fetch failed / timed out / is unsupported —
-    /// negative-cached so a burst of hook/watcher events and the 5 s poll share
-    /// one round-trip and don't hammer a hung agent. Both the host-history
-    /// reconcile and the synthetic-title refresh derive from this one fetch.
-    ///
-    /// Per-agent (not per-master) because an agent enumerates only its OWN
-    /// sessions: a shared cache would serve one CLI's rows to another and, once
-    /// the user switches agents in Settings, permanently answer for the wrong
-    /// one. Dies with the `AgentCli` when the pool reaps it.
-    host_list_cache: Mutex<
-        Option<(
-            std::time::Instant,
-            Option<std::sync::Arc<[acp::schema::v1::SessionInfo]>>,
-        )>,
-    >,
+    history_refresh: AgentHistoryRefresh,
     /// Session ids THIS agent's `session/list` has returned at least once.
     ///
     /// Reconcile may only drop rows from this set. `cli_source` does not
@@ -1465,6 +2299,90 @@ struct AgentCli {
     /// eventual clean-probe result without leaking one agent/source catalog to
     /// unrelated helpers in the same master.
     bound_helpers: Mutex<HashSet<HelperId>>,
+}
+
+struct AgentAuthenticationBridge {
+    gate: Mutex<()>,
+    stderr: AgentStderrLog,
+}
+
+type AuthenticationResult = acp::Result<acp::schema::v1::AuthenticateResponse>;
+type PrivateAuthSubscriber = mpsc::UnboundedSender<acp::schema::v1::ExtNotification>;
+
+async fn auth_subscriber_closed(subscriber: &Option<PrivateAuthSubscriber>) {
+    if let Some(subscriber) = subscriber {
+        subscriber.closed().await;
+    } else {
+        futures::future::pending::<()>().await;
+    }
+}
+
+async fn forward_shared_authentication(
+    bridge: Arc<AgentAuthenticationBridge>,
+    attempt_id: Option<uuid::Uuid>,
+    subscriber: Option<PrivateAuthSubscriber>,
+    request: impl Future<Output = AuthenticationResult>,
+    mut response: tokio::sync::oneshot::Sender<AuthenticationResult>,
+) {
+    let result = tokio::time::timeout(AUTH_TIMEOUT, async {
+        let _guard = tokio::select! {
+            biased;
+            _ = auth_subscriber_closed(&subscriber) =>
+                return Err(acp::Error::internal_error().data("authentication helper disconnected")),
+            _ = response.closed() =>
+                return Err(acp::Error::internal_error().data("authentication request cancelled")),
+            guard = bridge.gate.lock() => guard,
+        };
+        let (mut progress_guard, mut progress) = if attempt_id.is_some() {
+            let (guard, receiver) = bridge.stderr.subscribe_auth_browser();
+            (Some(guard), Some(receiver))
+        } else {
+            (None, None)
+        };
+        tokio::pin!(request);
+        let mut sent_browser = false;
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut request => return result,
+                _ = auth_subscriber_closed(&subscriber) => {
+                    drop(progress_guard.take());
+                    drop(progress.take());
+                    // Standard ACP has no authenticate cancellation. Keep the
+                    // same process serialized until its reply or the deadline,
+                    // but immediately retire the disconnected owner's progress.
+                    return request.await;
+                }
+                _ = response.closed() => {
+                    drop(progress_guard.take());
+                    drop(progress.take());
+                    return request.await;
+                }
+                Some(url) = async {
+                    match &mut progress {
+                        Some(receiver) => receiver.recv().await,
+                        None => futures::future::pending().await,
+                    }
+                }, if !sent_browser && progress.is_some() => {
+                    if let (Some(attempt_id), Some(subscriber)) = (attempt_id, &subscriber) {
+                        let notification = browser_notification(attempt_id, &url)?;
+                        if subscriber.send(notification).is_err() {
+                            drop(progress_guard.take());
+                            drop(progress.take());
+                            return request.await;
+                        }
+                        sent_browser = true;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(acp::Error::internal_error().data("authentication timed out after 300 seconds"))
+    });
+    // The requesting pipe may already have gone away.
+    let _ = response.send(result);
 }
 
 fn update_model_switch_channel_from_load(
@@ -1686,9 +2604,42 @@ pub(crate) struct HelperRecoveryMeta {
 #[derive(Clone)]
 struct MasterClient {
     state: Arc<MasterStateInner>,
+    agent_instance_id: Option<AgentInstanceId>,
 }
 
 impl MasterClient {
+    fn route_entry_from_table<'a>(
+        &self,
+        routes: &'a LiveRouteTable,
+        sid: &acp::schema::v1::SessionId,
+    ) -> Option<(LiveRouteKey, &'a HelperRoute)> {
+        match self.agent_instance_id {
+            Some(instance_id) => {
+                let key = LiveRouteKey::new(instance_id, sid.clone());
+                routes.routes.get(&key).map(|route| (key, route))
+            }
+            None => {
+                let mut matches = routes
+                    .iter_qualified()
+                    .filter(|(key, _)| &key.session_id == sid)
+                    .map(|(key, route)| (key.clone(), route));
+                let route = matches.next()?;
+                matches.next().is_none().then_some(route)
+            }
+        }
+    }
+
+    fn route_from_table<'a>(
+        &self,
+        routes: &'a LiveRouteTable,
+        session_id: &acp::schema::v1::SessionId,
+    ) -> Option<&'a HelperRoute> {
+        match self.agent_instance_id {
+            Some(instance_id) => routes.get_for_instance(session_id, instance_id),
+            None => routes.get(session_id),
+        }
+    }
+
     /// Look up the helper owning `sid` and clone the forwarder + id.
     ///
     /// Returns `Err(internal_error)` if either (a) no helper is bound
@@ -1701,21 +2652,38 @@ impl MasterClient {
         sid: &acp::schema::v1::SessionId,
         op: &'static str,
     ) -> acp::Result<(HelperId, conn::AgentLink)> {
+        self.route_for_with_key(sid, op)
+            .await
+            .map(|(_, helper_id, forwarder)| (helper_id, forwarder))
+    }
+
+    async fn route_for_with_key(
+        &self,
+        sid: &acp::schema::v1::SessionId,
+        op: &'static str,
+    ) -> acp::Result<(LiveRouteKey, HelperId, conn::AgentLink)> {
         let entry = {
             let map = self.state.session_to_helper.lock().await;
-            map.get(sid).cloned()
+            self.route_entry_from_table(&map, sid)
+                .map(|(key, route)| (key, route.clone()))
         };
         match entry {
-            Some(HelperRoute {
-                helper_id,
-                forwarder: Some(forwarder),
-                ..
-            }) => Ok((helper_id, forwarder)),
-            Some(HelperRoute {
-                forwarder: None,
-                helper_id,
-                ..
-            }) => {
+            Some((
+                route_key,
+                HelperRoute {
+                    helper_id,
+                    forwarder: Some(forwarder),
+                    ..
+                },
+            )) => Ok((route_key, helper_id, forwarder)),
+            Some((
+                _,
+                HelperRoute {
+                    forwarder: None,
+                    helper_id,
+                    ..
+                },
+            )) => {
                 tracing::error!(
                     target: "master",
                     op = op,
@@ -1763,26 +2731,29 @@ impl MasterClient {
         mut args: acp::schema::v1::RequestPermissionRequest,
     ) -> acp::Result<acp::schema::v1::RequestPermissionResponse> {
         let sid = args.session_id.clone();
+        let interaction_token = format!("permission:{}", args.tool_call.tool_call_id);
         // The shared agent CLI can ask permission for an orphan session
         // (its owning tab closed mid-turn). With no helper to ask, answer
         // `Cancelled` — a well-formed "user dismissed it" the agent handles
         // by aborting the tool call. Never return an error to the shared CLI
         // here: a hard failure can make it drop the whole connection and take
         // every other tab down with it.
-        let (helper_id, forwarder) = match self.route_for(&sid, "request_permission").await {
-            Ok(route) => route,
-            Err(_) => {
-                tracing::info!(
-                    target: "master",
-                    op = "request_permission",
-                    session_id = ?sid,
-                    "orphan session permission request answered with Cancelled"
-                );
-                return Ok(acp::schema::v1::RequestPermissionResponse::new(
-                    acp::schema::v1::RequestPermissionOutcome::Cancelled,
-                ));
-            }
-        };
+        let (route_key, helper_id, forwarder) =
+            match self.route_for_with_key(&sid, "request_permission").await {
+                Ok(route) => route,
+                Err(_) => {
+                    tracing::info!(
+                        target: "master",
+                        op = "request_permission",
+                        session_id = ?sid,
+                        "orphan session permission request answered with Cancelled"
+                    );
+                    return Ok(acp::schema::v1::RequestPermissionResponse::new(
+                        acp::schema::v1::RequestPermissionOutcome::Cancelled,
+                    ));
+                }
+            };
+        let interaction = begin_interaction(&self.state, &route_key, interaction_token).await;
         tracing::info!(
             target: "master",
             step = "agent→helper",
@@ -1791,10 +2762,17 @@ impl MasterClient {
             session_id = ?sid,
             "forwarding permission request to helper"
         );
-        self.state
-            .session_mcp_capabilities
-            .stamp_server_identity(&sid, &mut args.meta)
-            .await;
+        if let Some(agent_instance_id) = self.agent_instance_id {
+            self.state
+                .session_mcp_capabilities
+                .stamp_server_identity_for_instance(&sid, agent_instance_id, &mut args.meta)
+                .await;
+        } else {
+            self.state
+                .session_mcp_capabilities
+                .stamp_server_identity(&sid, &mut args.meta)
+                .await;
+        }
         let resp = forwarder.request_permission(args).await;
         if let Err(ref e) = resp {
             tracing::warn!(
@@ -1806,6 +2784,7 @@ impl MasterClient {
                 "helper returned error for permission request"
             );
         }
+        finish_interaction(&self.state, interaction).await;
         resp
     }
 
@@ -1823,10 +2802,17 @@ impl MasterClient {
             acp::schema::v1::SessionUpdate::ToolCall(_)
                 | acp::schema::v1::SessionUpdate::ToolCallUpdate(_)
         ) {
-            self.state
-                .session_mcp_capabilities
-                .stamp_server_identity(&sid, &mut args.meta)
-                .await;
+            if let Some(agent_instance_id) = self.agent_instance_id {
+                self.state
+                    .session_mcp_capabilities
+                    .stamp_server_identity_for_instance(&sid, agent_instance_id, &mut args.meta)
+                    .await;
+            } else {
+                self.state
+                    .session_mcp_capabilities
+                    .stamp_server_identity(&sid, &mut args.meta)
+                    .await;
+            }
         }
         // Snapshot the sender, the per-route drop counter, AND the
         // owning helper_id under one map lock. `helper_id` is the
@@ -1845,21 +2831,24 @@ impl MasterClient {
         // would silently break notification delivery for B.
         let route = {
             let map = self.state.session_to_helper.lock().await;
-            map.get(&sid).map(|r| {
+            self.route_from_table(&map, &sid).map(|r| {
                 (
                     r.helper_id,
+                    r.agent_instance_id,
                     r.notif_tx.clone(),
                     Arc::clone(&r.consecutive_drops),
                 )
             })
         };
         match route {
-            Some((snap_helper_id, tx, drops)) => {
+            Some((snap_helper_id, snap_agent_instance_id, tx, drops)) => {
                 use std::sync::atomic::Ordering;
                 if kind == "usage_update" {
                     let mut args = args;
                     let mut pending = self.state.pending_usage.lock().await;
-                    if let Some((pending_owner, pending_notification)) = pending.get(&sid) {
+                    if let Some((pending_owner, pending_notification)) =
+                        pending.get_for_instance(&sid, snap_agent_instance_id)
+                    {
                         if *pending_owner == snap_helper_id {
                             if let (
                                 acp::schema::v1::SessionUpdate::UsageUpdate(previous),
@@ -1872,7 +2861,11 @@ impl MasterClient {
                             }
                         }
                     }
-                    pending.insert(sid.clone(), (snap_helper_id, args));
+                    pending.insert_for_instance(
+                        sid.clone(),
+                        snap_agent_instance_id,
+                        (snap_helper_id, args),
+                    );
                     drop(pending);
                     self.state
                         .usage_generation
@@ -1947,15 +2940,29 @@ impl MasterClient {
                         // even for the same helper, between our snapshot and now —
                         // clobbering that new entry would silently
                         // break notification delivery for the new route.
-                        let gate = session_lifecycle_gate(&self.state, &sid).await;
+                        let gate = match self.agent_instance_id {
+                            Some(instance_id) => {
+                                session_lifecycle_gate_for_instance(&self.state, &sid, instance_id)
+                                    .await
+                            }
+                            None => session_lifecycle_gate(&self.state, &sid).await,
+                        };
                         let _guard = gate.lock().await;
                         let mut map = self.state.session_to_helper.lock().await;
-                        match map.get(&sid) {
+                        let current = match self.agent_instance_id {
+                            Some(instance_id) => map.get_for_instance(&sid, instance_id),
+                            None => map.get(&sid),
+                        };
+                        match current {
                             Some(current)
                                 if current.helper_id == snap_helper_id
                                     && current.notif_tx.same_channel(&tx) =>
                             {
-                                map.remove(&sid);
+                                if let Some(instance_id) = self.agent_instance_id {
+                                    map.remove_for_instance(&sid, instance_id);
+                                } else {
+                                    map.remove(&sid);
+                                }
                                 tracing::warn!(
                                     target: "master",
                                     session_id = ?sid,
@@ -2476,18 +3483,12 @@ impl HelperHandler {
         let started = std::time::Instant::now();
         let agent = self.resolved_agent("new_session")?;
         let result = tokio::time::timeout(timeout, agent.conn.new_session(args)).await;
-        let session_id = result
-            .as_ref()
-            .ok()
-            .and_then(|inner| inner.as_ref().ok())
-            .map(|resp| resp.session_id.to_string());
         let (failure_kind, acp_error_code) = match &result {
             Ok(Ok(_)) => ("", 0),
             Ok(Err(e)) => ("AcpError", e.code.into()),
             Err(_) => ("Timeout", 0),
         };
         crate::telemetry::log_acp_new_session_complete(
-            session_id.as_deref(),
             started.elapsed().as_secs_f64() * 1000.0,
             matches!(result, Ok(Ok(_))),
             "MasterForward",
@@ -2555,7 +3556,8 @@ impl HelperHandler {
         previous_used_same_agent: bool,
         timeout: std::time::Duration,
     ) -> SwappedSessionRouteRollback {
-        let gate = session_lifecycle_gate(&self.state, session_id).await;
+        let gate =
+            session_lifecycle_gate_for_instance(&self.state, session_id, agent.instance_id).await;
         let _guard = gate.lock().await;
         let rollback = {
             let mut routes = self.state.session_to_helper.lock().await;
@@ -2699,6 +3701,62 @@ impl HelperHandler {
         // otherwise falls back to the trusted `--agent` default. See
         // `resolve_agent_selection` for the full policy.
         let wta_meta = crate::session_registry::extract_wta_meta(&mut args.meta);
+        let requested_control = match wta_meta.control_client.as_deref() {
+            Some("sidebar-history-v1") => true,
+            Some(_) => {
+                return Err(acp::Error::invalid_params().data(serde_json::json!({
+                    "message": "unsupported WTA control client"
+                })));
+            }
+            None => false,
+        };
+        if requested_control && wta_meta.startup_intent.is_some() {
+            return Err(acp::Error::invalid_request()
+                .data("history control clients cannot request agent startup"));
+        }
+        if wta_meta
+            .startup_intent
+            .as_deref()
+            .is_some_and(|intent| intent != "retry")
+        {
+            return Err(acp::Error::invalid_params().data("unsupported startup intent"));
+        }
+        {
+            let mut roles = self.state.helper_roles.lock().await;
+            match (roles.get(&self.helper_id).copied(), requested_control) {
+                (Some(HelperRole::SidebarHistoryControl), true) => {}
+                (Some(HelperRole::SidebarHistoryControl), false)
+                | (Some(HelperRole::Agent), true) => {
+                    return Err(acp::Error::invalid_request().data(serde_json::json!({
+                        "message": "helper role cannot change after initialize"
+                    })));
+                }
+                (Some(HelperRole::Agent), false) => {}
+                (None, true) => {
+                    roles.insert(self.helper_id, HelperRole::SidebarHistoryControl);
+                }
+                (None, false) => {
+                    roles.insert(self.helper_id, HelperRole::Agent);
+                }
+            }
+        }
+        if requested_control {
+            tracing::debug!(
+                target: "master",
+                helper_id = ?self.helper_id,
+                control_client = "sidebar-history-v1",
+                "initialized master-local control client without binding an agent"
+            );
+            return Ok(
+                acp::schema::v1::InitializeResponse::new(args.protocol_version).agent_info(
+                    acp::schema::v1::Implementation::new(
+                        "wta-master-control",
+                        env!("CARGO_PKG_VERSION"),
+                    )
+                    .title("Windows Terminal Agent control service"),
+                ),
+            );
+        }
         let supplied_cloud_models: Vec<crate::app::AcpModelInfo> = wta_meta
             .cloud_models
             .as_deref()
@@ -2729,7 +3787,7 @@ impl HelperHandler {
             wta_meta.agent_source.as_deref(),
             wta_meta.wsl_distro.as_deref(),
             self.helper_id,
-        );
+        )?;
         tracing::info!(
             target: "master",
             step = "helper→agent",
@@ -2775,6 +3833,21 @@ impl HelperHandler {
             helper_initialize_error(HelperInitializeFailure::ProviderResolution, &error)
         })?;
 
+        if wta_meta.startup_intent.as_deref() == Some("retry") {
+            let key = agent_admission_key_with_provider(
+                &agent_cmd,
+                agent_id.as_deref(),
+                &agent_source,
+                &provider_binding,
+            );
+            self.state
+                .startup_registry
+                .retry(&key)
+                .await
+                .map_err(|error| {
+                    helper_initialize_error(HelperInitializeFailure::AgentStartup, &error)
+                })?;
+        }
         let agent = self
             .get_or_initialize_agent(|| {
                 get_or_spawn_agent(
@@ -2842,8 +3915,44 @@ impl HelperHandler {
 
     async fn authenticate(
         &self,
-        args: acp::schema::v1::AuthenticateRequest,
+        mut args: acp::schema::v1::AuthenticateRequest,
     ) -> acp::Result<acp::schema::v1::AuthenticateResponse> {
+        let agent = self.resolved_agent("authenticate")?;
+        if !agent
+            .cached_init_resp
+            .auth_methods
+            .iter()
+            .any(|method| method.id() == &args.method_id)
+        {
+            return Err(
+                acp::Error::invalid_params().data("authentication method was not advertised")
+            );
+        }
+        let attempt_id = take_auth_attempt_id(&mut args)?;
+        let subscriber = self
+            .state
+            .helper_ext_subscribers
+            .lock()
+            .await
+            .get(&self.helper_id)
+            .cloned();
+        if attempt_id.is_some() && subscriber.is_none() {
+            return Err(acp::Error::internal_error().data("authentication helper disconnected"));
+        }
+        let bridge = {
+            let mut bridges = self.state.agent_authentication.lock().await;
+            Arc::clone(bridges.entry(agent.instance_id).or_insert_with(|| {
+                Arc::new(AgentAuthenticationBridge {
+                    gate: Mutex::new(()),
+                    stderr: AgentStderrLog::new("agent"),
+                })
+            }))
+        };
+        let browser_attempt =
+            (matches!(agent.resolved_agent_id.as_str(), "antigravity" | "gemini")
+                || agent.resolved_agent_id.starts_with("custom:"))
+            .then_some(attempt_id)
+            .flatten();
         tracing::info!(
             target: "master",
             step = "helper→agent",
@@ -2851,10 +3960,20 @@ impl HelperHandler {
             helper_id = ?self.helper_id,
             "forwarding authenticate"
         );
-        self.resolved_agent("authenticate")?
-            .conn
-            .authenticate(args)
-            .await
+        let (response, result) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_local(forward_shared_authentication(
+            bridge,
+            browser_attempt,
+            subscriber,
+            async move {
+                authentication_result_for_helper(
+                    agent.conn.authenticate(args).await,
+                    attempt_id.is_some(),
+                )
+            },
+            response,
+        ));
+        result.await.map_err(|_| acp::Error::internal_error())?
     }
 
     async fn close_session(
@@ -3121,6 +4240,7 @@ impl HelperHandler {
         // can't deadlock against `drop_sessions_for_helper`.
         let mut info =
             crate::session_registry::SessionInfo::new(resp.session_id.clone(), cwd_for_registry);
+        info.provider_id = Some(agent.resolved_agent_id.clone());
         info.pane_session_id = wta_meta.pane_session_id;
         // Stamp the row as a Live agent-pane session. Without this, the
         // row lands in master's registry with status=cli_source=origin=None,
@@ -3339,6 +4459,7 @@ impl HelperHandler {
                     rollback_swapped_session_route(
                         &self.state,
                         self.helper_id,
+                        agent.instance_id,
                         &session_id,
                         previous_target_route,
                     )
@@ -3539,6 +4660,7 @@ impl HelperHandler {
                         rollback_swapped_session_route(
                             &self.state,
                             self.helper_id,
+                            agent.instance_id,
                             &session_id,
                             previous_target_route,
                         )
@@ -3614,6 +4736,7 @@ impl HelperHandler {
         // and orphan-re-bind paths.
         let mut info =
             crate::session_registry::SessionInfo::new(session_id.clone(), cwd_for_registry);
+        info.provider_id = Some(agent.resolved_agent_id.clone());
         info.pane_session_id = wta_meta.pane_session_id;
         info.status = Some(crate::agent_sessions::AgentStatus::Idle);
         info.cli_source = agent.cli_source.clone();
@@ -3771,7 +4894,7 @@ impl HelperHandler {
         // No torn-state window because the registry holds a
         // tokio::sync::Mutex<HashMap<...>> internally; each
         // upsert/remove/snapshot is one full hashmap op.
-        let snapshot = self.state.registry.snapshot().await;
+        let snapshot = self.state.registry.effective_snapshot().await;
         tracing::info!(
             target: "master",
             op = "list_sessions",
@@ -3889,14 +5012,45 @@ impl HelperHandler {
             helper_id = ?self.helper_id,
             "routing ext_method"
         );
-        match crate::session_registry::parse_ext_request(args) {
+        let request = crate::session_registry::parse_ext_request(args);
+        let is_control = self
+            .state
+            .helper_roles
+            .lock()
+            .await
+            .get(&self.helper_id)
+            .copied()
+            == Some(HelperRole::SidebarHistoryControl);
+        if is_control
+            && !matches!(
+                &request,
+                Req::SessionsList(_)
+                    | Req::SessionActivate(_)
+                    | Req::SessionActivationStatus(_)
+                    | Req::Malformed { .. }
+            )
+        {
+            tracing::warn!(
+                target: "master",
+                helper_id = ?self.helper_id,
+                "rejected non-control extension request from unbound client"
+            );
+            return Err(acp::Error::invalid_request().data(serde_json::json!({
+                "message": "control client may only list, activate, or query session activations"
+            })));
+        }
+        match request {
             Req::FocusSession(p) => handle_focus_session(&self.state, &p).await,
             Req::SessionsList(p) => {
                 // Not `resolved_agent`: `wta sessions list` reaches this method
                 // without binding an agent, and that is a valid read-only
                 // caller — not a protocol violation worth erroring on.
                 let agent = self.agent.get().cloned();
-                handle_sessions_list(&self.state, agent.as_deref(), &p).await
+                handle_sessions_list(&self.state, agent.as_ref(), &p).await
+            }
+            Req::SessionActivate(p) => handle_session_activate(&self.state, &p).await,
+            Req::SessionActivationStatus(p) => {
+                handle_session_activation_status(&self.state, &p).await
             }
             Req::SessionHook(ev) => handle_session_hook(&self.state, ev, false).await,
             Req::SessionBornBound(ev, wsl_distro) => {
@@ -3907,6 +5061,9 @@ impl HelperHandler {
             }
             Req::SessionFocus(p) => handle_session_focus(&self.state, &p).await,
             Req::CloseTabSession(p) => handle_close_tab_session(&self.state, &p, false).await,
+            Req::SourcePaneSessionByPane(p) => {
+                handle_source_pane_session_by_pane(&self.state, &p).await
+            }
             Req::ForwardToAgent(raw) => {
                 self.resolved_agent("ext_method")?
                     .conn
@@ -3939,12 +5096,6 @@ pub async fn run_master_mode(config: MasterConfig, pipe_name: String) -> Result<
         agent_cmd = %config.agent,
         "=== wta-master starting ==="
     );
-
-    if config.agent.is_empty() {
-        return Err(anyhow!(
-            "wta-master requires --agent <cmd>; nothing to multiplex onto"
-        ));
-    }
 
     if config.session_management_enabled {
         // Reconciliation is fire-and-forget so slow third-party plugin
@@ -4004,81 +5155,6 @@ pub async fn run_master_mode(config: MasterConfig, pipe_name: String) -> Result<
         tracing::error!(target: "master", error = ?err, "wta-master exiting with error");
     }
     result
-}
-
-struct MasterPipeDiscoveryGuard {
-    path: Option<PathBuf>,
-    pipe_name: String,
-}
-
-impl MasterPipeDiscoveryGuard {
-    fn write(pipe_name: &str) -> Self {
-        let path = crate::runtime_paths::master_pipe_file_path();
-        if let Some(path) = &path {
-            if let Some(parent) = path.parent() {
-                if let Err(err) = std::fs::create_dir_all(parent) {
-                    tracing::warn!(
-                        target: "master",
-                        discovery_file = MASTER_PIPE_DISCOVERY_FILE,
-                        pipe_name = %pipe_name,
-                        error = %err,
-                        "failed to create master pipe discovery directory"
-                    );
-                    return Self {
-                        path: None,
-                        pipe_name: pipe_name.to_string(),
-                    };
-                }
-            }
-            match std::fs::write(path, pipe_name) {
-                Ok(()) => tracing::info!(
-                    target: "master",
-                    discovery_file = MASTER_PIPE_DISCOVERY_FILE,
-                    pipe_name = %pipe_name,
-                    "master pipe discovery file written"
-                ),
-                Err(err) => {
-                    tracing::warn!(
-                        target: "master",
-                        discovery_file = MASTER_PIPE_DISCOVERY_FILE,
-                        pipe_name = %pipe_name,
-                        error = %err,
-                        "failed to write master pipe discovery file"
-                    );
-                    return Self {
-                        path: None,
-                        pipe_name: pipe_name.to_string(),
-                    };
-                }
-            }
-        }
-        Self {
-            path,
-            pipe_name: pipe_name.to_string(),
-        }
-    }
-}
-
-impl Drop for MasterPipeDiscoveryGuard {
-    fn drop(&mut self) {
-        let Some(path) = &self.path else {
-            return;
-        };
-        let should_remove = std::fs::read_to_string(path)
-            .map(|current| current.trim() == self.pipe_name)
-            .unwrap_or(false);
-        if should_remove {
-            if let Err(err) = std::fs::remove_file(path) {
-                tracing::warn!(
-                    target: "master",
-                    discovery_file = MASTER_PIPE_DISCOVERY_FILE,
-                    pipe_name = %self.pipe_name,
-                    error = %err,
-                    "failed to remove master pipe discovery file"
-                );
-            }
-        }
-    }
 }
 
 /// Owns a self-relative security descriptor (built from an SDDL string)
@@ -4244,6 +5320,7 @@ fn create_master_pipe_instance(
 }
 
 async fn run_master_loop(config: MasterConfig, pipe_name: String) -> Result<()> {
+    let shutdown = shutdown::ShutdownSignal::from_environment()?;
     // Best-effort wtcli/COM channel for intellterm.wta/focus_session AND
     // the WT connection_state -> PaneClosed bridge: master demotes F2 rows
     // to Ended on pane-close even when no helper publishes a `PaneClosed`
@@ -4289,10 +5366,10 @@ async fn run_master_loop(config: MasterConfig, pipe_name: String) -> Result<()> 
         .clone()
         .map(|channel| channel as Arc<dyn crate::shell::wt_channel::WtChannel>);
 
-    // Agent CLIs are spawned LAZILY by `get_or_spawn_agent` the first time
-    // a helper declares an agent in its `initialize` handshake — the master
-    // no longer owns a single eager agent CLI. `config.agent` / `config.agent_id`
-    // become the fallback default for helpers that don't declare one.
+    // Installed native host agents are warmed after the pipe is ready.
+    // Other selections are spawned by `get_or_spawn_agent` on helper demand.
+    // `config.agent` / `config.agent_id` remain the fallback for helpers
+    // that don't declare an agent.
     // Host-supplied allowlist (GPO-filtered) of agent ids a helper may
     // select. An *absent* flag means "no allowlist; accept any known id"
     // (`None`); a *present* flag is honored fail-closed even when it filters
@@ -4315,20 +5392,42 @@ async fn run_master_loop(config: MasterConfig, pipe_name: String) -> Result<()> 
             .local_addr()
             .context("read master session MCP HTTP endpoint")?
     );
+    let native_observation_receiver_generation = match std::env::var("WTA_MASTER_GENERATION") {
+        Ok(value) => Some(parse_native_observation_receiver_generation(&value)?),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => return Err(error).context("read WTA_MASTER_GENERATION"),
+    };
     let inner = Arc::new(MasterStateInner {
-        session_lifecycle_gates: Mutex::new(HashMap::new()),
-        session_to_helper: Mutex::new(HashMap::new()),
+        startup_registry: crate::agent_lifecycle::StartupRegistry::runtime(),
+        native_observation_receiver_generation,
+        native_observation_listener_ready: std::sync::atomic::AtomicBool::new(false),
+        session_lifecycle_gates: Mutex::new(SessionLifecycleGateTable::default()),
+        pending_sidebar_resumes: std::sync::Mutex::new(HashMap::new()),
+        session_to_helper: Mutex::new(LiveRouteTable::default()),
         session_mcp_endpoints: session_mcp::Endpoints::new(session_mcp_endpoint),
         session_mcp_capabilities: session_mcp::CapabilityRegistry::default(),
-        pending_usage: Mutex::new(HashMap::new()),
+        interactions: Arc::new(std::sync::Mutex::new(InteractionLedger::default())),
+        pending_usage: Mutex::new(PendingUsageTable::default()),
         usage_generation: watch::channel(0u64).0,
         registry: crate::session_registry::InMemoryRegistry::shared(),
+        session_activation_receipts: Mutex::new(HashMap::new()),
         helper_ext_subscribers: Mutex::new(HashMap::new()),
+        agent_authentication: Mutex::new(HashMap::new()),
         wt,
         agents: Mutex::new(HashMap::new()),
+        history_refresh: Arc::new(Mutex::new(())),
+        history_discovery_state: std::sync::atomic::AtomicU8::new(0),
+        history_discovery_errors: Mutex::new(HashMap::new()),
+        history_discovery_retries: Mutex::new(HashMap::new()),
+        history_queries: Mutex::new(HashMap::new()),
+        history_status: watch::channel(crate::session_registry::HistoryLoadStatus::Loading.into())
+            .0,
+        history_status_gate: Mutex::new(()),
+        helper_roles: Mutex::new(HashMap::new()),
         custom_model_generations: Mutex::new(HashMap::new()),
         default_agent_cmd: config.agent.clone(),
         default_agent_id: config.agent_id.clone(),
+        custom_agent_commands: Mutex::new(CustomAcpCatalog::default()),
         allowed_agent_ids,
         helper_meta: Mutex::new(HashMap::new()),
         tab_ownership_gate: Mutex::new(()),
@@ -4441,14 +5540,12 @@ async fn run_master_loop(config: MasterConfig, pipe_name: String) -> Result<()> 
         });
     }
 
-    // Open the named pipe and accept helper connections. Agent CLIs are
-    // spawned lazily per-helper (see `get_or_spawn_agent`), and an
-    // individual agent CLI dying is handled per-CLI by its reaper
+    // Open the named pipe before warming host agents, so startup discovery
+    // cannot delay helper connections. An individual agent CLI dying is handled by its reaper
     // (`spawn_one_agent`) — it removes that agent from the pool but the
     // master stays alive so sibling tabs on OTHER agents keep working.
-    // Only a fatal pipe error returns from this loop. SharedWta on the
-    // C++ side still owns the master's process lifetime (job object +
-    // pane refcount).
+    // Host shutdown or a fatal pipe error returns from this loop. SharedWta on the
+    // C++ side owns the process-scoped service lifetime and job object.
     // Tighten the pipe ACL (defense in depth — see
     // `build_pipe_security_attributes`). Held for the whole accept loop so
     // every follow-up instance inherits the same attributes; `None` means
@@ -4468,18 +5565,34 @@ async fn run_master_loop(config: MasterConfig, pipe_name: String) -> Result<()> 
         secured = pipe_security.is_some(),
         "named pipe listening; awaiting helper connections"
     );
-    let _pipe_discovery_guard = MasterPipeDiscoveryGuard::write(&pipe_name);
+    tracing::info!(target: "master_history", "starting host agent discovery at master startup");
+    request_host_history_refresh(&inner);
+    start_history_refresh_loop(&inner);
 
     let mut next_helper_id: u64 = 1;
     // Cheap monotonic counter for tracking concurrent helper count.
     // Both connect and disconnect log it, so a single grep on
     // "live_helpers=" reconstructs the timeline.
     let live_helpers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let shutdown_requested = async {
+        match &shutdown {
+            Some(signal) => signal.requested().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(shutdown_requested);
     loop {
-        server
-            .connect()
-            .await
-            .with_context(|| format!("named pipe connect on '{pipe_name}'"))?;
+        tokio::select! {
+            biased;
+            _ = &mut shutdown_requested => {
+                drop(server);
+                shutdown_master(&inner).await;
+                return Ok(());
+            }
+            connected = server.connect() => {
+                connected.with_context(|| format!("named pipe connect on '{pipe_name}'"))?;
+            }
+        }
 
         let helper_id = HelperId(next_helper_id);
         next_helper_id = next_helper_id.wrapping_add(1);
@@ -4521,6 +5634,51 @@ async fn run_master_loop(config: MasterConfig, pipe_name: String) -> Result<()> 
                 ),
             }
         });
+    }
+}
+
+async fn shutdown_master(state: &Arc<MasterStateInner>) {
+    const CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+    tracing::info!(target: "master", "Terminal requested master service shutdown");
+    let agents: Vec<_> = state
+        .agents
+        .lock()
+        .await
+        .values()
+        .filter_map(|cell| cell.get().cloned())
+        .collect();
+    let sessions: Vec<_> = state
+        .session_to_helper
+        .lock()
+        .await
+        .iter()
+        .filter_map(|(id, route)| {
+            agents
+                .iter()
+                .find(|agent| agent.instance_id == route.agent_instance_id)
+                .map(|agent| (id.clone(), route.helper_id, Arc::clone(agent)))
+        })
+        .collect();
+    let cleanup = async {
+        futures::future::join_all(sessions.iter().map(|(id, helper, agent)| async move {
+            if let Err(error) =
+                close_and_retire_replaced_session(state, *helper, agent, id, CLEANUP_TIMEOUT).await
+            {
+                tracing::warn!(target: "master", %error, "session cleanup failed during service shutdown");
+            }
+        }))
+        .await;
+        futures::future::join_all(agents.iter().map(|agent| retire_agent_history(agent))).await;
+    };
+    if tokio::time::timeout(CLEANUP_TIMEOUT, cleanup)
+        .await
+        .is_err()
+    {
+        tracing::warn!(target: "master", "service cleanup deadline reached; closing owned transports");
+    }
+    for agent in agents {
+        agent.history_refresh.cancelled.cancel();
+        agent.conn.shutdown();
     }
 }
 
@@ -4579,7 +5737,7 @@ enum HelperInitializeFailure {
 
 fn helper_initialize_error(
     failure: HelperInitializeFailure,
-    _internal_error: &anyhow::Error,
+    internal_error: &anyhow::Error,
 ) -> acp::Error {
     let detail = match failure {
         HelperInitializeFailure::ProviderResolution => {
@@ -4589,7 +5747,19 @@ fn helper_initialize_error(
             "Unable to start the selected AI agent. Verify the agent installation and model provider settings, then try again."
         }
     };
-    acp::Error::internal_error().data(serde_json::json!(detail))
+    let data = match failure {
+        HelperInitializeFailure::ProviderResolution => serde_json::json!(detail),
+        HelperInitializeFailure::AgentStartup => serde_json::json!({
+            "message": detail,
+            "startup": crate::agent_lifecycle::StartupFailure::from_error(
+                internal_error,
+                0,
+                None,
+                false,
+            )
+        }),
+    };
+    acp::Error::new(-32603, detail).data(data)
 }
 
 /// Decide which agent command the master will spawn for a helper, given
@@ -4614,6 +5784,7 @@ fn helper_initialize_error(
 /// *unknown* id (not in [`agent_registry::KNOWN_AGENTS`] — e.g. a
 /// `custom:` agent, which the global default already covers), or an id
 /// the host's GPO allowlist excludes.
+/// Malformed explicit WSL source metadata is rejected before any fallback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExplicitAgentSelection {
     ImplicitDefault,
@@ -4637,7 +5808,18 @@ fn resolve_agent_selection(
     requested_source: Option<&str>,
     requested_wsl_distro: Option<&str>,
     helper_id: HelperId,
-) -> ResolvedAgentSelection {
+) -> acp::Result<ResolvedAgentSelection> {
+    let source =
+        crate::agent_source::AgentSource::from_wire(requested_source, requested_wsl_distro)
+            .map_err(|error| {
+                tracing::warn!(
+                    target: "master",
+                    helper_id = ?helper_id,
+                    %error,
+                    "rejecting invalid helper execution source"
+                );
+                acp::Error::invalid_params().data(error.to_string())
+            })?;
     let requested = requested_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -4657,15 +5839,14 @@ fn resolve_agent_selection(
             let model = requested_model.map(str::trim).filter(|s| !s.is_empty());
             let launch_model =
                 model.filter(|_| !crate::agent_registry::supports_live_model_switch(id));
-            let cmd = crate::agent_registry::build_acp_command(id, launch_model);
-            let source =
-                crate::agent_source::AgentSource::from_wire(requested_source, requested_wsl_distro);
-            return ResolvedAgentSelection {
+            let cmd =
+                crate::agent_registry::build_acp_command_for_source(id, launch_model, &source);
+            return Ok(ResolvedAgentSelection {
                 command: cmd,
                 agent_id: Some(id.to_string()),
                 source,
                 explicit_selection: ExplicitAgentSelection::Accepted,
-            };
+            });
         }
 
         // A real selection we refused — surface why, then fall back.
@@ -4680,7 +5861,7 @@ fn resolve_agent_selection(
         );
     }
 
-    ResolvedAgentSelection {
+    Ok(ResolvedAgentSelection {
         command: default_cmd.to_string(),
         agent_id: default_id.map(str::to_string),
         source: crate::agent_source::AgentSource::Host,
@@ -4689,7 +5870,7 @@ fn resolve_agent_selection(
         } else {
             ExplicitAgentSelection::ImplicitDefault
         },
-    }
+    })
 }
 
 async fn resolve_provider_binding(
@@ -4775,20 +5956,6 @@ fn update_custom_model_generation(
         }
     };
     Ok(generation)
-}
-
-fn requested_model_is_explicit(agent_cmd: &str, agent_id: Option<&str>) -> bool {
-    let resolved_agent_id =
-        agent_id.unwrap_or_else(|| crate::agent_registry::resolve_agent_id_from_cmd(agent_cmd));
-    if !crate::agent_registry::is_known_id(resolved_agent_id)
-        || crate::agent_registry::supports_live_model_switch(resolved_agent_id)
-    {
-        return false;
-    }
-    let profile = crate::agent_registry::lookup_profile_by_id(resolved_agent_id);
-    let tokens = crate::coordinator::split_windows_commandline(agent_cmd);
-    let args: Vec<&str> = tokens.iter().skip(1).map(String::as_str).collect();
-    crate::agent_registry::extract_model_from_args(&args, profile).is_some()
 }
 
 /// Get the agent CLI for `agent_cmd`, spawning + initializing it on
@@ -4899,9 +6066,23 @@ async fn remove_agent_cell_if_current(
     }
 }
 
+#[cfg(test)]
 async fn acquire_agent_from_pool<F, Fut>(
-    state: &MasterStateInner,
+    state: &Arc<MasterStateInner>,
     key: &AgentCmdKey,
+    initialize: F,
+) -> Result<Arc<AgentCli>>
+where
+    F: FnMut(AgentCell) -> Fut,
+    Fut: Future<Output = Result<Arc<AgentCli>>>,
+{
+    acquire_agent_from_pool_with_admission(state, key, key, initialize).await
+}
+
+async fn acquire_agent_from_pool_with_admission<F, Fut>(
+    state: &Arc<MasterStateInner>,
+    key: &AgentCmdKey,
+    admission_key: &str,
     mut initialize: F,
 ) -> Result<Arc<AgentCli>>
 where
@@ -4935,7 +6116,21 @@ where
                 }
 
                 let mut retirement = AgentInitializationRetirement::new(state, Arc::clone(&cell));
-                match initialize(Arc::clone(&cell)).await {
+                let mut startup = state.startup_registry.lock(admission_key).await?;
+                if !agent_cell_is_current(state, key, &cell).await {
+                    return Err(anyhow!(RetiredAgentCell));
+                }
+                let result = match startup.begin() {
+                    Ok(()) => match initialize(Arc::clone(&cell)).await {
+                        Ok(agent) => {
+                            startup.succeeded();
+                            Ok(agent)
+                        }
+                        Err(error) => Err(startup.failed(error)),
+                    },
+                    Err(error) => Err(error),
+                };
+                match result {
                     Ok(agent) => {
                         retirement.disarm();
                         Ok(agent)
@@ -4950,13 +6145,25 @@ where
             .await;
 
         match initialized {
-            Ok(agent) if agent_cell_is_current(state, key, &cell).await => {
-                return Ok(Arc::clone(agent));
-            }
             Ok(agent) => {
+                {
+                    let agents = state.agents.lock().await;
+                    if !agent_cell_is_retired(state, &cell)
+                        && agents
+                            .get(key)
+                            .is_some_and(|current| Arc::ptr_eq(current, &cell))
+                    {
+                        // OnceCell has published the agent, so every subsequent
+                        // reaper can retire it. Start history while pool ownership
+                        // is still confirmed, including for warmed/switched agents.
+                        start_agent_history_worker(state, agent);
+                        return Ok(Arc::clone(agent));
+                    }
+                }
                 // The process initialized after its generation was retired.
                 // Do not leave an untracked provider running outside the pool.
                 agent.conn.shutdown();
+                retire_agent_history(agent).await;
             }
             Err(error) if error.is::<RetiredAgentCell>() => {}
             Err(error) => return Err(error),
@@ -4973,8 +6180,10 @@ async fn get_or_spawn_agent(
     supplied_cloud_models: Vec<crate::app::AcpModelInfo>,
 ) -> Result<Arc<AgentCli>> {
     let key = agent_cmd_key_with_provider(agent_cmd, agent_id, source, &provider_binding);
+    let admission_key =
+        agent_admission_key_with_provider(agent_cmd, agent_id, source, &provider_binding);
     let initialization_key = key.clone();
-    acquire_agent_from_pool(state, &key, move |cell| {
+    let agent = acquire_agent_from_pool_with_admission(state, &key, &admission_key, move |cell| {
         let key = initialization_key.clone();
         let provider_binding = provider_binding.clone();
         let supplied_cloud_models = supplied_cloud_models.clone();
@@ -4992,7 +6201,10 @@ async fn get_or_spawn_agent(
             .await
         }
     })
-    .await
+    .await?;
+    state.history_discovery_errors.lock().await.remove(&key);
+    state.history_discovery_retries.lock().await.remove(&key);
+    Ok(agent)
 }
 
 /// Spawn one agent CLI subprocess, wire master as its ACP client, run
@@ -5044,6 +6256,111 @@ fn format_startup_stderr(lines: &[String]) -> String {
     out
 }
 
+async fn initialize_agent(
+    connection: &conn::ClientLink,
+) -> std::result::Result<
+    acp::Result<acp::schema::v1::InitializeResponse>,
+    tokio::time::error::Elapsed,
+> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(AGENT_INITIALIZE_TIMEOUT_SECS),
+        connection.initialize(
+            acp::schema::v1::InitializeRequest::new(acp::schema::ProtocolVersion::V1)
+                .client_capabilities(acp::schema::v1::ClientCapabilities::new().terminal(true))
+                .client_info(
+                    acp::schema::v1::Implementation::new("wta-master", env!("CARGO_PKG_VERSION"))
+                        .title("Windows Terminal Agent (master)"),
+                ),
+        ),
+    )
+    .await
+}
+
+async fn wait_for_agent_exit(
+    state: &MasterStateInner,
+    key: &AgentCmdKey,
+    admission_key: &str,
+    child: &mut crate::protocol::acp::process::AgentProcess,
+) -> Result<std::process::ExitStatus> {
+    // Lease only retirement, not a healthy process's lifetime. Cleanup must
+    // still reclaim our owned process if the admission lease is unavailable.
+    let exited = child.wait_for_exit_or_stop().await;
+    let startup = state.startup_registry.lock(admission_key).await;
+    let status = match exited {
+        Ok(_) => child.wait().await,
+        Err(error) => {
+            let cleanup = child.terminate().await;
+            Err(cleanup.err().unwrap_or(error))
+        }
+    };
+    match startup {
+        Ok(startup) => match status {
+            Ok(status) => Ok(status),
+            Err(error) => {
+                let failure = startup.failed(
+                    error
+                        .context("ACP runtime cleanup failed")
+                        .context(crate::agent_lifecycle::StartupPhase::Cleanup),
+                );
+                tracing::error!(target: "master", agent = %key, %failure,
+                    "replacement blocked after unconfirmed ACP cleanup");
+                Err(failure)
+            }
+        },
+        Err(error) => {
+            tracing::error!(target: "master", agent = %key, %error,
+                "failed to acquire runtime cleanup admission");
+            Err(status.err().unwrap_or(error))
+        }
+    }
+}
+
+struct AgentColdStartTelemetry<'a> {
+    agent_id: &'a str,
+    source: &'static str,
+    started: std::time::Instant,
+}
+
+impl AgentColdStartTelemetry<'_> {
+    fn complete(&self, failure: Option<ColdStartFailureKind>) {
+        crate::telemetry::log_agent_cold_start_complete(
+            self.agent_id,
+            self.source,
+            self.started.elapsed().as_secs_f64() * 1000.0,
+            failure,
+        );
+    }
+
+    async fn failed<T>(
+        &self,
+        failure: ColdStartFailureKind,
+        cleanup: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let result = cleanup.await;
+        self.complete(Some(if result.is_err() {
+            ColdStartFailureKind::CleanupFailed
+        } else {
+            failure
+        }));
+        result
+    }
+
+    async fn take_stdout(
+        &self,
+        child: &mut crate::protocol::acp::process::AgentProcess,
+    ) -> Result<tokio::io::BufReader<tokio::process::ChildStdout>> {
+        match child.take_stdout().await {
+            Ok(stdout) => Ok(stdout),
+            Err(error) => {
+                let cleanup = self
+                    .failed(ColdStartFailureKind::TransportFailed, child.terminate())
+                    .await;
+                Err(cleanup.err().unwrap_or(error))
+            }
+        }
+    }
+}
+
 async fn spawn_one_agent(
     state: &Arc<MasterStateInner>,
     cell: &AgentCell,
@@ -5063,8 +6380,29 @@ async fn spawn_one_agent(
         crate::agent_source::AgentSource::Host => "Host",
         crate::agent_source::AgentSource::Wsl { .. } => "Wsl",
     };
+    let cold_start = AgentColdStartTelemetry {
+        agent_id: &resolved_agent_id,
+        source: source_kind,
+        started: cold_start_started,
+    };
     let telemetry_model_source =
         provider_binding.telemetry_model_source(&resolved_agent_id, source);
+    let prepared =
+        match crate::agent_lifecycle::providers::prepare(agent_cmd, agent_id, source).await {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                cold_start.complete(Some(ColdStartFailureKind::DependencyInstallFailed));
+                return Err(error).context(crate::agent_lifecycle::StartupPhase::Preparation);
+            }
+        };
+    let startup_error = |error: anyhow::Error, phase| {
+        let error = error.context(phase);
+        if prepared.outcome == crate::agent_lifecycle::providers::PreparationOutcome::Ready {
+            error.context(crate::agent_lifecycle::DependencyPrepared)
+        } else {
+            error
+        }
+    };
     let mut spawn_result = match spawn_agent_process_for_source_with_provider(
         agent_cmd,
         None,
@@ -5075,14 +6413,11 @@ async fn spawn_one_agent(
     ) {
         Ok(result) => result,
         Err(error) => {
-            crate::telemetry::log_agent_cold_start_complete(
-                &resolved_agent_id,
-                source_kind,
-                cold_start_started.elapsed().as_secs_f64() * 1000.0,
-                false,
-                "SpawnFailed",
-            );
-            return Err(error).with_context(|| format!("failed to spawn agent CLI: {agent_cmd}"));
+            cold_start.complete(Some(ColdStartFailureKind::SpawnFailed));
+            return Err(startup_error(
+                error,
+                crate::agent_lifecycle::StartupPhase::Spawn,
+            ));
         }
     };
     tracing::info!(
@@ -5093,18 +6428,14 @@ async fn spawn_one_agent(
         "agent CLI spawned"
     );
 
-    let stdin = spawn_result
-        .child
-        .stdin
-        .take()
-        .ok_or_else(|| anyhow!("agent CLI child has no stdin"))?;
-    let stdout = spawn_result
-        .child
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow!("agent CLI child has no stdout"))?;
-    let is_npx = spawn_result.is_npx;
-
+    let stdin = match spawn_result.child.stdin.take() {
+        Some(stdin) => stdin,
+        None => {
+            cold_start.complete(Some(ColdStartFailureKind::TransportFailed));
+            return Err(anyhow!("agent CLI child has no stdin"));
+        }
+    };
+    let process_stop = spawn_result.child.stop_token();
     // Routine stderr stays at debug because it may contain prompt / file
     // content. Pre-initialize stderr is buffered and promoted to warning only
     // if startup fails, so release logs retain package-manager diagnostics.
@@ -5114,9 +6445,11 @@ async fn spawn_one_agent(
         .stderr
         .take()
         .map(|stderr| stderr_log.drain(stderr));
+    let stdout = cold_start.take_stdout(&mut spawn_result.child).await?;
 
     let client = MasterClient {
         state: Arc::clone(state),
+        agent_instance_id: Some(instance_id),
     };
     let builder = acp::Client
         .builder()
@@ -5214,32 +6547,25 @@ async fn spawn_one_agent(
         conn::byte_streams(stdin.compat_write(), stdout.compat()),
     );
 
-    // I/O-loop driver + reaper. This task drives the ACP connection's
-    // I/O, so it MUST run before `initialize` (below) — initialize can't
-    // make progress otherwise. When the loop ends (clean shutdown, pipe
-    // error, or because we killed the child on an init failure) master can
-    // no longer talk to this CLI, so the agent is dropped from the pool.
-    // On the init-failure path that removes the empty `OnceCell` entry so
-    // the next helper retries cleanly instead of reusing a dead slot.
+    // Drive I/O before initialize, but leave retirement to confirmed process
+    // cleanup. Removing the slot here could race its still-live descendants.
     {
-        let state = Arc::clone(state);
-        let cell = Arc::clone(cell);
         let key = key.clone();
         tokio::task::spawn_local(async move {
             match handle_io.await {
                 Ok(()) => tracing::info!(
                     target: "master",
                     agent = %key,
-                    "agent CLI ACP I/O loop ended cleanly — removing from pool"
+                    "agent CLI ACP I/O loop ended cleanly — stopping its process"
                 ),
                 Err(e) => tracing::error!(
                     target: "master",
                     agent = %key,
                     error = %e,
-                    "agent CLI ACP I/O loop ended with error — removing from pool"
+                    "agent CLI ACP I/O loop ended with error — stopping its process"
                 ),
             }
-            reap_agent(&state, &key, &cell, instance_id).await;
+            process_stop.cancel();
         });
     }
 
@@ -5251,21 +6577,10 @@ async fn spawn_one_agent(
     // I/O task, and (via the empty `OnceCell`) triggered repeated respawns.
     let mut child = spawn_result.child;
 
-    // Initialize this CLI. npx adapter cold starts can be slow, so keep
+    // Initialize this CLI. Native and npx cold starts can be slow, so keep
     // the same generous timeout the single-agent master used.
-    let init_timeout_secs = if is_npx { 60 } else { 15 };
-    let init_outcome = tokio::time::timeout(
-        std::time::Duration::from_secs(init_timeout_secs),
-        conn.initialize(
-            acp::schema::v1::InitializeRequest::new(acp::schema::ProtocolVersion::V1)
-                .client_capabilities(acp::schema::v1::ClientCapabilities::new().terminal(true))
-                .client_info(
-                    acp::schema::v1::Implementation::new("wta-master", env!("CARGO_PKG_VERSION"))
-                        .title("Windows Terminal Agent (master)"),
-                ),
-        ),
-    )
-    .await;
+    let init_timeout_secs = AGENT_INITIALIZE_TIMEOUT_SECS;
+    let init_outcome = initialize_agent(&conn).await;
 
     let mut init_resp = match init_outcome {
         Ok(Ok(resp)) => {
@@ -5276,47 +6591,42 @@ async fn spawn_one_agent(
             // Kill the child so its stdio closes → the I/O task above ends
             // → `reap_agent` clears the pool slot. `kill_on_drop` is a
             // backstop when `child` drops at return.
-            let stderr = stderr_log
-                .finish_failed_startup(&mut child, stderr_task)
-                .await;
-            crate::telemetry::log_agent_cold_start_complete(
-                &resolved_agent_id,
-                source_kind,
-                cold_start_started.elapsed().as_secs_f64() * 1000.0,
-                false,
-                "InitializeFailed",
-            );
-            return Err(anyhow!(
-                "ACP initialize failed for {}: {e}{}",
+            let stderr = cold_start
+                .failed(
+                    ColdStartFailureKind::InitializeFailed,
+                    stderr_log.finish_failed_startup(&mut child, stderr_task),
+                )
+                .await?;
+            let error = anyhow::Error::new(e).context(format!(
+                "ACP initialize failed for {}{}",
                 describe_agent_target(agent_cmd, source),
                 format_startup_stderr(&stderr)
+            ));
+            let error = crate::agent_lifecycle::StartupDetails::attach(error, &stderr);
+            return Err(startup_error(
+                error,
+                crate::agent_lifecycle::StartupPhase::Initialize,
             ));
         }
         Err(_) => {
-            let stderr = stderr_log
-                .finish_failed_startup(&mut child, stderr_task)
-                .await;
-            crate::telemetry::log_agent_cold_start_complete(
-                &resolved_agent_id,
-                source_kind,
-                cold_start_started.elapsed().as_secs_f64() * 1000.0,
-                false,
-                "Timeout",
-            );
-            return Err(anyhow!(
+            let stderr = cold_start
+                .failed(
+                    ColdStartFailureKind::Timeout,
+                    stderr_log.finish_failed_startup(&mut child, stderr_task),
+                )
+                .await?;
+            let error = anyhow!(
                 "ACP initialize timed out after {init_timeout_secs}s — agent CLI {} did not respond{}",
                 describe_agent_target(agent_cmd, source),
                 format_startup_stderr(&stderr)
+            ).context(crate::agent_lifecycle::StartupReason::TimedOut);
+            return Err(startup_error(
+                crate::agent_lifecycle::StartupDetails::attach(error, &stderr),
+                crate::agent_lifecycle::StartupPhase::Initialize,
             ));
         }
     };
-    crate::telemetry::log_agent_cold_start_complete(
-        &resolved_agent_id,
-        source_kind,
-        cold_start_started.elapsed().as_secs_f64() * 1000.0,
-        true,
-        "",
-    );
+    cold_start.complete(None);
 
     // Init succeeded — install the child reaper now (takes ownership of
     // `child`). A later CLI exit drops just this agent from the pool so
@@ -5325,8 +6635,10 @@ async fn spawn_one_agent(
         let state = Arc::clone(state);
         let cell = Arc::clone(cell);
         let key = key.clone();
+        let admission_key =
+            agent_admission_key_with_provider(agent_cmd, agent_id, source, provider_binding);
         tokio::task::spawn_local(async move {
-            let status = child.wait().await;
+            let status = wait_for_agent_exit(&state, &key, &admission_key, &mut child).await;
             tracing::error!(
                 target: "master",
                 agent = %key,
@@ -5364,6 +6676,13 @@ async fn spawn_one_agent(
         provider_binding,
         supplied_cloud_models,
     );
+    let history_gate = state
+        .history_queries
+        .lock()
+        .await
+        .entry(key.clone())
+        .or_default()
+        .clone();
     let agent = Arc::new(AgentCli {
         instance_id,
         resolved_agent_id: resolved_agent_id.clone(),
@@ -5374,30 +6693,29 @@ async fn spawn_one_agent(
         cmd_key: key.clone(),
         cloud_catalog: Mutex::new(cloud_catalog),
         bound_helpers: Mutex::new(HashSet::new()),
-        host_list_cache: Mutex::new(None),
+        history_refresh: AgentHistoryRefresh {
+            gate: history_gate,
+            ..Default::default()
+        },
         listed_ever: Mutex::new(HashSet::new()),
     });
-
-    // Seed THIS CLI's history. Every agent entering the pool seeds, not just
-    // the first: master outlives a Settings agent switch (the helper
-    // reconnects and the pool spawns the new CLI without a master restart), so
-    // gating this on "first agent wins" left the registry holding only the
-    // launch agent's rows. The session view filters by the helper's current
-    // CLI, so every switched-to agent then rendered an empty list until the
-    // user restarted Terminal.
-    {
-        let state = Arc::clone(state);
-        let agent = Arc::clone(&agent);
-        tokio::task::spawn_local(async move {
-            let count = seed_host_and_broadcast(&state, &agent).await;
-            tracing::info!(
-                target: "master_history",
-                cli = ?agent.cli_source,
-                count,
-                "agent ACP history seed complete"
-            );
-        });
-    }
+    agent
+        .history_refresh
+        .target
+        .set(history::HistoryTarget {
+            command: agent_cmd.to_string(),
+            agent_id: resolved_agent_id.clone(),
+            source: source.clone(),
+            provider: provider_binding.clone(),
+        })
+        .map_err(|_| anyhow!("history target already configured"))?;
+    state.agent_authentication.lock().await.insert(
+        instance_id,
+        Arc::new(AgentAuthenticationBridge {
+            gate: Mutex::new(()),
+            stderr: stderr_log,
+        }),
+    );
 
     if start_clean_probe {
         let command = agent_cmd.to_string();
@@ -5423,6 +6741,19 @@ async fn reap_agent(
     cell: &AgentCell,
     instance_id: AgentInstanceId,
 ) {
+    // Record retirement before any await, even when initialize has not yet
+    // published into the cell. Admission rechecks this marker under the pool
+    // lock; an empty-cell reaper therefore cannot lose its generation.
+    if cell
+        .get()
+        .is_none_or(|agent| agent.instance_id == instance_id)
+    {
+        retire_agent_cell(state, cell);
+    }
+    state.agent_authentication.lock().await.remove(&instance_id);
+    if let Some(agent) = cell.get().filter(|agent| agent.instance_id == instance_id) {
+        retire_agent_history(agent).await;
+    }
     #[cfg(test)]
     let cleanup_pause = state.reap_agent_orphan_cleanup_pause.lock().await.clone();
     let removed = {
@@ -5465,6 +6796,26 @@ async fn reap_agent(
         capabilities_removed,
         "dead agent reaped; replacement pool entry preserved when present"
     );
+}
+
+async fn retire_agent_history(agent: &AgentCli) {
+    // Retirement and registry publication share a boundary, without holding
+    // the pool lock or waiting for an ACP network request.
+    let mutation = agent.history_refresh.mutation_gate.lock().await;
+    let first_retirement = !agent
+        .history_refresh
+        .retired
+        .swap(true, std::sync::atomic::Ordering::AcqRel);
+    agent.history_refresh.cancelled.cancel();
+    drop(mutation);
+    if first_retirement {
+        let mut refresh = agent.history_refresh.gate.lock().await;
+        if refresh.owner == Some(agent.instance_id) {
+            if let Err(error) = refresh.query.stop().await {
+                tracing::error!(target: "master_history", %error, "retired history process cleanup failed; replacement remains gated");
+            }
+        }
+    }
 }
 
 /// Per-helper-connection task. Wraps the named pipe in an
@@ -5655,13 +7006,10 @@ async fn serve_helper(
                 }
                 let pending = {
                     let mut pending = state.pending_usage.lock().await;
-                    let session_ids = pending
-                        .iter()
-                        .filter_map(|(session_id, (owner, _))| (*owner == helper_id).then(|| session_id.clone()))
-                        .collect::<Vec<_>>();
-                    session_ids
+                    pending
+                        .take_for_helper(helper_id)
                         .into_iter()
-                        .filter_map(|session_id| pending.remove(&session_id).map(|(_, notification)| notification))
+                        .map(|(_, notification)| notification)
                         .collect::<Vec<_>>()
                 };
                 for notification in pending {
@@ -5703,6 +7051,9 @@ async fn serve_helper(
         }
     };
 
+    // Close the private subscriber before any potentially slow session cleanup.
+    // This retires auth progress even while the provider's RPC remains pending.
+    drop(ext_rx);
     // Unregister BEFORE dropping sessions: prevents a race where
     // `drop_sessions_for_helper` would broadcast `session_removed`
     // to ourselves (harmless but pointless, and our `ext_rx` is
@@ -5711,6 +7062,7 @@ async fn serve_helper(
         let mut subs = state.helper_ext_subscribers.lock().await;
         subs.remove(&helper_id);
     }
+    state.helper_roles.lock().await.remove(&helper_id);
     if let Some(agent) = handler.agent.get() {
         agent.bound_helpers.lock().await.remove(&helper_id);
     }
@@ -5930,21 +7282,24 @@ async fn drop_sessions_for_helper(
 ) -> Vec<acp::schema::v1::SessionId> {
     let candidates = {
         let map = state.session_to_helper.lock().await;
-        map.iter()
-            .filter_map(|(sid, route)| (route.helper_id == helper_id).then(|| sid.clone()))
+        map.iter_qualified()
+            .filter_map(|(key, route)| {
+                (route.helper_id == helper_id)
+                    .then(|| (key.session_id.clone(), key.agent_instance_id))
+            })
             .collect::<Vec<_>>()
     };
     let mut victims = Vec::with_capacity(candidates.len());
-    for session_id in candidates {
-        let gate = session_lifecycle_gate(state, &session_id).await;
+    for (session_id, agent_instance_id) in candidates {
+        let gate = session_lifecycle_gate_for_instance(state, &session_id, agent_instance_id).await;
         let _guard = gate.lock().await;
         let removed = {
             let mut map = state.session_to_helper.lock().await;
             if map
-                .get(&session_id)
+                .get_for_instance(&session_id, agent_instance_id)
                 .is_some_and(|route| route.helper_id == helper_id)
             {
-                map.remove(&session_id);
+                map.remove_for_instance(&session_id, agent_instance_id);
                 true
             } else {
                 false
@@ -5953,28 +7308,19 @@ async fn drop_sessions_for_helper(
         if !removed {
             continue;
         }
-        state.pending_usage.lock().await.remove(&session_id);
-        state
-            .session_mcp_capabilities
-            .remove_session(&session_id)
-            .await;
-        state.registry.remove(&session_id).await;
-        // Broadcast removal so every still-attached helper drops the
-        // row from its mirror. The disconnecting helper itself has
-        // (almost always) already been removed from
-        // `helper_ext_subscribers` by `serve_helper`'s cleanup path
-        // before this is called, so the broadcast only reaches the
-        // peers it should reach.
-        broadcast_ext_to_helpers(
-            state,
-            crate::session_registry::build_session_removed_notification(&session_id),
-        )
-        .await;
-        broadcast_ext_to_helpers(
-            state,
-            crate::session_registry::build_sessions_changed_notification(),
-        )
-        .await;
+        let agent = {
+            let agents = state.agents.lock().await;
+            agents
+                .values()
+                .filter_map(|cell| cell.get())
+                .find(|agent| agent.instance_id == agent_instance_id)
+                .cloned()
+        };
+        let route_key = LiveRouteKey::new(agent_instance_id, session_id.clone());
+        let identity = agent
+            .as_deref()
+            .map(|agent| session_identity_for_agent(agent, &session_id));
+        retire_exact_session_state_gate_held(state, &route_key, identity.as_ref()).await;
         victims.push(session_id);
     }
     victims
@@ -5992,6 +7338,16 @@ pub(crate) async fn broadcast_ext_to_helpers(
     state: &MasterStateInner,
     notification: acp::schema::v1::ExtNotification,
 ) {
+    broadcast_ext_to_helpers_impl(state, notification, true).await;
+}
+
+async fn broadcast_ext_to_helpers_impl(
+    state: &MasterStateInner,
+    notification: acp::schema::v1::ExtNotification,
+    notify_terminal: bool,
+) {
+    let notify_terminal = notify_terminal
+        && &*notification.method == crate::session_registry::INTELLTERM_METHOD_SESSIONS_CHANGED;
     let mut subs = state.helper_ext_subscribers.lock().await;
     let mut dead: Vec<HelperId> = Vec::new();
     for (helper_id, tx) in subs.iter() {
@@ -6009,17 +7365,73 @@ pub(crate) async fn broadcast_ext_to_helpers(
     for helper_id in dead {
         subs.remove(&helper_id);
     }
+    drop(subs);
+    if notify_terminal {
+        crate::wt_protocol_events::send(crate::wt_protocol_events::session_registry_changed_event());
+    }
 }
 
-/// Cached raw host `session/list`. `Some(sessions)` = the agent listed (possibly
-/// empty); `None` = unsupported (Gemini / non-ACP custom), not connected yet, or
-/// the call failed / timed out. Callers MUST treat `None` as "unknown", never as
-/// "no sessions" — the reconcile skips it so a transient error can't wipe the
-/// view. 2s TTL so the 5s poll, the title refresh, and a burst of hook events
-/// share one round-trip.
+/// Only activity events leave registry membership and pane ownership unchanged.
+/// Binding changes need a snapshot: a delta cannot remove Terminal's old pane entry.
+fn session_event_is_activity_only(event: &crate::agent_sessions::SessionEvent) -> bool {
+    use crate::agent_sessions::SessionEvent;
+    matches!(
+        event,
+        SessionEvent::QualifiedHook { .. }
+            | SessionEvent::ToolStarting { .. }
+            | SessionEvent::ToolCompleted { .. }
+            | SessionEvent::ToolReturned { .. }
+            | SessionEvent::Notification { .. }
+            | SessionEvent::InteractionNotification { .. }
+            | SessionEvent::WorkingDirectoryChanged { .. }
+    )
+}
+
+/// Helpers still refetch. A known, bound activity row can use a complete status
+/// delta; structural changes and unbound rows require generic invalidation.
+async fn broadcast_session_status_change(state: &MasterStateInner, session_id: Option<&str>) {
+    let delta_published = if let Some(session_id) = session_id {
+        publish_session_status_delta(state, session_id).await
+    } else {
+        false
+    };
+    broadcast_ext_to_helpers_impl(
+        state,
+        crate::session_registry::build_sessions_changed_notification(),
+        !delta_published,
+    )
+    .await;
+}
+
+async fn publish_session_status_delta(state: &MasterStateInner, session_id: &str) -> bool {
+    let sid = acp::schema::v1::SessionId::new(session_id.to_string());
+    let Some(row) = state.registry.lookup_effective(&sid).await else {
+        return false;
+    };
+    let Some(status) = row.status.as_ref() else {
+        return false;
+    };
+    if row.pane_session_id.as_deref().is_none_or(str::is_empty) {
+        return false;
+    }
+    crate::wt_protocol_events::send(crate::wt_protocol_events::session_status_changed_event(
+        session_id,
+        row.pane_session_id.as_deref(),
+        row.provider_id.as_deref(),
+        row.last_activity_at_ms,
+        status,
+        row.cwd.to_str().filter(|cwd| !cwd.is_empty()),
+        row.origin.as_ref(),
+    ));
+    true
+}
+
+/// Called only under the per-connection refresh gate. Failure is not an empty list.
 async fn host_session_list_raw(
     agent: &AgentCli,
-) -> Option<std::sync::Arc<[acp::schema::v1::SessionInfo]>> {
+    refresh: &mut HistoryRefreshState,
+    complete_inventory: bool,
+) -> Result<acp::schema::v1::ListSessionsResponse, HistoryRefreshFailure> {
     if agent
         .cached_init_resp
         .agent_capabilities
@@ -6027,76 +7439,39 @@ async fn host_session_list_raw(
         .list
         .is_none()
     {
-        return None;
+        return Err(HistoryRefreshFailure::Other);
     }
 
-    const TTL: std::time::Duration = std::time::Duration::from_secs(2);
+    if refresh
+        .owner
+        .is_some_and(|owner| owner != agent.instance_id)
     {
-        let cache = agent.host_list_cache.lock().await;
-        if let Some((at, outcome)) = cache.as_ref() {
-            if at.elapsed() < TTL {
-                return outcome.clone();
-            }
+        if let Err(error) = refresh.query.stop().await {
+            tracing::error!(target: "master_history", %error, "previous history generation remains quarantined");
+            return Err(HistoryRefreshFailure::Other);
         }
     }
-
-    // Captured before the await so the write-back can detect a result another
-    // caller published while we were in-flight.
-    let fetch_started = std::time::Instant::now();
-    let outcome = match tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        agent
-            .conn
-            .list_sessions(acp::schema::v1::ListSessionsRequest::new()),
-    )
-    .await
-    {
-        Ok(Ok(resp)) => Some(resp.sessions.into()),
-        Ok(Err(e)) => {
-            tracing::debug!(
-                target: "master_history",
-                cli = ?agent.cli_source,
-                "host session/list error: {e}"
-            );
-            None
-        }
-        Err(_) => {
-            tracing::warn!(
-                target: "master_history",
-                cli = ?agent.cli_source,
-                "host session/list timed out"
-            );
-            None
-        }
-    };
-    // Single-flight write-back: if a concurrent caller already published a
-    // result while we were awaiting `list_sessions`, adopt it instead of
-    // clobbering — so a slow failure can't overwrite a fast success (or
-    // vice-versa) and poison the 2 s cache with a transient None.
-    let mut cache = agent.host_list_cache.lock().await;
-    if let Some((at, cached)) = cache.as_ref() {
-        if *at >= fetch_started {
-            return cached.clone();
-        }
+    refresh.owner = Some(agent.instance_id);
+    if !refresh.query.in_flight() {
+        refresh.listing_started_at_ms = Some(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+        );
     }
-    *cache = Some((std::time::Instant::now(), outcome.clone()));
-    outcome
+    refresh
+        .query
+        .poll(
+            agent.history_refresh.target.get(),
+            &agent.history_refresh.cancelled,
+            complete_inventory,
+        )
+        .await
 }
 
-/// The `CliSource` an agent's history rows are stamped with.
-///
-/// An agent we don't recognize (a `custom:<name>` provider) has
-/// `cli_source: None`, but [`host_history_via_acp`] stamps its rows
-/// `Unknown("custom")`. Reconcile authority and row-driven routing must
-/// collapse `None` the same way, or an unrecognized agent can never match its
-/// own rows: reconcile silently no-ops and title refresh never finds the
-/// owning CLI. Every caller that compares an agent against a stamped row goes
-/// through here so the two can't drift apart again.
-///
-/// This does bucket all custom providers together — with two pooled, either
-/// may reconcile the other's rows. That is no worse than the pre-pool behavior
-/// (one listing reconciled every row regardless of CLI) and stays bounded by
-/// the host / Class-B / terminal gates in [`is_stale_host_history_row`].
+/// Legacy fallback for rows without a qualified provider identity.
+/// Newly listed custom history uses the actual custom provider ID instead.
 fn stamped_cli(cli: Option<&crate::agent_sessions::CliSource>) -> crate::agent_sessions::CliSource {
     cli.cloned()
         .unwrap_or_else(|| crate::agent_sessions::CliSource::Unknown("custom".into()))
@@ -6114,20 +7489,36 @@ fn stamped_cli(cli: Option<&crate::agent_sessions::CliSource>) -> crate::agent_s
 async fn host_history_via_acp(
     state: &MasterStateInner,
     agent: &AgentCli,
+    sessions: &[acp::schema::v1::SessionInfo],
 ) -> Option<Vec<crate::agent_sessions::AgentSession>> {
-    let sessions = host_session_list_raw(agent).await?;
-    let cli = stamped_cli(agent.cli_source.as_ref());
+    let cli = agent.cli_source.clone().unwrap_or_else(|| {
+        crate::agent_sessions::CliSource::Unknown(agent.resolved_agent_id.clone())
+    });
     // Class-A (agent-pane) exclusion. The on-disk index is written by the helper
     // *after* session/new lands, so a just-created pane session can be returned by
     // session/list before its index line exists, leaking a phantom historical row.
     // Master routes every session/new, so its live `session_to_helper` keys are the
     // authoritative live-pane set — union them in to close that race.
-    let mut idx = crate::agent_pane_origin::load_default_set();
-    for sid in state.session_to_helper.lock().await.keys() {
-        idx.insert(sid.0.to_string());
-    }
+    let mut idx = match tokio::task::spawn_blocking(crate::agent_pane_origin::load_default_index)
+        .await
+    {
+        Ok(index) => index,
+        Err(error) => {
+            tracing::warn!(target: "master_history", %error, "could not load agent-pane origin index");
+            return None;
+        }
+    };
+    let routes = state.session_to_helper.lock().await;
+    extend_live_origin_index_for_agent(
+        &mut idx,
+        &routes,
+        agent.instance_id,
+        &agent.resolved_agent_id,
+        agent.source.session_location(),
+    );
+    drop(routes);
     Some(crate::session_history::classify_and_map(
-        &sessions,
+        sessions,
         &idx,
         // Where this agent's sessions actually live. Blanket-stamping `Host`
         // collapsed host Copilot, Copilot in WSL Debian, and Copilot in WSL
@@ -6140,13 +7531,40 @@ async fn host_history_via_acp(
     ))
 }
 
+fn extend_live_origin_index_for_agent(
+    idx: &mut crate::agent_pane_origin::OriginIndex,
+    routes: &LiveRouteTable,
+    agent_instance_id: AgentInstanceId,
+    provider_id: &str,
+    location: crate::agent_sessions::SessionLocation,
+) {
+    for (route_key, _) in routes.iter_qualified() {
+        if route_key.agent_instance_id != agent_instance_id {
+            continue;
+        }
+        if let Some(key) = crate::session_registry::HistoryRowKey::new(
+            provider_id,
+            location.clone(),
+            route_key.session_id.to_string(),
+            None,
+        ) {
+            idx.insert_qualified(
+                key,
+                crate::agent_pane_origin::OriginRecord {
+                    pane_session_id: None,
+                },
+            );
+        }
+    }
+}
+
 /// Raw host `session/list` as session_id → title, UNFILTERED (includes Class-A
 /// agent-pane rows, whose live registry entries still need synthetic-title
 /// upgrades). Empty when `agent` can't list.
-async fn host_titles_via_acp(agent: &AgentCli) -> std::collections::HashMap<String, String> {
-    let Some(sessions) = host_session_list_raw(agent).await else {
-        return std::collections::HashMap::new();
-    };
+fn titles_from_listing(
+    agent: &AgentCli,
+    sessions: &[acp::schema::v1::SessionInfo],
+) -> std::collections::HashMap<String, String> {
     sessions
         .iter()
         .filter_map(|row| {
@@ -6167,64 +7585,318 @@ async fn host_titles_via_acp(agent: &AgentCli) -> std::collections::HashMap<Stri
         .collect()
 }
 
-/// Sync master's host-history rows for `agent` to its `session/list` (the
+fn host_acp_cwd_enabled(agent: &AgentCli) -> bool {
+    if agent.source.session_location() != crate::agent_sessions::SessionLocation::Host {
+        return false;
+    }
+    match agent.resolved_agent_id.as_str() {
+        "copilot" | "claude" => true,
+        "opencode" => agent
+            .cached_init_resp
+            .agent_info
+            .as_ref()
+            .is_some_and(|info| {
+                if info.name != "OpenCode" {
+                    return false;
+                }
+                let version = info.version.strip_prefix('v').unwrap_or(&info.version);
+                let Some((minor, patch)) =
+                    version.strip_prefix("2.").and_then(|v| v.split_once('.'))
+                else {
+                    return false;
+                };
+                minor.parse::<u32>().is_ok() && patch.parse::<u32>().is_ok()
+            }),
+        _ => false,
+    }
+}
+
+/// Sync master's history rows for `agent` to its `session/list` (the
 /// single source of truth for THAT CLI): add newly-listed sessions and drop
-/// terminal Class-B host rows it no longer lists (phantoms, CLI-side deletes).
+/// terminal Class-B rows it no longer lists (phantoms, CLI-side deletes).
 /// No-op when the agent can't list (unsupported / failed / timed out) so a
 /// transient error never wipes the view. Returns `(changed, listed_count)`, or
-/// `None` when the agent couldn't be listed.
-async fn sync_host_history(state: &MasterStateInner, agent: &AgentCli) -> Option<(bool, usize)> {
-    let rows = host_history_via_acp(state, agent).await?;
+/// a typed failure when the agent couldn't be listed or its result applied.
+async fn sync_host_history(
+    state: &MasterStateInner,
+    agent: &AgentCli,
+    refresh: &mut HistoryRefreshState,
+) -> Result<(bool, usize), HistoryRefreshFailure> {
+    let permit = if uses_custom_acp_catalog(agent) {
+        let permit = state
+            .custom_agent_commands
+            .lock()
+            .await
+            .permit(agent, state);
+        let Some((epoch, cancelled)) = permit else {
+            if let Err(error) = refresh.query.stop().await {
+                tracing::warn!(target: "master_history", %error, "obsolete custom ACP history query could not stop");
+            }
+            return Err(HistoryRefreshFailure::Other);
+        };
+        if refresh.catalog_epoch != Some(epoch) {
+            if refresh.catalog_epoch.is_some() {
+                refresh
+                    .query
+                    .stop()
+                    .await
+                    .map_err(|_| HistoryRefreshFailure::Other)?;
+                refresh.query = history::HistoryQuery::default();
+                refresh.failures = 0;
+                refresh.last_count = None;
+            }
+            refresh.cwd_baseline = None;
+            refresh.catalog_epoch = Some(epoch);
+        }
+        Some((epoch, cancelled))
+    } else {
+        None
+    };
+    let host_acp_cwd = host_acp_cwd_enabled(agent);
+    if host_acp_cwd
+        && (!refresh.query.in_flight()
+            || refresh.owner != Some(agent.instance_id)
+            || refresh.cwd_baseline.is_none())
+    {
+        refresh.cwd_baseline = Some(
+            state
+                .registry
+                .snapshot()
+                .await
+                .into_iter()
+                .filter(|row| row_belongs_to_agent(row, agent))
+                .map(|row| {
+                    (
+                        crate::session_registry::SessionIdentity::from_info(&row),
+                        row.cwd_revision(),
+                    )
+                })
+                .collect(),
+        );
+    }
+    let complete_inventory = state
+        .registry
+        .has_pending_native_inference(&agent.resolved_agent_id, &agent.source.session_location())
+        .await
+        || (uses_custom_acp_catalog(agent)
+            && state
+                .custom_agent_commands
+                .lock()
+                .await
+                .bindings
+                .get(&agent.resolved_agent_id.to_ascii_lowercase())
+                .is_some_and(|binding| binding.needs_complete_inventory));
+    let poll = async {
+        if let Some((_, cancelled)) = &permit {
+            tokio::select! {
+                biased;
+                _ = cancelled.cancelled() => Err(HistoryRefreshFailure::Other),
+                result = host_session_list_raw(agent, refresh, complete_inventory) => result,
+            }
+        } else {
+            host_session_list_raw(agent, refresh, complete_inventory).await
+        }
+    }
+    .await;
+    if permit
+        .as_ref()
+        .is_some_and(|(_, cancelled)| cancelled.is_cancelled())
+    {
+        refresh
+            .query
+            .stop()
+            .await
+            .map_err(|_| HistoryRefreshFailure::Other)?;
+        return Err(HistoryRefreshFailure::Other);
+    }
+    let listing = match poll {
+        Ok(listing) => listing,
+        Err(error) => {
+            if !refresh.query.in_flight() {
+                refresh.cwd_baseline = None;
+            }
+            return Err(error);
+        }
+    };
+    let listing_started_at_ms = refresh.listing_started_at_ms.unwrap_or(0);
+    let prior_rows = if host_acp_cwd {
+        refresh
+            .cwd_baseline
+            .take()
+            .expect("host ACP cwd baseline captured before session/list")
+    } else {
+        HashMap::new()
+    };
+    let listing_complete = listing.next_cursor.is_none();
+    let sessions = listing.sessions;
+    if agent
+        .history_refresh
+        .retired
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Err(HistoryRefreshFailure::Other);
+    }
+    let first_page_ids: HashSet<_> = sessions
+        .iter()
+        .map(|row| row.session_id.to_string())
+        .collect();
+    let classify = async {
+        let rows = host_history_via_acp(state, agent, &sessions)
+            .await
+            .ok_or(HistoryRefreshFailure::Other)?;
+        let mutation = agent.history_refresh.mutation_gate.lock().await;
+        Ok::<_, HistoryRefreshFailure>((rows, mutation))
+    };
+    let (mut rows, _mutation) = if let Some((_, cancelled)) = &permit {
+        tokio::select! {
+            biased;
+            _ = cancelled.cancelled() => {
+                refresh.query.stop().await.map_err(|_| HistoryRefreshFailure::Other)?;
+                return Err(HistoryRefreshFailure::Other);
+            },
+            result = classify => result?,
+        }
+    } else {
+        classify.await?
+    };
+    // Identity inference must see untitled candidates too; otherwise filtering
+    // history could turn an ambiguous inventory into a false unique match.
+    let inference_inventory: Vec<_> = rows
+        .iter()
+        .map(crate::session_registry::agent_session_to_session_info)
+        .collect();
+    crate::session_history::retain_titled_history(&mut rows, &sessions);
+    // Hold the catalog guard through every registry commit, not just a pre-check.
+    let mut catalog = if let Some((epoch, _)) = &permit {
+        let catalog = state.custom_agent_commands.lock().await;
+        if catalog
+            .permit(agent, state)
+            .is_none_or(|(current, _)| current != *epoch)
+        {
+            return Err(HistoryRefreshFailure::Other);
+        }
+        Some(catalog)
+    } else {
+        None
+    };
+    if agent
+        .history_refresh
+        .retired
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Err(HistoryRefreshFailure::Other);
+    }
     let listed_ids: std::collections::HashSet<String> =
         rows.iter().map(|r| r.key.clone()).collect();
     // Must match how `host_history_via_acp` stamped those same rows, or an
     // unrecognized (custom) agent could never prove authority over its own
     // rows and reconcile would silently never prune.
-    let listing_cli = stamped_cli(agent.cli_source.as_ref());
+    let listing_cli = agent.cli_source.clone().unwrap_or_else(|| {
+        crate::agent_sessions::CliSource::Unknown(agent.resolved_agent_id.clone())
+    });
     let listing_cli = Some(&listing_cli);
-    // Ids THIS agent listed before and no longer lists — the only rows it may
-    // drop. `cli_source` alone is not a session universe: host Copilot and an
+    // Ids THIS agent observed before but no longer includes in visible history.
+    // `cli_source` alone is not a session universe: host Copilot and an
     // in-distro Copilot both stamp `Some(Copilot)` while listing disjoint
     // sessions, so a set-difference against the whole registry would have each
     // one delete the other's rows on every poll, forever.
-    let prunable_ids: std::collections::HashSet<String> = {
+    let (prunable_ids, previously_listed): (std::collections::HashSet<String>, _) = {
         let mut ever = agent.listed_ever.lock().await;
-        let prunable = ever.difference(&listed_ids).cloned().collect();
-        ever.extend(listed_ids.iter().cloned());
-        prunable
+        if let Some(catalog) = catalog.as_ref() {
+            if let Some(previous) = catalog
+                .inventories
+                .get(&agent.resolved_agent_id.to_ascii_lowercase())
+            {
+                ever.extend(previous.iter().cloned());
+            }
+        }
+        // A full inference inventory may have populated rows beyond page one.
+        // A later ordinary first-page refresh cannot prove those rows deleted.
+        let mut prunable: HashSet<_> = if refresh.query.last_response_complete() {
+            ever.difference(&listed_ids).cloned().collect()
+        } else {
+            HashSet::new()
+        };
+        // An explicitly untitled row is rejected even when later pages are unknown.
+        prunable.extend(
+            inference_inventory
+                .iter()
+                .map(|row| row.session_id.to_string())
+                .filter(|id| !listed_ids.contains(id)),
+        );
+        let previous = ever.clone();
+        ever.extend(
+            inference_inventory
+                .iter()
+                .map(|row| row.session_id.to_string()),
+        );
+        if let Some(catalog) = catalog.as_mut() {
+            catalog
+                .inventories
+                .insert(agent.resolved_agent_id.to_ascii_lowercase(), ever.clone());
+            if refresh.query.last_response_complete() {
+                if let Some(binding) = catalog
+                    .bindings
+                    .get_mut(&agent.resolved_agent_id.to_ascii_lowercase())
+                {
+                    binding.needs_complete_inventory = false;
+                }
+            }
+        }
+        (prunable, previous)
     };
 
     // Snapshot once; compute existing ids for the add pass and reconcile the
-    // terminal Class-B host rows in the same pass.
+    // terminal Class-B rows in the same pass.
     let snapshot = state.registry.snapshot().await;
-    let existing: std::collections::HashSet<String> = snapshot
+    let existing: std::collections::HashSet<crate::session_registry::SessionIdentity> = snapshot
         .iter()
-        .map(|s| s.session_id.0.to_string())
+        .map(crate::session_registry::SessionIdentity::from_info)
         .collect();
 
-    let mut changed = false;
+    let listing_completed_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    // Partial pages retain first-list evidence but never establish uniqueness.
+    let mut changed = state
+        .registry
+        .enrich_native_from_listing(
+            &agent.resolved_agent_id,
+            &agent.source.session_location(),
+            &inference_inventory,
+            &previously_listed,
+            listing_started_at_ms,
+            listing_completed_at_ms,
+            refresh.query.last_response_complete(),
+        )
+        .await;
 
     // Add: newly-listed sessions not already in the registry.
     for s in &rows {
-        if !existing.contains(&s.key) {
-            let info = crate::session_registry::agent_session_to_session_info(s);
+        let info = crate::session_registry::agent_session_to_session_info(s);
+        if !existing.contains(&crate::session_registry::SessionIdentity::from_info(&info)) {
             state.registry.upsert_if_absent(info).await;
             changed = true;
         }
     }
 
-    // Reconcile: drop terminal Class-B host rows the agent no longer lists.
+    // Reconcile: drop terminal Class-B rows the agent no longer lists.
     // `remove_if` re-checks staleness on the *current* row under the registry
     // lock, so a row a hook/watcher flips live between the snapshot above and
     // the remove below is never deleted out from under that update.
     for row in &snapshot {
-        if !is_stale_host_history_row(row, &prunable_ids, listing_cli) {
+        if !row_belongs_to_agent(row, agent)
+            || !is_stale_host_history_row(row, &prunable_ids, listing_cli)
+        {
             continue;
         }
+        let identity = crate::session_registry::SessionIdentity::from_info(row);
         let removed = state
             .registry
-            .remove_if(&row.session_id, &|cur| {
-                is_stale_host_history_row(cur, &prunable_ids, listing_cli)
+            .remove_identity_if(&identity, &|cur| {
+                row_belongs_to_agent(cur, agent)
+                    && is_stale_host_history_row(cur, &prunable_ids, listing_cli)
             })
             .await;
         if removed.is_some() {
@@ -6232,53 +7904,81 @@ async fn sync_host_history(state: &MasterStateInner, agent: &AgentCli) -> Option
                 target: "master_history",
                 key = %row.session_id.0,
                 cli = ?listing_cli,
-                "reconcile: dropped host row no longer in session/list"
+                "reconcile: dropped history row no longer in session/list"
             );
             changed = true;
         }
     }
 
-    // Title refresh: the agent CLI owns a session's display name and keeps
-    // rewriting it (Copilot reports the first user message until it generates
-    // a summary), so re-adopt the current listing title for every row this
-    // agent owns — not just the still-synthetic ones, which is all
-    // `refresh_synthetic_titles_from` can do. A row that latched the transient
-    // first-message echo is non-synthetic and would otherwise display it
-    // forever. Uses the UNFILTERED title map so live Class-A agent-pane rows,
-    // which `host_history_via_acp` subtracts, are refreshed too, and reuses the
-    // same 2 s-cached `session/list` fetch this function already made.
     if refresh_titles_from_listing(
         &*state.registry,
-        &host_titles_via_acp(agent).await,
+        &titles_from_listing(agent, &sessions),
         listing_cli,
+        Some(agent),
     )
     .await
     {
         changed = true;
     }
 
-    Some((changed, rows.len()))
+    if host_acp_cwd {
+        for session in &sessions {
+            let Some(key) = crate::session_registry::HistoryRowKey::new(
+                &agent.resolved_agent_id,
+                crate::agent_sessions::SessionLocation::Host,
+                session.session_id.to_string(),
+                None,
+            ) else {
+                continue;
+            };
+            let identity = crate::session_registry::SessionIdentity {
+                session_id: session.session_id.clone(),
+                history_key: Some(key),
+            };
+            let Some(revision) = prior_rows.get(&identity) else {
+                continue;
+            };
+            if state
+                .registry
+                .adopt_acp_cwd_identity(
+                    &identity,
+                    *revision,
+                    agent.instance_id,
+                    session.cwd.clone(),
+                )
+                .await
+            {
+                changed = true;
+            }
+        }
+        if listing_complete {
+            for (identity, revision) in &prior_rows {
+                if !first_page_ids.contains(identity.session_id.0.as_ref())
+                    && state
+                        .registry
+                        .clear_acp_cwd_identity(identity, *revision)
+                        .await
+                {
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    Ok((changed, rows.len()))
 }
 
 /// Adopt `titles` (session_id → the listing agent's own `session/list` title)
 /// for every registry row that agent owns, replacing a stale real title rather
 /// than only filling a synthetic one. Returns true if any row changed.
 ///
-/// Authority is `row_refreshable_by_connected_agent` plus the session id
-/// itself, and deliberately NOT `SessionInfo::location`. Host Copilot and an
-/// in-distro Copilot share a `CliSource` while enumerating disjoint stores, but
-/// the id is what separates them: a host agent's listing simply never contains
-/// an in-distro session id (`doc/specs/wsl-session-management.md` calls a
-/// host/WSL key collision astronomically unlikely). Gating on `location` would
-/// instead *lose* refreshes, because only the born-bound path stamps it —
-/// an ordinary `session_hook` row for a CLI running inside WSL keeps the
-/// reducer's default `Host`, so the in-distro agent that actually holds its
-/// title would be skipped.
+/// Production refreshes also qualify provider and execution source: raw IDs may
+/// collide across Host, WSL, and custom providers.
 ///
 /// [`crate::session_registry::SessionRegistry::adopt_agent_title`] overwrites
 /// whatever it is handed, so every candidate is re-checked with
 /// [`crate::session_registry::title_is_displayable`] here, at the point of
-/// mutation, and not only where [`host_titles_via_acp`] builds the map. The
+/// mutation, and not only where [`titles_from_listing`] builds the map. The
 /// row's own `cli_source` is the stamp to check against when it has one — it
 /// is the CLI that actually produced the session — falling back to
 /// `listing_cli` for a row `row_refreshable_by_connected_agent` admitted while
@@ -6290,13 +7990,16 @@ async fn refresh_titles_from_listing(
     reg: &dyn crate::session_registry::SessionRegistry,
     titles: &std::collections::HashMap<String, String>,
     listing_cli: Option<&crate::agent_sessions::CliSource>,
+    agent: Option<&AgentCli>,
 ) -> bool {
     if titles.is_empty() {
         return false;
     }
     let mut changed = false;
     for row in reg.snapshot().await {
-        if !row_refreshable_by_connected_agent(&row, listing_cli) {
+        if !row_refreshable_by_connected_agent(&row, listing_cli)
+            || agent.is_some_and(|agent| !row_belongs_to_agent(&row, agent))
+        {
             continue;
         }
         let Some(title) = titles.get(row.session_id.0.as_ref()) else {
@@ -6306,7 +8009,13 @@ async fn refresh_titles_from_listing(
         if !crate::session_registry::title_is_displayable(judging_cli, title) {
             continue;
         }
-        if reg.adopt_agent_title(&row.session_id, title).await {
+        if reg
+            .adopt_agent_title_identity(
+                &crate::session_registry::SessionIdentity::from_info(&row),
+                title,
+            )
+            .await
+        {
             // The title itself is user content (a chat summary), so log only
             // the identity of the row that changed.
             tracing::info!(
@@ -6321,12 +8030,13 @@ async fn refresh_titles_from_listing(
     changed
 }
 
-/// Whether a registry row is a stale host-history row to drop during reconcile:
-/// a terminal (Historical / Ended) Class-B **host** row belonging to
-/// `listing_cli` whose id is in `prunable_ids` — the set the listing agent
-/// previously returned from `session/list` and no longer returns. Live rows
-/// (Working / Idle), agent panes (ACP-driven), and WSL rows are never
-/// reconciled away. Pure for unit testing.
+/// Whether a registry row is stale history to drop during reconcile:
+/// a terminal (Historical / Ended) shell row belonging to
+/// `listing_cli` whose id is in `prunable_ids` — previously listed IDs absent
+/// from a complete inventory, or observed entries rejected by the title filter.
+/// Live rows (Working / Idle) and agent panes (ACP-driven) are never reconciled away.
+/// The caller must additionally enforce exact provider, source, and universe
+/// ownership with `row_belongs_to_agent`, including for WSL. Pure for unit testing.
 ///
 /// Two guards, and both are load-bearing:
 ///
@@ -6347,10 +8057,7 @@ fn is_stale_host_history_row(
     prunable_ids: &std::collections::HashSet<String>,
     listing_cli: Option<&crate::agent_sessions::CliSource>,
 ) -> bool {
-    use crate::agent_sessions::{AgentStatus, SessionLocation, SessionOrigin};
-    if !matches!(row.location, SessionLocation::Host) {
-        return false;
-    }
+    use crate::agent_sessions::{AgentStatus, SessionOrigin};
     if row.origin == Some(SessionOrigin::AgentPane) {
         return false;
     }
@@ -6369,85 +8076,1845 @@ fn is_stale_host_history_row(
 
 /// Seed + reconcile `agent`'s history against its own `session/list`,
 /// broadcasting when anything changed. Returns the listed count.
-async fn seed_host_and_broadcast(
-    state: &std::sync::Arc<MasterStateInner>,
-    agent: &AgentCli,
-) -> usize {
-    let Some((changed, count)) = sync_host_history(state, agent).await else {
-        return 0;
+#[cfg(test)]
+async fn seed_host_and_broadcast(state: &MasterStateInner, agent: &AgentCli) -> Option<usize> {
+    refresh_agent_history(state, agent).await
+}
+
+fn row_belongs_to_agent(row: &crate::session_registry::SessionInfo, agent: &AgentCli) -> bool {
+    row.location == agent.source.session_location()
+        && row.session_universe.is_none()
+        && row.history_row_key().is_some_and(|key| {
+            key.provider_id
+                .eq_ignore_ascii_case(&agent.resolved_agent_id)
+        })
+}
+
+async fn refresh_agent_history(state: &MasterStateInner, agent: &AgentCli) -> Option<usize> {
+    use std::sync::atomic::Ordering;
+    if agent.history_refresh.retired.load(Ordering::Acquire)
+        || agent
+            .cached_init_resp
+            .agent_capabilities
+            .session_capabilities
+            .list
+            .is_none()
+    {
+        return None;
+    }
+    let generation = agent.history_refresh.generation.load(Ordering::Acquire);
+    let mut refresh = agent.history_refresh.gate.lock().await;
+    if agent.history_refresh.retired.load(Ordering::Acquire) {
+        return None;
+    }
+    // Manual, event and timer requests share the same in-flight operation.
+    // Only an actual response or confirmed process exit releases its slot.
+    // Waiters share the completed refresh rather than queueing another ACP call.
+    if agent.history_refresh.generation.load(Ordering::Acquire) != generation
+        || (!refresh.query.in_flight()
+            && refresh
+                .next_refresh_at
+                .is_some_and(|at| at > tokio::time::Instant::now()))
+    {
+        return refresh.last_count;
+    }
+    let result = sync_host_history(state, agent, &mut refresh).await;
+    let catalog = if uses_custom_acp_catalog(agent) {
+        let catalog = state.custom_agent_commands.lock().await;
+        if catalog
+            .permit(agent, state)
+            .is_none_or(|(epoch, _)| Some(epoch) != refresh.catalog_epoch)
+        {
+            return None;
+        }
+        Some(catalog)
+    } else {
+        None
     };
-    if changed {
+    let delay = if result.is_ok() {
+        refresh.failures = 0;
+        HISTORY_REFRESH_INTERVAL
+    } else if refresh.query.in_flight() {
+        std::time::Duration::ZERO
+    } else {
+        refresh.record_failure()
+    };
+    refresh.next_refresh_at = Some(tokio::time::Instant::now() + delay);
+    refresh.last_count = result.ok().map(|(_, count)| count);
+    {
+        let mut discovery_errors = state.history_discovery_errors.lock().await;
+        match result {
+            Ok(_) => {
+                discovery_errors.remove(&agent.cmd_key);
+            }
+            Err(failure) => {
+                if let Some(previous) = discovery_errors.get_mut(&agent.cmd_key) {
+                    *previous = failure;
+                }
+            }
+        }
+    }
+    *agent.history_refresh.failure.lock().await = result.err();
+    agent
+        .history_refresh
+        .generation
+        .fetch_add(1, Ordering::Release);
+    drop(catalog);
+    drop(refresh);
+    let status_changed = update_history_sync_status(state).await;
+    if status_changed || result.is_ok_and(|(changed, _)| changed) {
         broadcast_ext_to_helpers(
             state,
             crate::session_registry::build_sessions_changed_notification(),
         )
         .await;
     }
-    count
+    result.ok().map(|(_, count)| count)
 }
 
-/// Before returning the snapshot, opportunistically upgrade any row whose title
-/// is still synthetic (empty / cwd-basename) from the agent's raw ACP
-/// `session/list` titles.
-/// This is what gets a title onto **born-bound** rows — e.g. `?<prompt>`
-/// delegate sessions, which register with an empty title before the CLI has
-/// generated its real one.
-///
-/// `agent` is the caller's bound CLI. It is `None` only for a client that never
-/// bound one (`wta sessions list`), in which case the ACP re-pull is skipped
-/// and the current registry snapshot is returned as-is — master must not guess
-/// an agent, since asking the wrong one would stamp and reconcile foreign rows.
-async fn handle_sessions_list(
-    state: &std::sync::Arc<MasterStateInner>,
-    agent: Option<&AgentCli>,
-    parsed: &crate::session_registry::SessionsListParams,
-) -> acp::Result<acp::schema::v1::ExtResponse> {
-    if let Some(agent) = agent {
-        if parsed.rescan {
-            // Re-pull this agent's own `session/list` and broadcast. Each pooled
-            // agent — host or in-distro — enumerates its own sessions, so an
-            // F5 in a WSL pane refreshes that distro through its own CLI.
-            let count = seed_host_and_broadcast(state, agent).await;
-            tracing::info!(
-                target: "master_history",
-                cli = ?agent.cli_source,
-                count,
-                "sessions/list rescan: reloaded history via ACP"
-            );
-        } else {
-            // Periodic poll: reconcile host rows against `session/list` (the source
-            // of truth) so phantom / CLI-deleted host rows are pruned and newly-listed
-            // ones appear. Reuses the 2s-cached fetch. No-op (and no broadcast) when
-            // nothing changed or the agent can't list — so a transient error never
-            // wipes the view and steady state causes no push storm.
-            if let Some((true, _)) = sync_host_history(state, agent).await {
+async fn update_history_sync_status(state: &MasterStateInner) -> bool {
+    use crate::session_registry::HistoryLoadStatus;
+    use std::sync::atomic::Ordering;
+    if state.history_status.borrow().status == HistoryLoadStatus::Loading
+        || state.history_discovery_state.load(Ordering::Acquire) != 0
+    {
+        return false;
+    }
+    publish_history_sync_status(state).await
+}
+
+async fn publish_history_sync_status(state: &MasterStateInner) -> bool {
+    use std::sync::atomic::Ordering;
+
+    let _publication = state.history_status_gate.lock().await;
+    let mut failures: Vec<_> = state
+        .history_discovery_errors
+        .lock()
+        .await
+        .values()
+        .copied()
+        .collect();
+    let agents: Vec<_> = state
+        .agents
+        .lock()
+        .await
+        .values()
+        .filter_map(|cell| cell.get().cloned())
+        .collect();
+    let mut has_successful_agent = false;
+    for agent in agents {
+        if uses_custom_acp_catalog(&agent)
+            && state
+                .custom_agent_commands
+                .lock()
+                .await
+                .permit(&agent, state)
+                .is_none()
+        {
+            continue;
+        }
+        if let Some(failure) = *agent.history_refresh.failure.lock().await {
+            failures.push(failure);
+        } else if !agent.history_refresh.retired.load(Ordering::Acquire)
+            && agent.history_refresh.generation.load(Ordering::Acquire) != 0
+        {
+            // Initialization alone is not a successful listing, but an empty
+            // session/list response is sufficient to keep the sidebar usable.
+            has_successful_agent = true;
+        }
+    }
+    let status = history_sync_status(&failures, has_successful_agent);
+    state.history_status.send_if_modified(|current| {
+        if *current == status {
+            return false;
+        }
+        *current = status;
+        true
+    })
+}
+
+fn history_sync_status(
+    failures: &[HistoryRefreshFailure],
+    has_successful_agent: bool,
+) -> HistorySyncStatus {
+    use crate::session_registry::{HistoryErrorKind, HistoryLoadStatus};
+    if failures.is_empty() || has_successful_agent {
+        return HistoryLoadStatus::Ready.into();
+    }
+    HistorySyncStatus {
+        status: HistoryLoadStatus::Error,
+        error_kind: failures
+            .iter()
+            .all(|failure| *failure == HistoryRefreshFailure::Timeout)
+            .then_some(HistoryErrorKind::Timeout),
+    }
+}
+
+fn start_history_refresh_loop(state: &Arc<MasterStateInner>) {
+    let catalog_state = Arc::downgrade(state);
+    tokio::task::spawn_local(async move {
+        let mut ticks = tokio::time::interval(HISTORY_REFRESH_INTERVAL);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticks.tick().await;
+            let Some(state) = catalog_state.upgrade() else {
+                break;
+            };
+            let bindings_changed = refresh_custom_agent_catalog(&state).await;
+            let status_changed = update_history_sync_status(&state).await;
+            if bindings_changed || status_changed {
                 broadcast_ext_to_helpers(
-                    state,
+                    &state,
                     crate::session_registry::build_sessions_changed_notification(),
                 )
                 .await;
             }
+            if bindings_changed {
+                let state = Arc::clone(&state);
+                tokio::task::spawn_local(async move {
+                    let commands = state.custom_agent_commands.lock().await.commands();
+                    let ids: Vec<_> = commands.keys().map(String::as_str).collect();
+                    refresh_host_history_agents(&state, &ids).await;
+                });
+            }
+        }
+    });
+    let weak = Arc::downgrade(state);
+    tokio::task::spawn_local(async move {
+        let mut ticks = tokio::time::interval(HISTORY_REFRESH_INTERVAL);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticks.tick().await;
+        loop {
+            ticks.tick().await;
+            let Some(state) = weak.upgrade() else { break };
+            retry_failed_host_history_discovery(&state).await;
+            let agents: Vec<_> = state
+                .agents
+                .lock()
+                .await
+                .values()
+                .filter(|cell| !agent_cell_is_retired(&state, cell))
+                .filter_map(|cell| cell.get().cloned())
+                .collect();
+            for agent in agents {
+                start_agent_history_worker(&state, &agent);
+            }
+        }
+    });
+}
+
+fn start_agent_history_worker(state: &Arc<MasterStateInner>, agent: &Arc<AgentCli>) {
+    use std::sync::atomic::Ordering;
+    if agent
+        .cached_init_resp
+        .agent_capabilities
+        .session_capabilities
+        .list
+        .is_none()
+        || agent.history_refresh.retired.load(Ordering::Acquire)
+        || agent
+            .history_refresh
+            .worker_started
+            .swap(true, Ordering::AcqRel)
+    {
+        return;
+    }
+    let state = Arc::downgrade(state);
+    let agent = Arc::clone(agent);
+    struct WorkerOwnership(Arc<AgentCli>);
+    impl Drop for WorkerOwnership {
+        fn drop(&mut self) {
+            self.0
+                .history_refresh
+                .worker_started
+                .store(false, Ordering::Release);
+        }
+    }
+    let ownership = WorkerOwnership(Arc::clone(&agent));
+    tokio::spawn(async move {
+        let _ownership = ownership;
+        loop {
+            let Some(state) = state.upgrade() else { break };
+            if uses_custom_acp_catalog(&agent)
+                && state
+                    .custom_agent_commands
+                    .lock()
+                    .await
+                    .permit(&agent, &state)
+                    .is_none()
+            {
+                break;
+            }
+            if agent.history_refresh.retired.load(Ordering::Acquire) {
+                break;
+            }
+            refresh_agent_history(&state, &agent).await;
+            drop(state);
+            let next = agent
+                .history_refresh
+                .gate
+                .lock()
+                .await
+                .next_refresh_at
+                .unwrap_or_else(tokio::time::Instant::now);
+            tokio::select! {
+                _ = agent.history_refresh.cancelled.cancelled() => break,
+                _ = tokio::time::sleep_until(next) => {}
+                _ = agent.history_refresh.retry_requested.notified() => {}
+            }
+        }
+    });
+}
+
+fn host_history_agent_ids(
+    allowed_ids: Option<&HashSet<String>>,
+    mut is_available: impl FnMut(&str) -> bool,
+) -> Vec<&'static str> {
+    crate::agent_registry::KNOWN_AGENTS
+        .iter()
+        // These agents remain selectable, but discovery alone must not prepare or start ACP.
+        .filter(|profile| {
+            profile.id != crate::agent_registry::GEMINI_AGENT_ID
+                && profile.id != crate::agent_registry::ANTIGRAVITY_AGENT_ID
+        })
+        .filter(|profile| allowed_ids.is_none_or(|ids| ids.contains(profile.id)))
+        .filter(|profile| is_available(profile.id))
+        .map(|profile| profile.id)
+        .collect()
+}
+
+async fn refresh_host_history_agents(state: &Arc<MasterStateInner>, agent_ids: &[&str]) -> bool {
+    refresh_host_history_agents_with(state, agent_ids, |command, agent_id| {
+        let state = Arc::clone(state);
+        async move {
+            get_or_spawn_agent(
+                &state,
+                &command,
+                Some(&agent_id),
+                &crate::agent_source::AgentSource::Host,
+                ProviderBinding::Native,
+                Vec::new(),
+            )
+            .await
+        }
+    })
+    .await
+}
+
+async fn host_history_agent_command(state: &MasterStateInner, agent_id: &str) -> String {
+    state
+        .custom_agent_commands
+        .lock()
+        .await
+        .bindings
+        .get(agent_id)
+        .map(|binding| binding.command.clone())
+        .unwrap_or_else(|| crate::agent_registry::build_acp_command(agent_id, None))
+}
+
+async fn refresh_host_history_agents_with<F, Fut>(
+    state: &Arc<MasterStateInner>,
+    agent_ids: &[&str],
+    initialize: F,
+) -> bool
+where
+    F: Fn(String, String) -> Fut,
+    Fut: std::future::Future<Output = Result<Arc<AgentCli>>>,
+{
+    let initialize = &initialize;
+    let results = futures::future::join_all(agent_ids.iter().map(|&agent_id| async move {
+        let (command, catalog_epoch) = if agent_id.starts_with("custom:") {
+            let catalog = state.custom_agent_commands.lock().await;
+            let Some(binding) = catalog.bindings.get(agent_id) else { return true };
+            (binding.command.clone(), Some(binding.epoch))
+        } else {
+            (host_history_agent_command(state, agent_id).await, None)
+        };
+        let key = agent_cmd_key(
+            &command,
+            Some(agent_id),
+            &crate::agent_source::AgentSource::Host,
+        );
+        let current_catalog_epoch = |catalog: &CustomAcpCatalog| {
+            catalog_epoch.is_none_or(|epoch| {
+                catalog
+                    .bindings
+                    .get(agent_id)
+                    .is_some_and(|binding| binding.epoch == epoch)
+            })
+        };
+        let epoch = match state.startup_registry.retry_epoch(&key).await {
+            Ok(epoch) => epoch,
+            Err(error) => {
+                let catalog = state.custom_agent_commands.lock().await;
+                if !current_catalog_epoch(&catalog) {
+                    return true;
+                }
+                tracing::warn!(target: "master_history", agent_id, %error, "could not read startup retry epoch");
+                state.history_discovery_errors.lock().await.insert(key, HistoryRefreshFailure::Other);
+                return false;
+            }
+        };
+        {
+            let catalog = state.custom_agent_commands.lock().await;
+            if !current_catalog_epoch(&catalog) {
+                return true;
+            }
+            let retry_due = {
+                let mut retries = state.history_discovery_retries.lock().await;
+                if let Some(retry) = retries.get_mut(&key) {
+                    retry.observe_retry_epoch(epoch);
+                    retry.retry_due()
+                } else {
+                    true
+                }
+            };
+            if !retry_due {
+                state
+                    .history_discovery_errors
+                    .lock()
+                    .await
+                    .insert(key, HistoryRefreshFailure::Other);
+                return false;
+            }
+        }
+        let initialized = initialize(command.clone(), agent_id.to_string()).await;
+        let agent = match initialized {
+            Ok(agent) => agent,
+            Err(error) => {
+                let lease = state.startup_registry.lock(&key).await;
+                let catalog = state.custom_agent_commands.lock().await;
+                if !current_catalog_epoch(&catalog) {
+                    return true;
+                }
+                let lease = match lease {
+                    Ok(lease) => lease,
+                    Err(epoch_error) => {
+                        tracing::warn!(target: "master_history", agent_id, error = %epoch_error, "could not validate startup failure epoch");
+                        return false;
+                    }
+                };
+                let failure_epoch = error.downcast_ref::<crate::agent_lifecycle::StartupFailure>()
+                    .map_or(epoch, |failure| failure.retry_epoch);
+                let mut retries = state.history_discovery_retries.lock().await;
+                let retry = retries.entry(key.clone()).or_default();
+                retry.observe_retry_epoch(lease.retry_epoch());
+                if failure_epoch < retry.retry_epoch {
+                    return false;
+                }
+                retry.startup_exhausted =
+                    error.is::<crate::agent_lifecycle::StartupLimitReached>()
+                        || error.is::<crate::agent_lifecycle::StartupCleanupUnconfirmed>();
+                let delay = retry.record_failure();
+                retry.startup_exhausted |=
+                    retry.failures as usize >= crate::agent_lifecycle::MAX_STARTUP_ATTEMPTS;
+                retry.next_refresh_at = Some(tokio::time::Instant::now() + delay);
+                drop(retries);
+                state.history_discovery_errors.lock().await.insert(key, HistoryRefreshFailure::Other);
+                tracing::warn!(
+                    target: "master_history",
+                    agent_id,
+                    error = %format!("{error:#}"),
+                    "could not initialize agent for sidebar history"
+                );
+                return false;
+            }
+        };
+        {
+            let catalog = state.custom_agent_commands.lock().await;
+            if !current_catalog_epoch(&catalog) {
+                return true;
+            }
+            state.history_discovery_retries.lock().await.remove(&key);
+            if agent.cached_init_resp.agent_capabilities.session_capabilities.list.is_none() {
+                state.history_discovery_errors.lock().await.remove(&agent.cmd_key);
+                tracing::debug!(target: "master_history", agent_id, "agent does not support session/list");
+                return true;
+            }
+        }
+        let refreshed = refresh_agent_history(state, &agent).await;
+        let catalog = state.custom_agent_commands.lock().await;
+        if !current_catalog_epoch(&catalog) {
+            return true;
+        }
+        if refreshed.is_none() {
+            let failure = agent.history_refresh.failure.lock().await.unwrap_or(HistoryRefreshFailure::Other);
+            state.history_discovery_errors.lock().await.insert(agent.cmd_key.clone(), failure);
+            tracing::warn!(target: "master_history", agent_id, "could not load agent history");
+            return false;
+        }
+        true
+    }))
+    .await;
+    results.into_iter().all(|succeeded| succeeded)
+}
+
+fn request_host_history_refresh(state: &Arc<MasterStateInner>) {
+    request_host_history_discovery(state);
+}
+
+async fn refresh_custom_agent_catalog(state: &MasterStateInner) -> bool {
+    let Some(wt) = state.wt.as_ref() else {
+        return false; // Offline explicit helper history does not require discovery authority.
+    };
+    let result = async {
+        let commands = tokio::time::timeout(
+            HISTORY_REFRESH_INTERVAL,
+            wt.request("get_custom_acp_commands", serde_json::Value::Null),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("custom ACP catalog read timed out"))??;
+        config::parse_custom_acp_agent_catalog(&commands)
+    }
+    .await;
+    match result {
+        Ok(commands) => {
+            let mut catalog = state.custom_agent_commands.lock().await;
+            if catalog.known && catalog.commands() == commands {
+                state
+                    .history_discovery_errors
+                    .lock()
+                    .await
+                    .remove("custom-agent-catalog");
+                return false;
+            }
+            let discovery_commands = commands;
+            let mut commands = discovery_commands.clone();
+            // Startup argv is independently trusted for history, never discovery.
+            // A current catalog binding takes precedence over that selected command.
+            if let Some(id) = state
+                .default_agent_id
+                .as_ref()
+                .filter(|id| id.starts_with("custom:"))
+            {
+                if !state.default_agent_cmd.trim().is_empty() {
+                    commands
+                        .entry(id.to_ascii_lowercase())
+                        .or_insert_with(|| state.default_agent_cmd.clone());
+                }
+            }
+            let mut removed: HashSet<_> = catalog
+                .bindings
+                .keys()
+                .chain(catalog.inventories.keys())
+                .filter(|id| !commands.contains_key(*id))
+                .cloned()
+                .collect();
+            if !catalog.known {
+                for row in state.registry.snapshot().await {
+                    if let Some(key) = row.history_row_key().filter(|key| {
+                        key.provider_id.starts_with("custom:")
+                            && key.location == crate::agent_sessions::SessionLocation::Host
+                            && key.session_universe.is_none()
+                            && !commands.contains_key(&key.provider_id)
+                    }) {
+                        removed.insert(key.provider_id.clone());
+                    }
+                }
+                for id in commands.keys().chain(removed.iter()) {
+                    state
+                        .registry
+                        .invalidate_native_listing(
+                            id,
+                            &crate::agent_sessions::SessionLocation::Host,
+                        )
+                        .await;
+                }
+            }
+            let changed: Vec<_> = catalog
+                .bindings
+                .iter()
+                .filter(|(id, binding)| commands.get(*id) != Some(&binding.command))
+                .map(|(id, binding)| (id.clone(), binding.epoch))
+                .collect();
+            let obsolete_keys: HashSet<_> = changed
+                .iter()
+                .filter_map(|(id, _)| {
+                    catalog.bindings.get(id).map(|binding| {
+                        agent_cmd_key(
+                            &binding.command,
+                            Some(id),
+                            &crate::agent_source::AgentSource::Host,
+                        )
+                    })
+                })
+                .collect();
+            catalog.unknown_cancelled.cancel();
+            for (id, _) in &changed {
+                if let Some(binding) = catalog.bindings.remove(id) {
+                    binding.cancelled.cancel();
+                }
+                state
+                    .registry
+                    .invalidate_native_listing(id, &crate::agent_sessions::SessionLocation::Host)
+                    .await;
+            }
+            for (id, command) in commands {
+                if !catalog.bindings.contains_key(&id) {
+                    state
+                        .registry
+                        .invalidate_native_listing(
+                            &id,
+                            &crate::agent_sessions::SessionLocation::Host,
+                        )
+                        .await;
+                    catalog.epoch += 1;
+                    let epoch = catalog.epoch;
+                    catalog.bindings.insert(
+                        id,
+                        CustomAcpBinding {
+                            command,
+                            epoch,
+                            cancelled: tokio_util::sync::CancellationToken::new(),
+                            needs_complete_inventory: true,
+                        },
+                    );
+                }
+            }
+            catalog.known = true;
+            catalog.discovery_commands = discovery_commands;
+            for id in removed {
+                catalog.inventories.remove(&id);
+                for row in state.registry.snapshot().await {
+                    if row.history_row_key().is_some_and(|key| {
+                        key.provider_id == id
+                            && key.location == crate::agent_sessions::SessionLocation::Host
+                            && key.session_universe.is_none()
+                    }) {
+                        let identity = crate::session_registry::SessionIdentity::from_info(&row);
+                        state
+                            .registry
+                            .remove_identity_if(&identity, &|current| {
+                                current.origin
+                                    != Some(crate::agent_sessions::SessionOrigin::AgentPane)
+                                    && matches!(
+                                        current.status,
+                                        Some(
+                                            crate::agent_sessions::AgentStatus::Historical
+                                                | crate::agent_sessions::AgentStatus::Ended
+                                        )
+                                    )
+                            })
+                            .await;
+                    }
+                }
+            }
+            let obsolete_epochs: HashSet<_> =
+                changed.iter().map(|(_, epoch)| *epoch).chain([0]).collect();
+            state
+                .history_discovery_retries
+                .lock()
+                .await
+                .retain(|key, _| !obsolete_keys.contains(key));
+            state
+                .history_discovery_errors
+                .lock()
+                .await
+                .retain(|key, _| !obsolete_keys.contains(key));
+            state
+                .history_discovery_errors
+                .lock()
+                .await
+                .remove("custom-agent-catalog");
+            drop(catalog);
+            let agents: Vec<_> = state
+                .agents
+                .lock()
+                .await
+                .values()
+                .filter_map(|cell| cell.get().cloned())
+                .collect();
+            for agent in agents
+                .into_iter()
+                .filter(|agent| uses_custom_acp_catalog(agent))
+            {
+                let gate = Arc::clone(&agent.history_refresh.gate);
+                let obsolete_epochs = obsolete_epochs.clone();
+                tokio::spawn(async move {
+                    let mut refresh = gate.lock().await;
+                    if refresh
+                        .catalog_epoch
+                        .is_some_and(|epoch| obsolete_epochs.contains(&epoch))
+                    {
+                        if let Err(error) = refresh.query.stop().await {
+                            tracing::warn!(target: "master_history", %error, "obsolete custom ACP history query cleanup failed");
+                        }
+                        refresh.cwd_baseline = None;
+                        refresh.next_refresh_at = None;
+                        drop(refresh);
+                        agent.history_refresh.retry_requested.notify_one();
+                    }
+                });
+            }
+            true
+        }
+        Err(_) => {
+            state
+                .history_discovery_errors
+                .lock()
+                .await
+                .insert("custom-agent-catalog".into(), HistoryRefreshFailure::Other);
+            tracing::warn!(
+                target: "master_history",
+                "custom ACP catalog read failed; retaining last trusted catalog"
+            );
+            false
+        }
+    }
+}
+
+async fn retry_failed_host_history_discovery(state: &Arc<MasterStateInner>) {
+    use std::sync::atomic::Ordering;
+    let stopped: Vec<_> = state
+        .history_discovery_retries
+        .lock()
+        .await
+        .iter()
+        .filter(|(_, retry)| retry.startup_exhausted)
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in stopped {
+        match state.startup_registry.retry_epoch(&key).await {
+            Ok(epoch) => {
+                if let Some(retry) = state.history_discovery_retries.lock().await.get_mut(&key) {
+                    retry.observe_retry_epoch(epoch);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(target: "master_history", %error, "could not observe explicit startup retry");
+            }
+        }
+    }
+    if state.history_discovery_state.load(Ordering::Acquire) == 0
+        && state
+            .history_discovery_retries
+            .lock()
+            .await
+            .values()
+            .any(HistoryRefreshState::retry_due)
+    {
+        request_host_history_discovery(state);
+    }
+}
+
+fn request_host_history_discovery(state: &Arc<MasterStateInner>) {
+    use std::sync::atomic::Ordering;
+    // Bit 0 owns the single worker; bit 1 requests another pass. Every
+    // trigger honors startup-failure backoff. The worker's idle transition
+    // is atomic with respect to requests, even on COM threads.
+    if state.history_discovery_state.fetch_or(3, Ordering::AcqRel) & 1 != 0 {
+        return;
+    }
+    let guard = Arc::clone(&state.history_refresh).try_lock_owned().ok();
+    let state = Arc::clone(state);
+    tokio::task::spawn_local(async move {
+        // Survives the short-lived control client; overlapping windows share one refresh.
+        let _guard = match guard {
+            Some(guard) => guard,
+            None => Arc::clone(&state.history_refresh).lock_owned().await,
+        };
+        loop {
+            state
+                .history_discovery_state
+                .fetch_and(!2, Ordering::AcqRel);
+            state
+                .history_discovery_errors
+                .lock()
+                .await
+                .retain(|key, _| key == "custom-agent-catalog");
+            let allowed_ids = state.allowed_agent_ids.clone();
+            let discovery = tokio::task::spawn_blocking(move || {
+                let npx_available = crate::agent_check::host_npx_available();
+                host_history_agent_ids(allowed_ids.as_ref(), |agent_id| {
+                    let status =
+                        crate::agent_check::check_host_agent_availability(agent_id, npx_available);
+                    status.launch_ready || status.acp_bootstrap_available
+                })
+            })
+            .await;
+            match discovery {
+                Ok(agent_ids) => {
+                    let catalog = state.custom_agent_commands.lock().await;
+                    let custom_commands = catalog.commands();
+                    let agent_ids: Vec<&str> = agent_ids
+                        .into_iter()
+                        .chain(custom_commands.keys().map(String::as_str))
+                        .collect();
+                    let mut eligible_keys = HashSet::new();
+                    for id in &agent_ids {
+                        eligible_keys.insert(agent_cmd_key(
+                            &custom_commands.get(*id).cloned().unwrap_or_else(|| {
+                                crate::agent_registry::build_acp_command(id, None)
+                            }),
+                            Some(id),
+                            &crate::agent_source::AgentSource::Host,
+                        ));
+                    }
+                    state
+                        .history_discovery_retries
+                        .lock()
+                        .await
+                        .retain(|key, _| eligible_keys.contains(key));
+                    drop(catalog);
+                    refresh_host_history_agents(&state, &agent_ids).await;
+                }
+                Err(error) => {
+                    state
+                        .history_discovery_errors
+                        .lock()
+                        .await
+                        .insert("host-discovery".into(), HistoryRefreshFailure::Other);
+                    tracing::error!(target: "master_history", %error, "host agent availability check failed");
+                }
+            }
+            // Keep the last completed outcome during subsequent refreshes. Resetting
+            // to Loading on every snapshot request would prevent an empty list settling.
+            if publish_history_sync_status(&state).await {
+                broadcast_ext_to_helpers(
+                    &state,
+                    crate::session_registry::build_sessions_changed_notification(),
+                )
+                .await;
+            }
+            if state
+                .history_discovery_state
+                .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                // A pooled refresh can complete while the discovery broadcast
+                // awaits subscribers. Reconcile it after relinquishing worker
+                // ownership so its suppressed status update is not lost.
+                if update_history_sync_status(&state).await {
+                    broadcast_ext_to_helpers(
+                        &state,
+                        crate::session_registry::build_sessions_changed_notification(),
+                    )
+                    .await;
+                }
+                break;
+            }
+        }
+    });
+}
+
+fn request_history_retry(state: &Arc<MasterStateInner>, agent: Option<Arc<AgentCli>>) {
+    use std::sync::atomic::Ordering;
+
+    let state = Arc::clone(state);
+    tokio::task::spawn_local(async move {
+        let discover = agent.is_none();
+        let retained: Vec<_> = if discover {
+            state
+                .history_queries
+                .lock()
+                .await
+                .values()
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let agents = match agent.as_ref() {
+            Some(agent) => vec![Arc::clone(agent)],
+            None => state
+                .agents
+                .lock()
+                .await
+                .values()
+                .filter_map(|cell| cell.get().cloned())
+                .collect(),
+        };
+        let mut gates = Vec::new();
+        for gate in retained.into_iter().chain(
+            agents
+                .iter()
+                .map(|agent| Arc::clone(&agent.history_refresh.gate)),
+        ) {
+            if !gates.iter().any(|known| Arc::ptr_eq(known, &gate)) {
+                gates.push(gate);
+            }
+        }
+        for gate in gates {
+            let state = Arc::clone(&state);
+            let bound = agent.clone();
+            tokio::task::spawn_local(async move {
+                let mut refresh = gate.lock().await;
+                if bound
+                    .as_ref()
+                    .is_some_and(|agent| agent.history_refresh.retired.load(Ordering::Acquire))
+                {
+                    return;
+                }
+                let reopened = refresh.retry_paused_history();
+                drop(refresh);
+                let agents = match bound {
+                    Some(agent) => vec![agent],
+                    None => state
+                        .agents
+                        .lock()
+                        .await
+                        .values()
+                        .filter_map(|cell| cell.get())
+                        .filter(|agent| Arc::ptr_eq(&agent.history_refresh.gate, &gate))
+                        .cloned()
+                        .collect(),
+                };
+                for agent in agents {
+                    if agent.history_refresh.retired.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if reopened {
+                        tracing::info!(target: "master_history",
+                            agent_id = %agent.resolved_agent_id, agent_source = %agent.source,
+                            "explicit history retry reopened automatic recovery");
+                        agent.history_refresh.retry_requested.notify_one();
+                    }
+                    start_agent_history_worker(&state, &agent);
+                }
+            });
+        }
+        if discover {
+            request_host_history_refresh(&state);
+        }
+    });
+}
+
+/// Ordinary reads never contact agents. Only an explicit rescan may refresh.
+async fn handle_sessions_list(
+    state: &std::sync::Arc<MasterStateInner>,
+    agent: Option<&Arc<AgentCli>>,
+    parsed: &crate::session_registry::SessionsListParams,
+) -> acp::Result<acp::schema::v1::ExtResponse> {
+    handle_sessions_list_with_probe(state, agent, parsed, |mut sessions| async move {
+        crate::session_watcher::copilot_status::enrich_snapshot(&mut sessions).await;
+        sessions
+    })
+    .await
+}
+
+async fn handle_sessions_list_with_probe<F, Fut>(
+    state: &std::sync::Arc<MasterStateInner>,
+    agent: Option<&Arc<AgentCli>>,
+    parsed: &crate::session_registry::SessionsListParams,
+    probe: F,
+) -> acp::Result<acp::schema::v1::ExtResponse>
+where
+    F: FnOnce(Vec<crate::session_registry::SessionInfo>) -> Fut,
+    Fut: std::future::Future<Output = Vec<crate::session_registry::SessionInfo>>,
+{
+    if parsed.retry_history && !parsed.rescan {
+        return Err(acp::Error::invalid_params().data("history retry requires an explicit rescan"));
+    }
+    if parsed.rescan {
+        if parsed.retry_history {
+            request_history_retry(state, agent.cloned());
+        } else if let Some(agent) = agent {
+            // F5 shares the bound source's worker, but the helper's ACP
+            // dispatch must never wait behind a slow history request.
+            start_agent_history_worker(state, agent);
+        } else {
+            request_host_history_refresh(state);
         }
     }
 
-    let mut sessions = state.registry.snapshot().await;
-    if let Some(agent) = agent {
-        if sessions
+    // Read readiness first so a refresh cannot pair an old empty snapshot with
+    // its newly published Ready status.
+    let history_status = *state.history_status.borrow();
+    let snapshot = state.registry.snapshot().await;
+    let mut candidates: std::collections::HashMap<_, _> = snapshot
+        .iter()
+        .filter(|row| crate::session_watcher::copilot_status::eligible(row))
+        .map(|row| {
+            (
+                crate::session_registry::SessionIdentity::from_info(row),
+                row.clone(),
+            )
+        })
+        .collect();
+    let evidence: std::collections::HashMap<_, _> = probe(snapshot)
+        .await
+        .into_iter()
+        .filter(|row| row.status == Some(crate::agent_sessions::AgentStatus::InUse))
+        .filter_map(|row| {
+            let identity = crate::session_registry::SessionIdentity::from_info(&row);
+            candidates
+                .remove(&identity)
+                .map(|original| (identity, original))
+        })
+        .collect();
+    // Reconcile before collecting panes: registrations made during the probe
+    // need ownership queries too. Apply external evidence only to unchanged
+    // historical rows, never resurrecting removed rows or overriding new bindings.
+    let mut sessions = state.registry.effective_snapshot().await;
+    for row in &mut sessions {
+        let identity = crate::session_registry::SessionIdentity::from_info(row);
+        if evidence.get(&identity) == Some(row) {
+            row.status = Some(crate::agent_sessions::AgentStatus::InUse);
+        }
+        row.owner_window_id = None;
+        row.background_tab = None;
+    }
+
+    // Enrich only the response copy; pane/window attribution is not registry state.
+    if let Some(wt) = state.wt.as_ref() {
+        use crate::agent_sessions::AgentStatus;
+        use futures::{stream, StreamExt};
+        let panes: std::collections::HashSet<uuid::Uuid> = sessions
             .iter()
-            .any(crate::session_registry::title_is_synthetic)
-        {
-            let titles = host_titles_via_acp(agent).await;
-            // Re-snapshot only when a title actually changed; the common steady-state
-            // (no synthetic rows, or nothing to upgrade) reuses the first snapshot.
-            if refresh_synthetic_titles_from(&*state.registry, &titles).await {
-                sessions = state.registry.snapshot().await;
+            .filter(|row| {
+                matches!(
+                    row.status,
+                    Some(
+                        AgentStatus::Idle
+                            | AgentStatus::Working
+                            | AgentStatus::Attention
+                            | AgentStatus::Error
+                    )
+                )
+            })
+            .filter_map(|row| row.pane_session_id.as_deref())
+            .filter_map(|pane| uuid::Uuid::parse_str(pane).ok())
+            .filter(|pane| !pane.is_nil())
+            .collect();
+        let mut requests = stream::iter(panes)
+            .map(|pane| async move {
+                let result = wt
+                    .request(
+                        "get_pane_context",
+                        serde_json::json!({
+                            "session_id": pane.to_string(), "max_lines": 0, "max_chars": 0
+                        }),
+                    )
+                    .await;
+                (pane, result)
+            })
+            .buffer_unordered(8);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut owners = std::collections::HashMap::new();
+        loop {
+            match tokio::time::timeout_at(deadline, requests.next()).await {
+                Ok(Some((pane, Ok(context)))) => {
+                    if let Some(window_id) = pane_context_owner_window(pane, &context) {
+                        owners.insert(
+                            pane,
+                            (window_id, pane_context_background_tab(pane, &context)),
+                        );
+                    } else {
+                        tracing::warn!(target: "master_history", %pane, "pane ownership context invalid; retaining unattributed status");
+                    }
+                }
+                Ok(Some((pane, Err(error)))) => {
+                    tracing::debug!(target: "master_history", %pane, %error, "pane ownership unavailable; retaining unattributed status");
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    tracing::warn!(target: "master_history", "pane ownership snapshot timed out; retaining unresolved statuses");
+                    break;
+                }
+            }
+        }
+        for row in &mut sessions {
+            if !matches!(
+                row.status,
+                Some(
+                    AgentStatus::Idle
+                        | AgentStatus::Working
+                        | AgentStatus::Attention
+                        | AgentStatus::Error
+                )
+            ) {
+                continue;
+            }
+            if let Some((window_id, background_tab)) = row
+                .pane_session_id
+                .as_deref()
+                .and_then(|pane| uuid::Uuid::parse_str(pane).ok())
+                .and_then(|pane| owners.get(&pane).copied())
+            {
+                row.owner_window_id = Some(window_id);
+                row.background_tab = background_tab;
             }
         }
     }
 
     sessions.sort_by(|l, r| l.session_id.0.cmp(&r.session_id.0));
-    let raw = crate::session_registry::build_sessions_list_response(sessions);
+    let hook_owners = state.hook_owned.lock().await.clone();
+    let (pane_statuses, native_pane_observations) = state
+        .registry
+        .pane_status_snapshot_with_hook_owners(&hook_owners)
+        .await;
+    let raw = crate::session_registry::build_sessions_list_response(
+        sessions,
+        Some(history_status.status),
+        history_status.error_kind,
+        native_pane_observations,
+        state.native_observation_receiver_generation,
+        state.native_observation_receiver_generation.map(|_| {
+            state
+                .native_observation_listener_ready
+                .load(std::sync::atomic::Ordering::Acquire)
+        }),
+        pane_statuses,
+    );
+    let mut response: serde_json::Value =
+        serde_json::from_str(raw.get()).expect("serialized sessions response is valid JSON");
+    response["program_badge_dispositions"] =
+        serde_json::json!(state.registry.program_badge_dispositions().await);
+    let raw = serde_json::value::to_raw_value(&response).expect("JSON value serializes");
     Ok(acp::schema::v1::ExtResponse::new(raw.into()))
+}
+
+fn pane_context_owner_window(pane: uuid::Uuid, context: &serde_json::Value) -> Option<u64> {
+    let pane_context = context.get("pane")?.as_object()?;
+    let returned_pane = uuid::Uuid::parse_str(pane_context.get("session_id")?.as_str()?).ok()?;
+    if pane.is_nil() || returned_pane != pane {
+        return None;
+    }
+    pane_context
+        .get("window_id")?
+        .as_u64()
+        .filter(|window| *window != 0)
+}
+
+fn pane_context_background_tab(pane: uuid::Uuid, context: &serde_json::Value) -> Option<bool> {
+    pane_context_owner_window(pane, context)?;
+    context.get("pane")?.get("is_background_tab")?.as_bool()
+}
+
+#[cfg(test)]
+mod history_background_tests {
+    use super::pane_context_background_tab;
+
+    #[test]
+    fn membership_requires_bound_context_and_typed_boolean() {
+        let pane = uuid::Uuid::new_v4();
+        for expected in [true, false] {
+            let context = serde_json::json!({
+                "pane": { "session_id": pane.to_string(), "window_id": 42, "is_background_tab": expected }
+            });
+            assert_eq!(pane_context_background_tab(pane, &context), Some(expected));
+        }
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!("false"),
+            serde_json::json!(0),
+        ] {
+            let context = serde_json::json!({
+                "pane": { "session_id": pane.to_string(), "window_id": 42, "is_background_tab": value }
+            });
+            assert_eq!(pane_context_background_tab(pane, &context), None);
+        }
+        for context in [
+            serde_json::json!({"pane": { "session_id": pane.to_string(), "window_id": 42 }}),
+            serde_json::json!({"pane": { "session_id": uuid::Uuid::new_v4().to_string(), "window_id": 42, "is_background_tab": true }}),
+            serde_json::json!({"pane": { "session_id": pane.to_string(), "window_id": 0, "is_background_tab": true }}),
+            serde_json::json!({"is_background_tab": true}),
+        ] {
+            assert_eq!(pane_context_background_tab(pane, &context), None);
+        }
+    }
+}
+
+async fn handle_source_pane_session_by_pane(
+    state: &std::sync::Arc<MasterStateInner>,
+    parsed: &crate::session_registry::SourcePaneSessionByPaneParams,
+) -> acp::Result<acp::schema::v1::ExtResponse> {
+    let session_id = state
+        .registry
+        .lookup_active_by_pane(&parsed.pane_session_id)
+        .await
+        .map(|info| info.session_id);
+    let raw = crate::session_registry::build_source_pane_session_by_pane_response(session_id);
+    Ok(acp::schema::v1::ExtResponse::new(raw.into()))
+}
+
+struct SessionActivationReceipt {
+    params: crate::session_registry::SessionActivateParams,
+    response: crate::session_registry::SessionActivateResponse,
+}
+
+struct PendingSidebarResume<'a> {
+    reservations: &'a std::sync::Mutex<HashMap<crate::session_registry::SessionIdentity, String>>,
+    identity: crate::session_registry::SessionIdentity,
+    // A delayed completion must not release a newer activation's reservation.
+    token: String,
+}
+
+impl PendingSidebarResume<'_> {
+    fn release(&mut self) {
+        let mut reservations = self
+            .reservations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if reservations.get(&self.identity) == Some(&self.token) {
+            reservations.remove(&self.identity);
+        }
+    }
+}
+
+async fn release_pending_sidebar_resume_for_binding(
+    state: &MasterStateInner,
+    session_id: &str,
+    pane_session_id: &str,
+) {
+    let session_id = acp::schema::v1::SessionId::new(session_id);
+    let identities = state
+        .pending_sidebar_resumes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|(identity, _)| identity.session_id == session_id)
+        .map(|(identity, token)| (identity.clone(), token.clone()))
+        .collect::<Vec<_>>();
+    let pane_key = crate::agent_sessions::pane_key(pane_session_id);
+    for (identity, token) in identities {
+        let binding_matches = state
+            .registry
+            .lookup_identity(&identity)
+            .await
+            .is_some_and(|row| {
+                row.pane_session_id.as_deref().is_some_and(|registered| {
+                    crate::agent_sessions::pane_key(registered) == pane_key
+                })
+            });
+        if binding_matches {
+            let mut reservations = state
+                .pending_sidebar_resumes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if reservations.get(&identity) == Some(&token) {
+                reservations.remove(&identity);
+            }
+        }
+    }
+}
+
+fn encode_session_activation(
+    response: &crate::session_registry::SessionActivateResponse,
+) -> acp::schema::v1::ExtResponse {
+    let raw = serde_json::value::to_raw_value(response)
+        .expect("SessionActivateResponse serialization is infallible");
+    acp::schema::v1::ExtResponse::new(raw.into())
+}
+
+fn read_session_activation_receipt(
+    receipt: &SessionActivationReceipt,
+    params: &crate::session_registry::SessionActivateParams,
+) -> acp::Result<acp::schema::v1::ExtResponse> {
+    if receipt.params != *params {
+        return Err(acp::Error::invalid_params()
+            .data("activation ID belongs to a different session or window"));
+    }
+    Ok(encode_session_activation(&receipt.response))
+}
+
+async fn handle_session_activation_status(
+    state: &MasterStateInner,
+    parsed: &crate::session_registry::SessionActivateParams,
+) -> acp::Result<acp::schema::v1::ExtResponse> {
+    let receipts = state.session_activation_receipts.lock().await;
+    if let Some(receipt) = receipts.get(&parsed.activation_id) {
+        return read_session_activation_receipt(receipt, parsed);
+    }
+    Ok(encode_session_activation(
+        &crate::session_registry::SessionActivateResponse {
+            activation_id: parsed.activation_id.clone(),
+            state: crate::session_registry::SessionActivationState::Unknown,
+            action: String::new(),
+            accepted: false,
+            launched: false,
+            detail: None,
+        },
+    ))
+}
+
+async fn handle_session_activate(
+    state: &Arc<MasterStateInner>,
+    parsed: &crate::session_registry::SessionActivateParams,
+) -> acp::Result<acp::schema::v1::ExtResponse> {
+    use crate::session_registry::{SessionActivateResponse, SessionActivationState};
+
+    let mut receipts = state.session_activation_receipts.lock().await;
+    if let Some(receipt) = receipts.get(&parsed.activation_id) {
+        return read_session_activation_receipt(receipt, parsed);
+    }
+    if parsed.window_id == 0 || parsed.activation_id.trim().is_empty() {
+        return Err(acp::Error::invalid_params().data("activation target is incomplete"));
+    }
+    if receipts.len() >= 256 {
+        // Never evict in-flight operations. A missing status receipt is unknown,
+        // not permission for the client to dispatch the operation again.
+        let completed = receipts
+            .iter()
+            .find(|(_, receipt)| receipt.response.state != SessionActivationState::Pending)
+            .map(|(id, _)| id.clone());
+        if let Some(id) = completed {
+            receipts.remove(&id);
+        } else {
+            return Err(acp::Error::internal_error().data("too many pending session activations"));
+        }
+    }
+    receipts.insert(
+        parsed.activation_id.clone(),
+        SessionActivationReceipt {
+            params: parsed.clone(),
+            response: SessionActivateResponse {
+                activation_id: parsed.activation_id.clone(),
+                state: SessionActivationState::Pending,
+                action: String::new(),
+                accepted: false,
+                launched: false,
+                detail: None,
+            },
+        },
+    );
+    drop(receipts);
+
+    // The master owns completion even if the short-lived CLI disconnects.
+    let state = state.clone();
+    let parsed = parsed.clone();
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_local(async move {
+        let response = execute_session_activation(&state, &parsed).await;
+        state.session_activation_receipts.lock().await.insert(
+            parsed.activation_id.clone(),
+            SessionActivationReceipt {
+                params: parsed,
+                response: response.clone(),
+            },
+        );
+        // A disconnected caller retrieves the receipt through the status method.
+        let _ = sender.send(response);
+    });
+    let response = receiver.await.map_err(|error| {
+        tracing::error!(%error, "session activation worker did not complete");
+        acp::Error::internal_error().data("session activation outcome is unknown")
+    })?;
+    Ok(encode_session_activation(&response))
+}
+
+async fn execute_session_activation(
+    state: &MasterStateInner,
+    parsed: &crate::session_registry::SessionActivateParams,
+) -> crate::session_registry::SessionActivateResponse {
+    use crate::agent_sessions::{AgentStatus, SessionOrigin};
+    use crate::session_mgmt::{
+        decide_enter_action, liveness_from_status, EnterAction, RowSnapshot,
+    };
+
+    macro_rules! respond {
+        ($action:expr, $accepted:expr, $detail:expr) => {
+            respond!($action, $accepted, $detail, Complete)
+        };
+        ($action:expr, $accepted:expr, $detail:expr, $state:ident) => {{
+            crate::session_registry::SessionActivateResponse {
+                activation_id: parsed.activation_id.clone(),
+                state: crate::session_registry::SessionActivationState::$state,
+                action: $action.to_string(),
+                accepted: $accepted,
+                launched: false,
+                detail: $detail,
+            }
+        }};
+    }
+    let failed = |action: &str, error: anyhow::Error| {
+        let mut response = respond!(action, false, Some(error.to_string()));
+        if crate::shell::wt_channel::request_outcome_unknown(&error) {
+            response.state = crate::session_registry::SessionActivationState::Unknown;
+        }
+        response
+    };
+    let focus = |pane_session_id: String| async move {
+        let Some(wt) = state.wt.as_ref() else {
+            return respond!(
+                "focus",
+                false,
+                Some("Terminal activation service is unavailable.".to_string())
+            );
+        };
+        match wt
+            .request(
+                "focus_pane",
+                serde_json::json!({ "session_id": pane_session_id }),
+            )
+            .await
+        {
+            Ok(_) => respond!("focus", true, None),
+            Err(error) => failed("focus", error),
+        }
+    };
+
+    let Some(mut row) = state.registry.lookup_identity(&parsed.identity).await else {
+        return respond!(
+            "not_found",
+            false,
+            Some("The selected session is no longer available.".to_string())
+        );
+    };
+    let status = row.status.clone().unwrap_or(AgentStatus::Historical);
+    let liveness = liveness_from_status(&status, row.pane_session_id.clone());
+    // Focusing an existing live pane does not require a launchable provider.
+    if let crate::session_mgmt::Liveness::Live {
+        pane_session_id: Some(pane_session_id),
+    } = &liveness
+    {
+        if !pane_session_id.is_empty() {
+            return focus(pane_session_id.clone()).await;
+        }
+    }
+    let Some(cli_source) = row.cli_source.clone() else {
+        return respond!(
+            "not_resumable",
+            false,
+            Some("The selected session has no known provider.".to_string())
+        );
+    };
+    let provider_id = cli_source.canonical_provider_id();
+    let profile = provider_id
+        .as_deref()
+        .map(crate::agent_registry::lookup_profile_by_id);
+    let host_custom_profile = matches!(row.location, crate::agent_sessions::SessionLocation::Host)
+        && provider_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("custom:"));
+    if !host_custom_profile
+        && profile.is_none_or(|profile| profile.id == crate::agent_registry::DEFAULT_PROFILE.id)
+    {
+        return respond!(
+            "not_resumable",
+            false,
+            Some("The selected session provider is unavailable.".to_string())
+        );
+    }
+    let mut action = decide_enter_action(&RowSnapshot {
+        origin: row.origin.clone().unwrap_or(SessionOrigin::Unknown),
+        liveness,
+        key: row.session_id.to_string(),
+        cli_source: cli_source.clone(),
+        load_session_capability: crate::session_mgmt::LoadSessionCapability::Unknown,
+        cli_supports_resume_flag: host_custom_profile
+            || matches!(row.location, crate::agent_sessions::SessionLocation::Host)
+            || profile.is_some_and(|profile| !profile.resume_flag.is_empty()),
+        cli_can_resume_acp_sessions: profile
+            .is_some_and(|profile| profile.cli_can_resume_acp_sessions),
+        is_wsl: row.location.is_wsl(),
+    });
+    if matches!(
+        action,
+        EnterAction::NotResumable {
+            reason: crate::session_mgmt::NotResumableReason::LiveWithoutPane
+        }
+    ) && row
+        .origin
+        .as_ref()
+        .is_none_or(|origin| *origin == SessionOrigin::Unknown)
+        && (matches!(row.location, crate::agent_sessions::SessionLocation::Host)
+            || profile.is_some_and(|profile| !profile.resume_flag.is_empty()))
+    {
+        // This is an explicit sidebar activation, not evidence of external
+        // ownership. Native hook admission leaves origin unset, which has
+        // the same Unknown meaning as the routing snapshot above. A bound
+        // pane always keeps the focus-only path.
+        action = EnterAction::ResumeCliFlag {
+            key: row.session_id.to_string(),
+            cli: cli_source.clone(),
+        };
+    }
+
+    match action {
+        EnterAction::Focus { pane_session_id } => focus(pane_session_id).await,
+        EnterAction::ResumeInAgentPane { .. } => {
+            let provider_id = provider_id.expect("known provider was checked above");
+            let (agent_source, wsl_distro) = match &row.location {
+                crate::agent_sessions::SessionLocation::Host => ("host", None),
+                crate::agent_sessions::SessionLocation::Wsl { distro } => {
+                    if !crate::agent_source::is_safe_wsl_distro_name(distro) {
+                        return respond!(
+                            "resume_agent_pane",
+                            false,
+                            Some("The selected session has an invalid WSL source.".to_string())
+                        );
+                    }
+                    ("wsl", Some(distro.as_str()))
+                }
+                crate::agent_sessions::SessionLocation::Unknown => {
+                    return respond!(
+                        "resume_agent_pane",
+                        false,
+                        Some("The selected session location is unknown.".to_string())
+                    );
+                }
+            };
+            if state
+                .registry
+                .mark_resume_dispatched_identity(&parsed.identity)
+                .await
+                .is_none()
+            {
+                return respond!(
+                    "resume_agent_pane",
+                    false,
+                    Some("The selected session changed before it could be resumed.".to_string())
+                );
+            }
+            let event = serde_json::json!({
+                "type": "event",
+                "method": "resume_in_new_agent_tab",
+                "params": {
+                    "sidebar_activation_id": parsed.activation_id,
+                    "window_id": parsed.window_id.to_string(),
+                    "session_id": row.session_id.to_string(),
+                    "cwd": row.cwd.to_string_lossy(),
+                    "agent_id": provider_id,
+                    "agent_source": agent_source,
+                    "wsl_distro": wsl_distro.unwrap_or_default(),
+                }
+            });
+            crate::wt_protocol_events::send(event.to_string());
+            respond!("resume_agent_pane", true, None)
+        }
+        EnterAction::ResumeCliFlag { .. } => {
+            let Some(wt) = state.wt.as_ref() else {
+                return respond!(
+                    "resume_cli",
+                    false,
+                    Some("Terminal activation service is unavailable.".to_string())
+                );
+            };
+            let provider_id = provider_id.expect("known provider was checked above");
+            if provider_id == crate::agent_registry::ANTIGRAVITY_AGENT_ID
+                && !crate::agent_sessions::is_safe_cli_resume_id(row.session_id.0.as_ref())
+            {
+                return respond!(
+                    "resume_cli",
+                    false,
+                    Some("The selected session has an invalid CLI resume identifier.".to_string())
+                );
+            }
+            // This allowlist governs ACP provider spawning. Custom native
+            // launches carry no command from the peer: Terminal resolves its
+            // configured profile and enforces AllowCustomAgents itself.
+            if !host_custom_profile
+                && state
+                    .allowed_agent_ids
+                    .as_ref()
+                    .is_some_and(|allowed| !allowed.contains(&provider_id))
+            {
+                return respond!(
+                    "resume_cli",
+                    false,
+                    Some("The selected session provider is blocked by policy.".to_string())
+                );
+            }
+            // Serialize the reservation with hooks, but do not hold the
+            // lifecycle gate over create_tab: a session-start hook can arrive
+            // while the terminal is creating the pane and must be able to bind.
+            let lifecycle_gate = session_lifecycle_gate(state, &row.session_id).await;
+            let lifecycle_guard = lifecycle_gate.lock().await;
+            let Some(current) = state.registry.lookup_identity(&parsed.identity).await else {
+                return respond!(
+                    "resume_cli",
+                    false,
+                    Some("The selected session is no longer available.".to_string())
+                );
+            };
+            let current_status = current.status.clone().unwrap_or(AgentStatus::Historical);
+            if let crate::session_mgmt::Liveness::Live {
+                pane_session_id: Some(pane_session_id),
+            } = liveness_from_status(&current_status, current.pane_session_id.clone())
+            {
+                if !pane_session_id.is_empty() {
+                    drop(lifecycle_guard);
+                    return focus(pane_session_id).await;
+                }
+            }
+            let current_origin = current
+                .origin
+                .clone()
+                .unwrap_or(SessionOrigin::Unknown);
+            let mut current_action = decide_enter_action(&RowSnapshot {
+                origin: current_origin.clone(),
+                liveness: liveness_from_status(
+                    &current_status,
+                    current.pane_session_id.clone(),
+                ),
+                key: current.session_id.to_string(),
+                cli_source: current.cli_source.clone().unwrap_or_else(|| cli_source.clone()),
+                load_session_capability: crate::session_mgmt::LoadSessionCapability::Unknown,
+                cli_supports_resume_flag: host_custom_profile
+                    || matches!(current.location, crate::agent_sessions::SessionLocation::Host)
+                    || profile.is_some_and(|profile| !profile.resume_flag.is_empty()),
+                cli_can_resume_acp_sessions: profile
+                    .is_some_and(|profile| profile.cli_can_resume_acp_sessions),
+                is_wsl: current.location.is_wsl(),
+            });
+            if matches!(
+                current_action,
+                EnterAction::NotResumable {
+                    reason: crate::session_mgmt::NotResumableReason::LiveWithoutPane
+                }
+            ) && current_origin == SessionOrigin::Unknown
+                && (matches!(current.location, crate::agent_sessions::SessionLocation::Host)
+                    || profile.is_some_and(|profile| !profile.resume_flag.is_empty()))
+            {
+                current_action = EnterAction::ResumeCliFlag {
+                    key: current.session_id.to_string(),
+                    cli: current.cli_source.clone().unwrap_or_else(|| cli_source.clone()),
+                };
+            }
+            if !matches!(current_action, EnterAction::ResumeCliFlag { .. }) {
+                return respond!(
+                    "not_resumable",
+                    false,
+                    Some(format!(
+                        "The selected session cannot be activated: {:?}.",
+                        match current_action {
+                            EnterAction::NotResumable { reason } => reason,
+                            _ => crate::session_mgmt::NotResumableReason::LiveWithoutPane,
+                        }
+                    ))
+                );
+            }
+            row = current;
+            let commandline = match &row.location {
+                crate::agent_sessions::SessionLocation::Host => Ok(String::new()),
+                crate::agent_sessions::SessionLocation::Wsl { distro } => {
+                    let runtimes = crate::coordinator::default_delegate_agent_runtimes(
+                        Some(&provider_id),
+                        None,
+                        None,
+                    );
+                    let runtime = &runtimes[0];
+                    if provider_id == crate::agent_registry::ANTIGRAVITY_AGENT_ID
+                        && !crate::agent_source::is_safe_wsl_distro_name(distro)
+                    {
+                        return respond!(
+                            "resume_cli",
+                            false,
+                            Some("The selected session has an invalid WSL source.".to_string())
+                        );
+                    }
+                    if distro.trim().is_empty() || !row.cwd.to_string_lossy().starts_with('/') {
+                        return respond!(
+                            "resume_cli",
+                            false,
+                            Some("The selected WSL session has no valid distro or working directory.".to_string())
+                        );
+                    }
+                    crate::coordinator::build_wsl_delegate_resume_commandline(
+                        runtime,
+                        &row.session_id.to_string(),
+                    )
+                    .map(|command| {
+                        format!(
+                            "wsl.exe -d {} --cd {} -- bash -lc {}",
+                            crate::coordinator::quote_windows_commandline_arg(distro),
+                            crate::coordinator::quote_windows_commandline_arg(
+                                &row.cwd.to_string_lossy()
+                            ),
+                            crate::coordinator::quote_windows_commandline_arg(&command)
+                        )
+                    })
+                }
+                crate::agent_sessions::SessionLocation::Unknown => {
+                    return respond!(
+                        "resume_cli",
+                        false,
+                        Some("The selected session location is unknown.".to_string())
+                    );
+                }
+            };
+            let commandline = match commandline {
+                Ok(commandline) => commandline,
+                Err(error) => return failed("resume_cli", error),
+            };
+            let mut params = serde_json::json!({
+                "window_id": parsed.window_id,
+                "commandline": commandline,
+                "background": true,
+                "native_agent_provider_id": provider_id,
+            });
+            if matches!(row.location, crate::agent_sessions::SessionLocation::Host) {
+                params["native_profile_resume"] = serde_json::json!({
+                    "agent_id": provider_id,
+                    "session_id": row.session_id.to_string(),
+                });
+            }
+            if matches!(row.location, crate::agent_sessions::SessionLocation::Host)
+                && !row.cwd.as_os_str().is_empty()
+            {
+                params["cwd"] = serde_json::Value::String(row.cwd.to_string_lossy().to_string());
+            }
+            if let Some(title) = row.title.as_ref().filter(|title| !title.trim().is_empty()) {
+                params["title"] = serde_json::Value::String(title.clone());
+            }
+            let mut reservation = {
+                let mut pending = state
+                    .pending_sidebar_resumes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if pending.contains_key(&parsed.identity) {
+                    drop(lifecycle_guard);
+                    return respond!(
+                        "resume_cli",
+                        false,
+                        Some("The selected session is already being resumed.".to_string())
+                    );
+                }
+                let token = uuid::Uuid::new_v4().to_string();
+                pending.insert(parsed.identity.clone(), token.clone());
+                PendingSidebarResume {
+                    reservations: &state.pending_sidebar_resumes,
+                    identity: parsed.identity.clone(),
+                    token,
+                }
+            };
+            drop(lifecycle_guard);
+            match wt.request("create_tab", params).await {
+                Ok(result) => {
+                    let lifecycle_guard = lifecycle_gate.lock().await;
+                    let Some(pane_session_id) = result
+                        .get("session_id")
+                        .or_else(|| result.get("SessionId"))
+                        .or_else(|| result.get("sessionId"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(|value| {
+                            value
+                                .trim()
+                                .trim_matches(|ch| ch == '{' || ch == '}')
+                                .to_string()
+                        })
+                        .filter(|value| !value.is_empty())
+                    else {
+                        drop(lifecycle_guard);
+                        return respond!(
+                            "resume_cli",
+                            false,
+                            Some("The created tab did not return a pane ID.".to_string()),
+                            Unknown
+                        );
+                    };
+                    let binding_changed = state
+                        .registry
+                        .assign_resume_pane_identity(&parsed.identity, pane_session_id.clone())
+                        .await;
+                    if let Some(current) = state
+                        .registry
+                        .lookup_identity(&parsed.identity)
+                        .await
+                        .filter(|current| {
+                            current.status == Some(AgentStatus::Historical)
+                                && current.pane_session_id.is_none()
+                        })
+                    {
+                        reservation.release();
+                        state.hook_owned.lock().await.remove(&parsed.identity);
+                        state.born_bound.lock().await.remove(&row.session_id);
+                        drop(lifecycle_guard);
+                        tracing::warn!(
+                            target: "master",
+                            session_id = %row.session_id,
+                            pane_session_id,
+                            "resume pane failed before the session started"
+                        );
+                        broadcast_session_status_change(state, None).await;
+                        return respond!(
+                            "resume_cli",
+                            false,
+                            Some(format!(
+                                "The session could not be resumed: {}",
+                                current.last_error.as_deref().unwrap_or("connection failed")
+                            ))
+                        );
+                    }
+                    // No change can mean a real hook already established the exact binding.
+                    if !binding_changed
+                        && !state
+                            .registry
+                            .lookup_identity(&parsed.identity)
+                            .await
+                            .is_some_and(|current| {
+                                current.pane_session_id.as_deref().is_some_and(|pane| {
+                                    crate::agent_sessions::pane_key(pane)
+                                        == crate::agent_sessions::pane_key(&pane_session_id)
+                                })
+                            })
+                    {
+                        drop(lifecycle_guard);
+                        return respond!(
+                            "resume_cli",
+                            false,
+                            Some(
+                                "The created pane could not be bound to the selected session."
+                                    .to_string()
+                            ),
+                            Unknown
+                        );
+                    }
+                    // A new native binding needs the same watcher ownership as
+                    // /sessions resume. An earlier hook on this exact pane wins.
+                    if binding_changed
+                        && matches!(row.location, crate::agent_sessions::SessionLocation::Host)
+                        && row.session_universe.is_none()
+                        && state
+                            .registry
+                            .lookup(&row.session_id)
+                            .await
+                            .is_some_and(|current| {
+                                crate::session_registry::SessionIdentity::from_info(&current)
+                                    == parsed.identity
+                            })
+                    {
+                        state.hook_owned.lock().await.remove(&parsed.identity);
+                        state.born_bound.lock().await.insert(row.session_id.clone());
+                    }
+                    reservation.release();
+                    drop(lifecycle_guard);
+                    broadcast_session_status_change(state, None).await;
+                    if let Some(binding) = crate::wt_protocol_events::resumed_pane_binding_event(
+                        &provider_id,
+                        row.session_id.0.as_ref(),
+                        &pane_session_id,
+                        &row.location,
+                        Some(row.cwd.to_string_lossy().as_ref()),
+                    ) {
+                        crate::wt_protocol_events::send(binding);
+                    }
+                    let mut response = match wt
+                        .request(
+                            "focus_pane",
+                            serde_json::json!({ "session_id": pane_session_id }),
+                        )
+                        .await
+                    {
+                        Ok(_) => respond!("resume_cli", true, None),
+                        Err(error) => respond!(
+                            "resume_cli",
+                            false,
+                            Some(format!(
+                                "The session was created but could not be focused: {error}"
+                            ))
+                        ),
+                    };
+                    response.launched = true;
+                    response
+                }
+                Err(error) => {
+                    if !crate::shell::wt_channel::request_outcome_unknown(&error) {
+                        reservation.release();
+                    }
+                    failed("resume_cli", error)
+                }
+            }
+        }
+        EnterAction::NotResumable { reason } => respond!(
+            "not_resumable",
+            false,
+            Some(format!(
+                "The selected session cannot be activated: {reason:?}."
+            ))
+        ),
+    }
 }
 
 /// Pure async handler for the `intellterm.wta/session_hook` ExtRequest.
@@ -6463,9 +9930,39 @@ async fn handle_sessions_list(
 /// master's snapshot, so the upgrade must happen here.
 ///
 async fn handle_session_hook(
-    state: &MasterStateInner,
+    state: &Arc<MasterStateInner>,
     event: crate::agent_sessions::SessionEvent,
     is_born_bound: bool,
+) -> acp::Result<acp::schema::v1::ExtResponse> {
+    if let crate::agent_sessions::SessionEvent::ShellPrompt {
+        pane_session_id,
+        key,
+        context,
+    } = &event
+    {
+        let applied = reconcile_master_shell_prompt(
+            state,
+            pane_session_id,
+            context.as_ref(),
+            Some(key),
+        )
+        .await;
+        return Ok(crate::session_registry::build_session_hook_response(applied));
+    }
+    handle_session_event(
+        state,
+        event,
+        is_born_bound,
+        crate::agent_sessions::SessionLocation::Host,
+    )
+    .await
+}
+
+async fn handle_session_event(
+    state: &Arc<MasterStateInner>,
+    event: crate::agent_sessions::SessionEvent,
+    is_born_bound: bool,
+    birth_location: crate::agent_sessions::SessionLocation,
 ) -> acp::Result<acp::schema::v1::ExtResponse> {
     // Split by event kind so field diagnosis of session-state bugs survives at
     // the default release level: terminal/lifecycle transitions (session
@@ -6481,6 +9978,8 @@ async fn handle_session_hook(
             &event,
             SessionEvent::SessionStarted { .. }
                 | SessionEvent::SessionStopped { .. }
+                | SessionEvent::SessionStoppedIfOwner { .. }
+                | SessionEvent::SessionUnbound { .. }
                 | SessionEvent::ConnectionFailed { .. }
                 | SessionEvent::PaneClosed { .. }
         );
@@ -6491,18 +9990,19 @@ async fn handle_session_hook(
         }
     }
 
-    let (applied, refresh_key) = apply_master_session_event(state, event, is_born_bound).await;
-    let title_upgraded = if let Some(key) = refresh_key {
-        try_refresh_title_via_acp(state, &acp::schema::v1::SessionId::new(key)).await
-    } else {
-        false
-    };
-    if applied || title_upgraded {
-        broadcast_ext_to_helpers(
+    let activity_only = session_event_is_activity_only(&event);
+    let status_key = session_event_status_key(state, &event).await;
+    let (applied, refresh_key) =
+        apply_master_session_event(state, event, is_born_bound, birth_location).await;
+    if applied {
+        broadcast_session_status_change(
             state,
-            crate::session_registry::build_sessions_changed_notification(),
+            status_key.as_deref().filter(|_| applied && activity_only),
         )
         .await;
+    }
+    if let Some(key) = refresh_key {
+        try_refresh_title_via_acp(state, &acp::schema::v1::SessionId::new(key)).await;
     }
 
     Ok(crate::session_registry::build_session_hook_response(
@@ -6519,9 +10019,140 @@ async fn handle_session_hook(
 /// path) or schedule it after returning to the COM event loop.
 async fn apply_master_session_event(
     state: &MasterStateInner,
-    event: crate::agent_sessions::SessionEvent,
+    mut event: crate::agent_sessions::SessionEvent,
     is_born_bound: bool,
+    birth_location: crate::agent_sessions::SessionLocation,
 ) -> (bool, Option<String>) {
+    let resume_binding = match &event {
+        crate::agent_sessions::SessionEvent::SessionStarted { key, pane_session_id, .. }
+        | crate::agent_sessions::SessionEvent::ResumePaneAssigned { key, pane_session_id } => {
+            Some((key.clone(), pane_session_id.clone()))
+        }
+        _ => None,
+    };
+    let result = apply_master_session_event_inner(state, event, is_born_bound, birth_location).await;
+    if let Some((session_id, pane_session_id)) = resume_binding {
+        release_pending_sidebar_resume_for_binding(state, &session_id, &pane_session_id).await;
+    }
+    result
+}
+
+async fn apply_master_session_event_inner(
+    state: &MasterStateInner,
+    mut event: crate::agent_sessions::SessionEvent,
+    is_born_bound: bool,
+    birth_location: crate::agent_sessions::SessionLocation,
+) -> (bool, Option<String>) {
+    use crate::agent_sessions::{pane_key, SessionEvent};
+    use crate::session_registry::{HistoryRowKey, SessionIdentity};
+
+    bind_interaction_epoch(&state.interactions, &mut event);
+    if let crate::agent_sessions::SessionEvent::QualifiedHook {
+        identity,
+        pane_session_id,
+        ..
+    } = &event
+    {
+        let identity = identity.clone();
+        let Some(row) = state.registry.lookup_identity(&identity).await else {
+            return (false, None);
+        };
+        let Some(cli_source) = row.cli_source.as_ref() else {
+            return (false, None);
+        };
+        let mut source = serde_json::json!({});
+        if let crate::agent_sessions::SessionLocation::Wsl { distro } = &row.location {
+            source["wsl_distro"] = serde_json::json!(distro);
+        }
+        if validate_master_hook_source(
+            state,
+            &source,
+            identity.session_id.0.as_ref(),
+            pane_session_id,
+            cli_source,
+        )
+        .await
+        .is_err()
+        {
+            return (false, None);
+        }
+        let gate = session_lifecycle_gate(state, &identity.session_id).await;
+        let _guard = gate.lock().await;
+        let applied = state.registry.apply_event(event).await;
+        if applied
+            && state
+                .registry
+                .lookup_identity(&identity)
+                .await
+                .is_some_and(|row| {
+                    crate::session_registry::SessionIdentity::from_info(&row) == identity
+                })
+        {
+            state.hook_owned.lock().await.insert(identity.clone());
+            state.born_bound.lock().await.remove(&identity.session_id);
+        }
+        return (applied, None);
+    }
+    if matches!(
+        &event,
+        crate::agent_sessions::SessionEvent::ToolStarting { .. }
+            | crate::agent_sessions::SessionEvent::ToolCompleted { .. }
+            | crate::agent_sessions::SessionEvent::ToolReturned { .. }
+            | crate::agent_sessions::SessionEvent::Notification { .. }
+            | crate::agent_sessions::SessionEvent::InteractionNotification { .. }
+    ) {
+        if let Some(key) = session_event_key(&event) {
+            if state
+                .registry
+                .snapshot()
+                .await
+                .iter()
+                .filter(|row| row.session_id.0.as_ref() == key)
+                .take(2)
+                .count()
+                > 1
+            {
+                return (false, None);
+            }
+        }
+    }
+    if let crate::agent_sessions::SessionEvent::QualifiedResume {
+        identity,
+        event: resume,
+    } = &event
+    {
+        let identity = identity.clone();
+        let failed = matches!(
+            resume,
+            crate::agent_sessions::QualifiedResumeEvent::Failed { .. }
+        );
+        let gate = session_lifecycle_gate(state, &identity.session_id).await;
+        let _guard = gate.lock().await;
+        if matches!(
+            resume,
+            crate::agent_sessions::QualifiedResumeEvent::Dispatched
+        ) && state.hook_owned.lock().await.contains(&identity)
+            && state.registry.has_in_use_hook_pane_owner(&identity).await
+        {
+            return (false, None);
+        }
+        let applied = state.registry.apply_event(event).await;
+        if applied && state.registry.lookup_identity(&identity).await.is_some() {
+            state.hook_owned.lock().await.remove(&identity);
+            if failed {
+                state.born_bound.lock().await.remove(&identity.session_id);
+            } else {
+                state.born_bound.lock().await.insert(identity.session_id);
+            }
+        }
+        return (applied, None);
+    }
+    if matches!(
+        &event,
+        crate::agent_sessions::SessionEvent::SessionRenamed { .. }
+    ) {
+        return (state.registry.apply_event(event).await, None);
+    }
     // Capture the session key BEFORE moving `event` into the reducer so
     // we can dispatch the post-apply title refresh against the right
     // row. Pane-keyed variants (PaneClosed, ConnectionFailed) don't
@@ -6529,6 +10160,48 @@ async fn apply_master_session_event(
     // Error, where the title is whatever it already was, so skipping
     // the refresh is fine.
     let refresh_key = session_event_key(&event).map(str::to_owned);
+    if matches!(
+        &event,
+        crate::agent_sessions::SessionEvent::ResumeDispatched { .. }
+            | crate::agent_sessions::SessionEvent::ResumePaneAssigned { .. }
+            | crate::agent_sessions::SessionEvent::ResumeFailed { .. }
+    ) && if let Some(key) = &refresh_key {
+        state
+            .registry
+            .snapshot()
+            .await
+            .iter()
+            .filter(|row| row.session_id.to_string() == *key)
+            .take(2)
+            .count()
+            > 1
+    } else {
+        true
+    } {
+        return (false, None);
+    }
+
+    if matches!(
+        &event,
+        crate::agent_sessions::SessionEvent::ResumeFailed { .. }
+    ) {
+        let Some(key) = &refresh_key else {
+            return (false, None);
+        };
+        let sid = acp::schema::v1::SessionId::new(key.clone());
+        let gate = session_lifecycle_gate(state, &sid).await;
+        let _gate_guard = gate.lock().await;
+        let applied = state.registry.apply_event(event).await;
+        if applied {
+            state
+                .hook_owned
+                .lock()
+                .await
+                .retain(|identity| identity.session_id != sid);
+            state.born_bound.lock().await.remove(&sid);
+        }
+        return (applied, refresh_key);
+    }
 
     // Resume binding events (`ResumeDispatched` / `ResumePaneAssigned`) are the
     // hook-free born-bound binding for `/sessions` resume (published over the
@@ -6547,6 +10220,22 @@ async fn apply_master_session_event(
 
     if let Some(key) = &refresh_key {
         let sid = acp::schema::v1::SessionId::new(key.clone());
+        let hook_start = match &event {
+            SessionEvent::SessionStarted {
+                cli_source,
+                pane_session_id,
+                ..
+            } if !binding_only => {
+                let identity = SessionIdentity {
+                    session_id: sid.clone(),
+                    history_key: cli_source.canonical_provider_id().and_then(|provider| {
+                        HistoryRowKey::new(provider, birth_location.clone(), key, None)
+                    }),
+                };
+                Some((identity, pane_session_id.as_str()))
+            }
+            _ => None,
+        };
         // Ownership and the reducer transition are one per-session operation.
         // In particular, a direct COM SessionStarted may beat the helper's late
         // ResumePaneAssigned callback. That binding event is then a reducer
@@ -6559,6 +10248,8 @@ async fn apply_master_session_event(
             // A delayed restore birth may arrive after the CLI's real hook.
             // Do not demote that live generation to watcher-owned or replace
             // its title/cwd with the persisted layout's older metadata.
+            let mut preserve_live_binding = false;
+            let mut preserved_hook_identity = None;
             if is_born_bound {
                 if let crate::agent_sessions::SessionEvent::SessionStarted {
                     pane_session_id, ..
@@ -6575,10 +10266,16 @@ async fn apply_master_session_event(
                                     | crate::agent_sessions::AgentStatus::Working
                                     | crate::agent_sessions::AgentStatus::Attention
                             )
-                        ) && (state.hook_owned.lock().await.contains(&sid)
+                        ) && (state
+                            .hook_owned
+                            .lock()
+                            .await
+                            .contains(&crate::session_registry::SessionIdentity::from_info(&row))
                             || state.born_bound.lock().await.contains(&sid))
                         {
-                            return (false, None);
+                            preserve_live_binding = true;
+                            preserved_hook_identity =
+                                Some(crate::session_registry::SessionIdentity::from_info(&row));
                         }
                     }
                 }
@@ -6594,18 +10291,141 @@ async fn apply_master_session_event(
                     &event,
                     crate::agent_sessions::SessionEvent::ResumeDispatched { .. }
                 );
-            let applied = state.registry.apply_event(event).await;
-            if applied || starts_new_generation {
+            let (applied, native_pane_owned) = if is_born_bound {
+                let result = state
+                    .registry
+                    .apply_born_bound_event(event, birth_location, preserve_live_binding)
+                    .await;
+                if result.rejected {
+                    return (false, None);
+                }
+                (result.applied, result.native_pane_owned)
+            } else {
+                (state.registry.apply_event(event).await, false)
+            };
+            if preserve_live_binding {
+                if let (Some(previous), Some(row)) =
+                    (preserved_hook_identity, state.registry.lookup(&sid).await)
+                {
+                    let current = crate::session_registry::SessionIdentity::from_info(&row);
+                    if previous != current {
+                        let mut hook_owned = state.hook_owned.lock().await;
+                        if hook_owned.remove(&previous) {
+                            hook_owned.insert(current);
+                        }
+                    }
+                }
+                return (applied, None);
+            }
+            if applied || (starts_new_generation && !native_pane_owned) {
                 // A real binding transition starts a hook-free generation: the
                 // watcher may supply activity but may not re-bind the pane.
-                state.hook_owned.lock().await.remove(&sid);
-                state.born_bound.lock().await.insert(sid);
+                state
+                    .hook_owned
+                    .lock()
+                    .await
+                    .retain(|identity| identity.session_id != sid);
+                state.born_bound.lock().await.insert(sid.clone());
             }
-            return (applied, refresh_key);
+            return (
+                applied,
+                if native_pane_owned && !applied {
+                    None
+                } else {
+                    refresh_key
+                },
+            );
         } else {
-            // Real hooks are authoritative for binding and activity. Claim
-            // ownership before the reducer so a concurrent watcher cannot slip
-            // between the state transition and the suppression marker.
+            if let Some((final_identity, pane_session_id)) = hook_start {
+                let previous = state
+                    .registry
+                    .lookup_active_by_pane(pane_session_id)
+                    .await
+                    .filter(|row| row.session_id == sid)
+                    .map(|row| SessionIdentity::from_info(&row));
+                let applied = state.registry.apply_hook_start(event, birth_location).await;
+                if !applied {
+                    return (false, None);
+                }
+                if state
+                    .registry
+                    .lookup_identity(&final_identity)
+                    .await
+                    .is_some()
+                {
+                    let rekeyed = match previous {
+                        Some(previous) if previous != final_identity => {
+                            (state.registry.lookup_identity(&previous).await.is_none())
+                                .then_some(previous)
+                        }
+                        _ => None,
+                    };
+                    let mut owners = state.hook_owned.lock().await;
+                    if let Some(previous) = rekeyed {
+                        owners.remove(&previous);
+                    }
+                    owners.insert(final_identity);
+                    drop(owners);
+                    state.born_bound.lock().await.remove(&sid);
+                }
+                return (true, refresh_key);
+            }
+
+            if matches!(
+                &event,
+                SessionEvent::SessionStopped { .. }
+                    | SessionEvent::SessionStoppedIfOwner { .. }
+                    | SessionEvent::SessionUnbound { .. }
+            ) {
+                // Legacy helper requests have no qualified key. Resolve under
+                // the raw lifecycle barrier, then retire only the resolved row.
+                let requested = match &event {
+                    SessionEvent::SessionUnbound {
+                        pane_session_id, ..
+                    } => Some(pane_session_id.as_str()),
+                    SessionEvent::SessionStoppedIfOwner {
+                        pane_session_id, ..
+                    } => pane_session_id.as_deref(),
+                    _ => None,
+                };
+                let row = if let Some(pane) = requested {
+                    let Some(owner) = state.registry.lookup_active_by_pane(pane).await else {
+                        return (false, None);
+                    };
+                    if owner.session_id != sid {
+                        return (false, None);
+                    }
+                    Some(owner)
+                } else {
+                    state.registry.lookup(&sid).await
+                };
+                if let Some(row) = row {
+                    let identity = SessionIdentity::from_info(&row);
+                    if let Some(pane) = row.pane_session_id.as_deref() {
+                        if matches!(
+                            &event,
+                            SessionEvent::SessionStoppedIfOwner {
+                                pane_session_id: None,
+                                ..
+                            }
+                        ) {
+                            return (false, None);
+                        }
+                        let applied = state
+                            .registry
+                            .apply_exact_hook_lifecycle(&identity, &pane_key(pane), event)
+                            .await;
+                        if applied {
+                            state.hook_owned.lock().await.insert(identity);
+                            state.born_bound.lock().await.remove(&sid);
+                        }
+                        return (applied, refresh_key);
+                    }
+                }
+            }
+
+            // Legacy activity and unbound lifecycle events still use the raw
+            // reducer. They cannot select among colliding qualified rows.
             //
             // `SessionStopped` deliberately cannot materialize an unseen row
             // (the cwd-basename ghost fix), so do not leave an ownership claim
@@ -6613,18 +10433,59 @@ async fn apply_master_session_event(
             let unseen_terminal = matches!(
                 &event,
                 crate::agent_sessions::SessionEvent::SessionStopped { .. }
+                    | crate::agent_sessions::SessionEvent::SessionStoppedIfOwner { .. }
+                    | crate::agent_sessions::SessionEvent::SessionUnbound { .. }
             ) && state.registry.lookup(&sid).await.is_none();
-            if !unseen_terminal {
-                state.hook_owned.lock().await.insert(sid.clone());
-                state.born_bound.lock().await.remove(&sid);
-            }
             let applied = state.registry.apply_event(event).await;
+            if !unseen_terminal {
+                if let Some(row) = state.registry.lookup(&sid).await {
+                    state
+                        .hook_owned
+                        .lock()
+                        .await
+                        .insert(crate::session_registry::SessionIdentity::from_info(&row));
+                    state.born_bound.lock().await.remove(&sid);
+                } else {
+                    state.hook_owned.lock().await.insert(
+                        crate::session_registry::SessionIdentity::legacy(sid.clone()),
+                    );
+                }
+            }
             return (applied, refresh_key);
         }
     }
 
     let applied = state.registry.apply_event(event).await;
     (applied, refresh_key)
+}
+
+async fn session_event_status_key(
+    state: &MasterStateInner,
+    event: &crate::agent_sessions::SessionEvent,
+) -> Option<String> {
+    if let Some(key) = session_event_key(event) {
+        return Some(key.to_string());
+    }
+
+    let pane_session_id = match event {
+        crate::agent_sessions::SessionEvent::PaneClosed { pane_session_id }
+        | crate::agent_sessions::SessionEvent::ConnectionFailed {
+            pane_session_id, ..
+        } => pane_session_id,
+        _ => return None,
+    };
+    state
+        .registry
+        .snapshot()
+        .await
+        .into_iter()
+        .find(|row| {
+            row.pane_session_id.as_deref().is_some_and(|pane| {
+                crate::agent_sessions::pane_key(pane)
+                    == crate::agent_sessions::pane_key(pane_session_id)
+            })
+        })
+        .map(|row| row.session_id.0.to_string())
 }
 
 /// Handle a #266 *born-bound* registration (delegate `?<prompt>` / resume).
@@ -6637,85 +10498,92 @@ async fn apply_master_session_event(
 /// Re-broadcasts `sessions/changed` only when the location actually changed, so
 /// the host path (no distro) adds no extra push.
 async fn handle_session_born_bound(
-    state: &MasterStateInner,
+    state: &Arc<MasterStateInner>,
     event: crate::agent_sessions::SessionEvent,
     wsl_distro: Option<String>,
 ) -> acp::Result<acp::schema::v1::ExtResponse> {
-    // Capture the key before `event` is moved into the reducer.
-    let key = session_event_key(&event).map(str::to_owned);
-    let response = handle_session_hook(state, event, true).await?;
-    if let (Some(distro), Some(key)) = (wsl_distro, key) {
-        let sid = acp::schema::v1::SessionId::new(key);
-        let changed = state
-            .registry
-            .set_location(&sid, crate::agent_sessions::SessionLocation::Wsl { distro })
-            .await;
-        if changed {
-            broadcast_ext_to_helpers(
-                state,
-                crate::session_registry::build_sessions_changed_notification(),
-            )
-            .await;
-        }
-    }
-    Ok(response)
+    let location =
+        wsl_distro
+            .as_ref()
+            .map_or(crate::agent_sessions::SessionLocation::Host, |distro| {
+                crate::agent_sessions::SessionLocation::Wsl {
+                    distro: distro.clone(),
+                }
+            });
+    handle_session_event(state, event, true, location).await
 }
 
 /// Apply one watcher-emitted session event to master's registry and, if it
 /// changed state, broadcast `sessions/changed` so helpers refetch.
 ///
-/// The file watcher is a **status-only fallback for #266 born-bound sessions**
-/// (delegate `?<prompt>` / `/sessions` resume). It no longer discovers or
-/// pane-binds user-typed shell-pane sessions — that path relied on reading a
-/// foreign process's PEB (`proc_bind`) to map a pid to its pane, which was
-/// removed. Events are routed as:
-///   1. `hook_owned` (a real hook / ACP agent-pane event owns binding AND
-///      activity) → drop; or
-///   2. `born_bound` (WTA-launched, already pane-bound) → apply STATUS only,
-///      without touching the pane binding; or
+/// File activity is a status fallback for sessions whose binding is already
+/// known. Bindings come from born-bound launches or real hooks.
+/// Events are routed as:
+///   1. `hook_owned` (a real hook / ACP agent-pane event owns binding) → drop
+///      the legacy watcher fallback; native activity is arbitrated by the registry;
+///   2. `born_bound` (already pane-bound) → apply STATUS only, without
+///      touching the pane binding; or
 ///   3. anything else (a user-typed CLI, or a machine-wide copilot/claude in
 ///      VS Code / another terminal) → drop — we can't bind it to an IT pane.
-async fn apply_watcher_event(state: &MasterStateInner, emitted: crate::session_watcher::Emitted) {
+async fn apply_watcher_event(
+    state: &Arc<MasterStateInner>,
+    emitted: crate::session_watcher::Emitted,
+) {
     let sid = acp::schema::v1::SessionId::new(emitted.key.clone());
-
-    // Hybrid dedup — the watcher is a *fallback*. Coordinate with authoritative
-    // producers:
-    //   1. a real hook / ACP agent-pane event recorded the session in
-    //      `hook_owned` → drop (the hook owns binding AND activity); or
-    //   2. it's a #266 born-bound row (`born_bound`) → the watcher owns no
-    //      binding here, but with no real hook it supplies STATUS only (handled
-    //      just below); or
-    //   3. anything else (a user-typed CLI, or a machine-wide copilot/claude in
-    //      VS Code / another terminal) → drop below; we can't bind it to a pane.
-    if state.hook_owned.lock().await.contains(&sid) {
-        return;
-    }
-
-    // Born-bound activity-only fallback: the row already exists and is bound to
-    // its pane by #266 born-bound. Born-bound emits no activity, so when no real
-    // hook is installed the watcher supplies STATUS. `emitted.event` is always a
-    // keyed status event (ToolStarting/ToolCompleted/Notification), so applying
-    // it updates the row's status without touching the pane binding / origin.
-    // Born-bound owns the (live, vetted) pane binding; we only move the status.
-    if state.born_bound.lock().await.contains(&sid) {
-        let key = emitted.key.clone();
-        let applied = state.registry.apply_event(emitted.event).await;
-        let title_upgraded =
-            try_refresh_title_via_acp(state, &acp::schema::v1::SessionId::new(key)).await;
-        if applied || title_upgraded {
-            broadcast_ext_to_helpers(
-                state,
-                crate::session_registry::build_sessions_changed_notification(),
-            )
-            .await;
+    let gate = session_lifecycle_gate(state, &sid).await;
+    let guard = gate.lock().await;
+    // Native OFF ownership is qualified registry state, not a raw-id admission
+    // into the legacy born-bound map. It also supersedes stale hook ownership.
+    if let Some(applied) = state
+        .registry
+        .apply_native_watcher_activity(&emitted.cli, &emitted.key, emitted.event.clone())
+        .await
+    {
+        drop(guard);
+        if applied {
+            broadcast_session_status_change(state, None).await;
+            try_refresh_title_via_acp(state, &sid).await;
         }
         return;
     }
 
-    // Neither hook-owned nor born-bound: a user-typed shell-pane session, or a
-    // machine-wide CLI running in VS Code / another terminal. Surfacing it once
-    // required pane-binding via the removed PEB reader (`proc_bind`), so there
-    // is nothing left to do — drop it.
+    let activity_only = session_event_is_activity_only(&emitted.event);
+    let applied = {
+        if !state.born_bound.lock().await.contains(&sid) {
+            return;
+        }
+
+        // Watcher records are native, provider-specific evidence. A raw ID
+        // alone cannot identify a WSL, ACP, or colliding history row.
+        let Some(row) = state.registry.lookup(&sid).await else {
+            return;
+        };
+        if state
+            .hook_owned
+            .lock()
+            .await
+            .contains(&crate::session_registry::SessionIdentity::from_info(&row))
+        {
+            return;
+        }
+        if row.location != crate::agent_sessions::SessionLocation::Host
+            || row.session_universe.is_some()
+            || row.origin == Some(crate::agent_sessions::SessionOrigin::AgentPane)
+            || row.cli_source.as_ref() != Some(&emitted.cli)
+        {
+            return;
+        }
+        state.registry.apply_event(emitted.event).await
+    };
+    drop(guard);
+    if applied {
+        broadcast_session_status_change(
+            state,
+            Some(emitted.key.as_str()).filter(|_| activity_only),
+        )
+        .await;
+    }
+    try_refresh_title_via_acp(state, &sid).await;
 }
 
 fn build_agent_sessions_retired_event(
@@ -7807,13 +11675,8 @@ async fn retire_helper_transaction(
         let restored = match tokio::time::timeout_at(deadline, gate.lock()).await {
             Ok(_guard) => {
                 let mut routes = state.session_to_helper.lock().await;
-                match routes.get(&session_id) {
-                    Some(route)
-                        if route.helper_id == helper_id
-                            && route.agent_instance_id == agent.instance_id =>
-                    {
-                        true
-                    }
+                match routes.get_for_instance(&session_id, agent.instance_id) {
+                    Some(route) if route.helper_id == helper_id => true,
                     Some(_) => false,
                     None => {
                         routes.insert(session_id.clone(), route);
@@ -8149,6 +12012,160 @@ async fn handle_retire_agent_sessions_event(
     });
 }
 
+async fn validate_master_hook_source(
+    state: &MasterStateInner,
+    params: &serde_json::Value,
+    key: &str,
+    pane_id: &str,
+    cli_source: &crate::agent_sessions::CliSource,
+) -> Result<Option<crate::agent_sessions::SessionLocation>, &'static str> {
+    use crate::agent_sessions::{pane_key, AgentStatus, CliSource, SessionLocation, SessionOrigin};
+
+    let distro = params
+        .get("wsl_distro")
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|distro| crate::agent_source::is_safe_wsl_distro_name(distro))
+                .ok_or("invalid WSL distro metadata")
+        })
+        .transpose()?;
+    let pane = pane_key(pane_id);
+    let provider_id = cli_source.canonical_provider_id();
+    let mut known_location = None;
+    let indexed_owner = state.registry.lookup_active_by_pane(pane_id).await;
+    for row in state.registry.snapshot().await {
+        let same_session = row.session_id.0.as_ref() == key;
+        let same_pane =
+            row.pane_session_id.as_deref().map(pane_key).as_deref() == Some(pane.as_str());
+        // CLI hooks and ACP conversations are different Antigravity universes,
+        // even when a different pane owns the same raw SDK ID.
+        if same_session
+            && matches!(cli_source, CliSource::Antigravity)
+            && row.origin == Some(SessionOrigin::AgentPane)
+        {
+            return Err("Antigravity CLI hook raw session ID conflicts with an ACP conversation");
+        }
+        // Only a qualified, indexed owner can disambiguate another pane's row.
+        // Conflicting claims to this same pane remain an admission failure.
+        if same_session
+            && !same_pane
+            && indexed_owner.as_ref().is_some_and(|owner| {
+                owner.session_id.0.as_ref() == key
+                    && owner.cli_source.as_ref() == Some(cli_source)
+                    && owner.history_row_key().is_some()
+                    && owner.session_universe.is_none()
+                    && crate::session_registry::SessionIdentity::from_info(owner)
+                        != crate::session_registry::SessionIdentity::from_info(&row)
+            })
+        {
+            continue;
+        }
+        let same_provider = match row
+            .provider_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            Some(id) => provider_id
+                .as_deref()
+                .is_some_and(|incoming| id.eq_ignore_ascii_case(incoming)),
+            None => row.cli_source.as_ref() == Some(cli_source),
+        };
+        if same_session && !same_provider {
+            return Err("agent hook raw session ID conflicts with another provider");
+        }
+        let Some(distro) = distro else {
+            continue;
+        };
+        let live = matches!(
+            row.status,
+            Some(
+                AgentStatus::Idle
+                    | AgentStatus::Working
+                    | AgentStatus::Attention
+                    | AgentStatus::Error
+            )
+        );
+        if same_session && live && !pane.is_empty() && row.pane_session_id.is_some() && !same_pane {
+            return Err("WSL hook does not match the session's owning pane");
+        }
+        if !same_session && !(live && !pane.is_empty() && same_pane) {
+            continue;
+        }
+        match &row.location {
+            SessionLocation::Host => return Err("WSL hook contradicts known host source"),
+            SessionLocation::Wsl { distro: known } => {
+                if !known.eq_ignore_ascii_case(distro) {
+                    return Err("WSL hook contradicts known distro");
+                }
+                known_location = Some(row.location.clone());
+            }
+            SessionLocation::Unknown => {}
+        }
+    }
+    if let Some(location) = known_location {
+        return Ok(Some(location));
+    }
+    let Some(distro) = distro else {
+        return Ok(None);
+    };
+
+    // Reuse registry provenance on subsequent hooks. For a new source, request
+    // metadata only, never terminal output or a WSL process. Missing interactive
+    // shell metadata is normal for forwarded hooks and is not evidence of Host.
+    if let Some(wt) = state.wt.as_ref().filter(|wt| wt.is_available()) {
+        if !pane.is_empty() {
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                wt.request(
+                    "get_pane_context",
+                    serde_json::json!({
+                        "session_id": pane_id,
+                        "max_lines": 0,
+                        "max_chars": 0,
+                    }),
+                ),
+            )
+            .await
+            {
+                Ok(Ok(context)) => {
+                    let context_pane = context.get("pane");
+                    if let Some(owner) = context_pane
+                        .and_then(|pane| pane.get("session_id"))
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        if pane_key(owner) != pane {
+                            return Err("WSL hook context belongs to another pane");
+                        }
+                    }
+                    if let Some(shell) = context_pane
+                        .and_then(|pane| pane.get("shell"))
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|shell| !shell.is_empty())
+                    {
+                        if !shell
+                            .strip_prefix("wsl:")
+                            .is_some_and(|known| known.eq_ignore_ascii_case(distro))
+                        {
+                            return Err("WSL hook contradicts owning pane source");
+                        }
+                    }
+                }
+                Ok(Err(_)) | Err(_) => {
+                    tracing::debug!(
+                        target: "master_wt_event",
+                        "hook pane source unavailable; retaining validated WSL metadata"
+                    );
+                }
+            }
+        }
+    }
+    Ok(Some(SessionLocation::Wsl {
+        distro: distro.to_string(),
+    }))
+}
+
 /// Route one COM `agent_event` hook into master's authoritative registry.
 ///
 /// Master subscribes to the COM broadcast directly, so this runs once per hook
@@ -8157,7 +12174,118 @@ async fn handle_retire_agent_sessions_event(
 /// [`crate::app::plan_agent_event`], so the two can never disagree about what a
 /// hook means.
 async fn handle_master_agent_event(state: &Arc<MasterStateInner>, params: &serde_json::Value) {
-    use crate::agent_sessions::CliSource;
+    handle_master_agent_event_with_probe(
+        state,
+        params,
+        crate::session_watcher::copilot_status::owned_by_process,
+    )
+    .await;
+}
+
+async fn recover_copilot_prompt<F, Fut>(
+    state: &MasterStateInner,
+    row: crate::session_registry::SessionInfo,
+    pane_id: &str,
+    payload: &serde_json::Value,
+    probe: F,
+) -> bool
+where
+    F: FnOnce(crate::session_registry::SessionInfo, u32) -> Fut,
+    Fut: std::future::Future<
+        Output = Result<bool, crate::session_watcher::copilot_status::ProbeError>,
+    >,
+{
+    if !row.can_recover_copilot_prompt() || uuid::Uuid::parse_str(pane_id).is_err() {
+        return false;
+    }
+    let Some(cwd) = payload
+        .get("cwd")
+        .and_then(serde_json::Value::as_str)
+        .filter(|cwd| !cwd.trim().is_empty())
+    else {
+        return false;
+    };
+    let Some(wt) = state.wt.as_ref().filter(|wt| wt.is_available()) else {
+        return false;
+    };
+    let context = match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        wt.request(
+            "get_pane_context",
+            serde_json::json!({ "session_id": pane_id, "max_lines": 0, "max_chars": 0 }),
+        ),
+    )
+    .await
+    {
+        Ok(Ok(context)) => context,
+        Ok(Err(error)) => {
+            tracing::debug!(target: "master_wt_event", %error, "prompt recovery pane context unavailable");
+            return false;
+        }
+        Err(_) => {
+            tracing::debug!(target: "master_wt_event", "prompt recovery pane context timed out");
+            return false;
+        }
+    };
+    let pane = &context["pane"];
+    if pane["session_id"]
+        .as_str()
+        .map(crate::agent_sessions::pane_key)
+        .as_deref()
+        != Some(crate::agent_sessions::pane_key(pane_id).as_str())
+        || pane["native_agent_provider_id"].as_str() != Some("copilot")
+        || pane["is_agent_pane"].as_bool() != Some(false)
+    {
+        return false;
+    }
+    let Some(pid) = pane["pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .filter(|pid| *pid != 0)
+    else {
+        return false;
+    };
+    match probe(row.clone(), pid).await {
+        Ok(true) => {}
+        Ok(false) => return false,
+        Err(error) => {
+            tracing::debug!(target: "master_wt_event", ?error, "prompt recovery lease unavailable");
+            return false;
+        }
+    }
+    let identity = crate::session_registry::SessionIdentity::from_info(&row);
+    let gate = session_lifecycle_gate(state, &identity.session_id).await;
+    let _guard = gate.lock().await;
+    if !state
+        .registry
+        .recover_copilot_prompt(&row, pane_id, std::path::PathBuf::from(cwd))
+        .await
+    {
+        return false;
+    }
+    state.hook_owned.lock().await.insert(identity);
+    state.born_bound.lock().await.remove(&row.session_id);
+    tracing::info!(
+        target: "master_wt_event",
+        session_key = %row.session_id,
+        pane_id,
+        "recovered missing Copilot session-start from verified root prompt"
+    );
+    true
+}
+
+async fn handle_master_agent_event_with_probe<F, Fut>(
+    state: &Arc<MasterStateInner>,
+    params: &serde_json::Value,
+    probe: F,
+) where
+    F: FnOnce(crate::session_registry::SessionInfo, u32) -> Fut,
+    Fut: std::future::Future<
+        Output = Result<bool, crate::session_watcher::copilot_status::ProbeError>,
+    >,
+{
+    use crate::agent_sessions::{CliSource, SessionEvent, SessionLocation};
+    use crate::session_registry::SessionIdentity;
 
     let event = params.get("event").and_then(|v| v.as_str()).unwrap_or("");
     if !event.starts_with("agent.") {
@@ -8203,33 +12331,282 @@ async fn handle_master_agent_event(state: &Arc<MasterStateInner>, params: &serde
         .get("payload")
         .cloned()
         .unwrap_or(serde_json::Value::Null);
-    let facts = crate::app::AgentEventFacts { key, session_known };
+    let rows = state.registry.snapshot().await;
+    let non_binding_opencode = cli_source == CliSource::OpenCode
+        && payload
+            .get("pane_owner")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false);
+    let owner_pane = if non_binding_opencode {
+        if asid.is_empty()
+            || !matches!(
+                event,
+                "agent.prompt.submit"
+                    | "agent.tool.starting"
+                    | "agent.stop"
+                    | "agent.notification"
+                    | "agent.error"
+                    | "agent.session.renamed"
+                    | "agent.cwd.changed"
+                    | "agent.session.end"
+            )
+        {
+            return;
+        }
+        let mut matches = rows.iter().filter(|row| row.session_id.0.as_ref() == key);
+        let Some(row) = matches.next() else {
+            tracing::debug!(target: "master_wt_event", key, event, "ignored unknown OpenCode server activity");
+            return;
+        };
+        if matches.next().is_some()
+            || row.cli_source.as_ref() != Some(&cli_source)
+            || !matches!(
+                row.status,
+                Some(
+                    crate::agent_sessions::AgentStatus::Idle
+                        | crate::agent_sessions::AgentStatus::Working
+                        | crate::agent_sessions::AgentStatus::Attention
+                        | crate::agent_sessions::AgentStatus::Error
+                )
+            )
+        {
+            return;
+        }
+        match row
+            .pane_session_id
+            .as_deref()
+            .filter(|pane| !pane.is_empty())
+        {
+            Some(pane) => pane.to_string(),
+            None if event == "agent.session.end"
+                && state
+                    .hook_owned
+                    .lock()
+                    .await
+                    .contains(&crate::session_registry::SessionIdentity::from_info(&row)) =>
+            {
+                String::new()
+            }
+            None => return,
+        }
+    } else {
+        pane_id.to_string()
+    };
+    let location =
+        match validate_master_hook_source(state, params, &key, &owner_pane, &cli_source).await {
+            Ok(location) => location,
+            Err(reason) => {
+                tracing::warn!(target: "master_wt_event", reason, "rejected agent hook source");
+                return;
+            }
+        };
+
+    let pane_key = crate::agent_sessions::pane_key(&owner_pane);
+    let owner = state.registry.lookup_active_by_pane(&owner_pane).await;
+    let mut candidates = rows.iter().filter(|row| row.session_id.0.as_ref() == key);
+    let unique_row = candidates.next().filter(|_| candidates.next().is_none());
+    if !non_binding_opencode
+        && crate::app::opencode_end_from_another_pane(
+            &cli_source,
+            event,
+            owner
+                .as_ref()
+                .filter(|row| row.session_id.0.as_ref() == key)
+                .or(unique_row)
+                .filter(|row| row.cli_source.as_ref() == Some(&cli_source))
+                .and_then(|row| row.pane_session_id.as_deref()),
+            pane_id,
+        )
+    {
+        tracing::debug!(target: "master_wt_event", key, pane_id, "ignored stale OpenCode end from another pane");
+        return;
+    }
+    if cli_source == CliSource::OpenCode
+        && event == "agent.session.end"
+        && !non_binding_opencode
+        && !rows.iter().any(|row| {
+            row.session_id.0.as_ref() == key
+                && row.cli_source.as_ref() == Some(&cli_source)
+                && row.pane_session_id.as_deref().is_some_and(|pane| {
+                    !pane_id.is_empty()
+                        && crate::agent_sessions::pane_key(pane)
+                            == crate::agent_sessions::pane_key(pane_id)
+                })
+        })
+    {
+        return;
+    }
+    let pane_owned_by_other = owner.as_ref().is_some_and(|row| {
+        row.session_id.0.as_ref() != key || row.cli_source.as_ref() != Some(&cli_source)
+    });
+    if owner.as_ref().is_some_and(|row| {
+        row.session_id.0.as_ref() == key
+            && (row.cli_source.as_ref() != Some(&cli_source)
+                || location
+                    .as_ref()
+                    .is_some_and(|location| &row.location != location))
+    }) {
+        return;
+    }
+    let qualified_owner = owner.as_ref().filter(|row| {
+        row.session_id.0.as_ref() == key
+            && row.cli_source.as_ref() == Some(&cli_source)
+            && row.session_universe.is_none()
+            && location
+                .as_ref()
+                .is_none_or(|location| &row.location == location)
+    });
+    let mut hook_identity = qualified_owner.map(SessionIdentity::from_info);
+    let known_row = qualified_owner.or(unique_row.filter(|row| {
+        row.cli_source.as_ref() == Some(&cli_source) && row.session_universe.is_none()
+    }));
+    if hook_identity.is_none()
+        && rows
+            .iter()
+            .filter(|row| row.session_id.0.as_ref() == key)
+            .take(2)
+            .count()
+            > 1
+        && !matches!(event, "agent.session.started" | "agent.session.start")
+    {
+        return;
+    }
+    let facts = crate::app::AgentEventFacts {
+        session_status: known_row.and_then(|row| row.status.clone()),
+        key,
+        session_known: session_known || non_binding_opencode || qualified_owner.is_some(),
+        pane_owned_by_other,
+    };
     let session_key = facts.key.clone();
-    let plan = crate::app::plan_agent_event(event, &payload, pane_id, &cli_source, &facts);
+    let sid = acp::schema::v1::SessionId::new(session_key.clone());
+    let location = location
+        .or_else(|| qualified_owner.map(|row| row.location.clone()))
+        .filter(SessionLocation::is_actionable)
+        .unwrap_or(SessionLocation::Host);
+    let plan = crate::app::plan_agent_event(event, &payload, &owner_pane, &cli_source, &facts);
     if plan.events.is_empty() {
         return;
     }
-
     let mut changed = false;
+    if event == "agent.prompt.submit"
+        && cli_source == CliSource::Copilot
+        && session_known
+        && !pane_owned_by_other
+    {
+        if let Some(row) = known_row {
+            changed =
+                recover_copilot_prompt(state, row.clone(), &owner_pane, &payload, probe).await;
+            if changed {
+                hook_identity = Some(SessionIdentity::from_info(row));
+            }
+        }
+    }
+    // The shared planner still emits ConnectionFailed for the legacy local
+    // consumer. COM provider errors are activity, not transport failures.
+    let activity_only = !changed
+        && plan.events.iter().all(|ev| {
+            session_event_is_activity_only(ev)
+                || (event == "agent.error" && matches!(ev, SessionEvent::ConnectionFailed { .. }))
+        });
+
     let mut refresh_keys = HashSet::new();
     let transition_count = plan.events.len();
     for ev in plan.events {
+        let ev = if cli_source == CliSource::OpenCode && event == "agent.session.end" {
+            match ev {
+                SessionEvent::SessionStopped { key, reason } => {
+                    SessionEvent::SessionStoppedIfOwner {
+                        key,
+                        pane_session_id: (!owner_pane.is_empty()).then(|| pane_key.clone()),
+                        reason,
+                    }
+                }
+                other => other,
+            }
+        } else {
+            ev
+        };
         tracing::debug!(
             target: "master_wt_event",
             event = ?ev,
             "received COM agent hook"
         );
-        let (applied, refresh_key) = apply_master_session_event(state, ev, false).await;
+        if let SessionEvent::ConnectionFailed { reason, .. } = &ev {
+            if event == "agent.error" {
+                if let Some(identity) = hook_identity.as_ref() {
+                    let gate = session_lifecycle_gate(state, &identity.session_id).await;
+                    let _guard = gate.lock().await;
+                    changed |= state
+                        .registry
+                        .apply_provider_error(Some(identity), &pane_key, reason)
+                        .await;
+                }
+                continue;
+            }
+        }
+        if let Some(identity) = hook_identity.as_ref() {
+            if matches!(
+                &ev,
+                SessionEvent::SessionStopped { .. }
+                    | SessionEvent::SessionStoppedIfOwner { .. }
+                    | SessionEvent::SessionUnbound { .. }
+                    | SessionEvent::SessionRenamed { .. }
+            ) {
+                let gate = session_lifecycle_gate(state, &identity.session_id).await;
+                let _guard = gate.lock().await;
+                let applied = state
+                    .registry
+                    .apply_exact_hook_lifecycle(identity, &pane_key, ev)
+                    .await;
+                if applied {
+                    state.hook_owned.lock().await.insert(identity.clone());
+                    state.born_bound.lock().await.remove(&sid);
+                }
+                changed |= applied;
+                continue;
+            }
+        }
+        let is_start = matches!(&ev, SessionEvent::SessionStarted { .. });
+        let ev = match hook_identity.as_ref() {
+            Some(identity) if identity.history_key.is_some() => {
+                ev.qualify_hook(identity.clone(), &pane_key)
+            }
+            _ => ev,
+        };
+        let (applied, refresh_key) =
+            apply_master_session_event(state, ev, false, location.clone()).await;
         changed |= applied;
         if let Some(key) = refresh_key {
             refresh_keys.insert(key);
         }
+        if is_start {
+            if !applied {
+                break;
+            }
+            hook_identity = state
+                .registry
+                .lookup_active_by_pane(&pane_key)
+                .await
+                .filter(|row| {
+                    row.session_id == sid
+                        && row.cli_source.as_ref() == Some(&cli_source)
+                        && row.location == location
+                        && row.session_universe.is_none()
+                })
+                .as_ref()
+                .map(SessionIdentity::from_info);
+            if hook_identity.is_none() && !pane_key.is_empty() {
+                // A born-bound or helper-owned pane can reject the binding
+                // even though the start recorded metadata for the session.
+                break;
+            }
+        }
     }
-    let final_status = state
-        .registry
-        .lookup(&acp::schema::v1::SessionId::new(session_key.clone()))
-        .await
-        .and_then(|row| row.status);
+    let final_row = match hook_identity {
+        Some(identity) => state.registry.lookup_identity(&identity).await,
+        None => state.registry.lookup(&sid).await,
+    };
+    let final_status = final_row.as_ref().and_then(|row| row.status.clone());
     tracing::info!(
         target: "master_wt_event",
         hook_event = event,
@@ -8240,9 +12617,9 @@ async fn handle_master_agent_event(state: &Arc<MasterStateInner>, params: &serde
         "processed COM agent hook"
     );
     if changed {
-        broadcast_ext_to_helpers(
+        broadcast_session_status_change(
             state,
-            crate::session_registry::build_sessions_changed_notification(),
+            Some(session_key.as_str()).filter(|_| activity_only),
         )
         .await;
     }
@@ -8254,13 +12631,7 @@ async fn handle_master_agent_event(state: &Arc<MasterStateInner>, params: &serde
         let state = Arc::clone(state);
         tokio::spawn(async move {
             let sid = acp::schema::v1::SessionId::new(key);
-            if try_refresh_title_via_acp(&state, &sid).await {
-                broadcast_ext_to_helpers(
-                    &state,
-                    crate::session_registry::build_sessions_changed_notification(),
-                )
-                .await;
-            }
+            try_refresh_title_via_acp(&state, &sid).await;
         });
     }
 }
@@ -8289,7 +12660,32 @@ async fn resolve_master_hook_key(
     };
 
     if !asid.is_empty() {
-        let known = snapshot.iter().any(|s| s.session_id.0.as_ref() == asid);
+        if let Some(owner) = state.registry.lookup_active_by_pane(pane_session_id).await {
+            if owner.session_id.0.as_ref() == asid
+                && owner.cli_source.as_ref() == Some(cli_source)
+                && owner.session_universe.is_none()
+            {
+                return Some((asid.to_string(), true));
+            }
+        }
+        let candidates: Vec<_> = snapshot
+            .iter()
+            .filter(|row| row.session_id.0.as_ref() == asid)
+            .collect();
+        // Raw IDs alone are not canonical identity. Without a unique provider
+        // and source-qualified row, activity must not borrow another row's birth.
+        let known = candidates.len() == 1
+            && candidates[0].cli_source.as_ref() == Some(cli_source)
+            && candidates[0].session_universe.is_none()
+            && (candidates[0].location == crate::agent_sessions::SessionLocation::Host
+                || candidates[0]
+                    .pane_session_id
+                    .as_deref()
+                    .is_some_and(|pane| {
+                        !pane_session_id.is_empty()
+                            && crate::agent_sessions::pane_key(pane)
+                                == crate::agent_sessions::pane_key(pane_session_id)
+                    }));
         return Some((asid.to_string(), known));
     }
 
@@ -8345,6 +12741,29 @@ async fn resolve_master_hook_key(
 /// helpers happen to be running. Helpers observe the same broadcast but only
 /// maintain their own pane→session binding; they do not forward hooks. Shell
 /// prompt markers are reconciled on this stream too, in order after births.
+fn parse_native_observation_receiver_generation(value: &str) -> anyhow::Result<u64> {
+    anyhow::ensure!(
+        !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()),
+        "WTA_MASTER_GENERATION must be a positive decimal u64"
+    );
+    let generation = value
+        .parse::<u64>()
+        .context("parse WTA_MASTER_GENERATION")?;
+    anyhow::ensure!(generation != 0, "WTA_MASTER_GENERATION must be nonzero");
+    Ok(generation)
+}
+
+fn native_observation_matches_receiver(state: &MasterStateInner, generation: Option<u64>) -> bool {
+    state
+        .native_observation_receiver_generation
+        .is_none_or(|owned| {
+            state
+                .native_observation_listener_ready
+                .load(std::sync::atomic::Ordering::Acquire)
+                && generation == Some(owned)
+        })
+}
+
 async fn handle_master_wt_event(state: &Arc<MasterStateInner>, event_json: serde_json::Value) {
     let method = event_json
         .get("method")
@@ -8354,6 +12773,255 @@ async fn handle_master_wt_event(state: &Arc<MasterStateInner>, event_json: serde
         .get("params")
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
+
+    if method == "wt_listener_ready" {
+        state
+            .native_observation_listener_ready
+            .store(true, std::sync::atomic::Ordering::Release);
+        broadcast_session_status_change(state, None).await;
+        return;
+    }
+
+    if method == "session_born_bound" {
+        if !native_observation_matches_receiver(
+            state,
+            params
+                .get("receiver_generation")
+                .and_then(serde_json::Value::as_u64),
+        ) {
+            tracing::debug!(target: "master_wt_event", "restored birth rejected for listener readiness or receiver generation");
+            return;
+        }
+        let field = |name| {
+            params
+                .get(name)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+        };
+        let key = field("agent_session_id");
+        let pane = field("pane_id");
+        let agent = field("agent");
+        if key.is_empty()
+            || key.starts_with("pane:")
+            || !uuid::Uuid::parse_str(pane).is_ok_and(|pane| !pane.is_nil())
+            || agent.is_empty()
+            || !(crate::agent_registry::is_known_id(agent)
+                || agent.strip_prefix("custom:").is_some_and(|name| {
+                    !name.trim().is_empty() && !agent.contains(['\r', '\n', '\t'])
+                }))
+        {
+            tracing::warn!(target: "master_wt_event", "ignoring incomplete restored born-bound identity");
+            return;
+        }
+        let distro = params
+            .get("wsl_distro")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        if state.native_observation_receiver_generation.is_some() {
+            let predecessor = match params.get("expected_previous_binding") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(value) => match serde_json::from_value::<
+                    crate::session_registry::NativePaneBindingPredecessor,
+                >(value.clone())
+                {
+                    Ok(value) => Some(value),
+                    Err(error) => {
+                        tracing::warn!(target: "master_wt_event", %error, "invalid native birth predecessor");
+                        return;
+                    }
+                },
+            };
+            let location =
+                distro
+                    .as_ref()
+                    .map_or(crate::agent_sessions::SessionLocation::Host, |distro| {
+                        crate::agent_sessions::SessionLocation::Wsl {
+                            distro: distro.clone(),
+                        }
+                    });
+            let sid = acp::schema::v1::SessionId::new(key.to_string());
+            let identity = crate::session_registry::SessionIdentity {
+                session_id: sid.clone(),
+                history_key: crate::session_registry::HistoryRowKey::new(
+                    agent, location, key, None,
+                ),
+            };
+            let applied = {
+                let gate = session_lifecycle_gate(state, &sid).await;
+                let _guard = gate.lock().await;
+                let applied = state
+                    .registry
+                    .register_native_born_binding(
+                        &identity,
+                        pane,
+                        std::path::Path::new(field("cwd")),
+                        params.get("mode_epoch").and_then(serde_json::Value::as_u64),
+                        predecessor.as_ref(),
+                    )
+                    .await;
+                if applied {
+                    let hook_owned = state.hook_owned.lock().await.contains(&identity);
+                    if !hook_owned {
+                        state.born_bound.lock().await.insert(sid);
+                    }
+                }
+                applied
+            };
+            if applied {
+                broadcast_session_status_change(state, None).await;
+            }
+            return;
+        }
+        let event = crate::agent_sessions::SessionEvent::SessionStarted {
+            key: key.to_string(),
+            cli_source: crate::session_registry::SessionHookCliSource::Known(agent.to_string())
+                .into(),
+            pane_session_id: pane.to_string(),
+            cwd: std::path::PathBuf::from(field("cwd")),
+            title: String::new(),
+        };
+        if let Err(error) = handle_session_born_bound(state, event, distro).await {
+            tracing::warn!(target: "master_wt_event", %error, "ordered restored born-bound event failed");
+            return;
+        }
+        return;
+    }
+
+    if method == "agent_event"
+        && params.get("event").and_then(serde_json::Value::as_str)
+            == Some("agent.pane.launch.source")
+    {
+        if let (Some(pane), Some(provider), Some(location)) = (
+            params.get("pane_id").and_then(serde_json::Value::as_str),
+            params.get("agent").and_then(serde_json::Value::as_str),
+            params
+                .get("location")
+                .and_then(|value| serde_json::from_value(value.clone()).ok()),
+        ) {
+            if state
+                .registry
+                .refine_native_launch_source(pane, provider, location)
+                .await
+            {
+                broadcast_session_status_change(state, None).await;
+            }
+        }
+        return;
+    }
+
+    if matches!(method, "native_agent_observation" | "recover_program_badge") {
+        let badge_recovery = method == "recover_program_badge";
+        let badge_candidate = params
+            .get("resolve_program_badge")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+            && params.get("kind").and_then(|v| v.as_str()) == Some("program_status");
+        let prompt_program_revision = params.get("program_revision").and_then(|v| v.as_u64());
+        match serde_json::from_value::<crate::session_registry::NativeAgentObservation>(params) {
+            Ok(mut event) => {
+                if !native_observation_matches_receiver(state, event.receiver_generation) {
+                    tracing::debug!(target: "master_wt_event",
+                        owned_generation = ?state.native_observation_receiver_generation,
+                        "native observation rejected before listener readiness or for receiver generation mismatch");
+                    return;
+                }
+                if badge_recovery {
+                    if badge_candidate {
+                        state
+                            .registry
+                            .apply_program_badge_candidate(event, false, true)
+                            .await;
+                        crate::wt_protocol_events::send(
+                            crate::wt_protocol_events::session_registry_changed_event(),
+                        );
+                    }
+                    return;
+                }
+                let program_status = matches!(
+                    event.event,
+                    crate::session_registry::NativeObservationKind::ProgramStatus { .. }
+                );
+                let applied = if program_status
+                    || matches!(
+                        event.event,
+                        crate::session_registry::NativeObservationKind::ForegroundRetired { .. }
+                    ) {
+                    let owner = state.registry.lookup_active_by_pane(&event.pane_id).await;
+                    if let Some(owner) = owner {
+                        let gate = session_lifecycle_gate(state, &owner.session_id).await;
+                        let _guard = gate.lock().await;
+                        let current = state.registry.lookup_active_by_pane(&event.pane_id).await;
+                        let same_owner = current.as_ref().is_some_and(|current| {
+                            crate::session_registry::SessionIdentity::from_info(current)
+                                == crate::session_registry::SessionIdentity::from_info(&owner)
+                        });
+                        if !same_owner && !badge_candidate {
+                            return;
+                        }
+                        if program_status {
+                            event.canonical_owned = state.hook_owned.lock().await.contains(
+                                &crate::session_registry::SessionIdentity::from_info(&owner),
+                            );
+                        }
+                        if badge_candidate {
+                            state
+                                .registry
+                                .apply_program_badge_candidate(event, same_owner, false)
+                                .await
+                        } else {
+                            state
+                                .registry
+                                .apply_native_observation_with_prompt_revision(
+                                    event,
+                                    prompt_program_revision,
+                                )
+                                .await
+                        }
+                    } else {
+                        if badge_candidate {
+                            state
+                                .registry
+                                .apply_program_badge_candidate(event, true, false)
+                                .await
+                        } else {
+                            state
+                                .registry
+                                .apply_native_observation_with_prompt_revision(
+                                    event,
+                                    prompt_program_revision,
+                                )
+                                .await
+                        }
+                    }
+                } else {
+                    state.registry.apply_native_observation(event).await
+                };
+                if applied {
+                    broadcast_session_status_change(state, None).await;
+                } else if badge_candidate {
+                    crate::wt_protocol_events::send(
+                        crate::wt_protocol_events::session_registry_changed_event(),
+                    );
+                }
+            }
+            Err(error) => tracing::warn!(
+                target: "master_wt_event", %error, "invalid native agent observation"
+            ),
+        }
+        return;
+    }
+
+    if method == "agent_availability_changed" {
+        if params
+            .get("installation_completed")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            request_host_history_refresh(state);
+        }
+        return;
+    }
 
     if method == "retire_agent_sessions" {
         handle_retire_agent_sessions_event(state, params).await;
@@ -8490,7 +13158,12 @@ async fn handle_master_wt_event(state: &Arc<MasterStateInner>, event_json: serde
     }
 
     let shell_prompt = method == "vt_sequence"
-        && params.get("sequence").and_then(|value| value.as_str()) == Some("osc:133;A");
+        && params
+            .get("sequence")
+            .and_then(|value| value.as_str())
+            .and_then(|sequence| sequence.strip_prefix("osc:133;"))
+            .and_then(|payload| payload.split(';').next())
+            == Some("A");
     if method != "connection_state" && !shell_prompt {
         return;
     }
@@ -8508,65 +13181,40 @@ async fn handle_master_wt_event(state: &Arc<MasterStateInner>, event_json: serde
         return;
     }
     if shell_prompt {
-        // A helper's exit inference can overtake the session-start hook queued
-        // on this COM stream. Reconcile the prompt here too, in broadcast order;
-        // a duplicate PaneClosed is a no-op. Agent panes have no shell beneath
-        // them, so only a bound shell session may be ended by this heuristic.
-        use crate::agent_sessions::{AgentStatus, OriginFilter};
-        let shell_session = state.registry.snapshot().await.into_iter().find(|row| {
-            OriginFilter::ShellOnly.matches_opt(row.origin.as_ref())
-                && matches!(
-                    row.status,
-                    Some(
-                        AgentStatus::Idle
-                            | AgentStatus::Working
-                            | AgentStatus::Attention
-                            | AgentStatus::Error
-                    )
-                )
-                && row.pane_session_id.as_deref().is_some_and(|pane| {
-                    crate::agent_sessions::pane_key(pane)
-                        == crate::agent_sessions::pane_key(&pane_id)
-                })
-        });
-        if let Some(row) = shell_session {
-            let applied = state
+        reconcile_master_shell_prompt(state, &pane_id, params.get("foreground_retirement"), None)
+            .await;
+        return;
+    }
+    let pane_state = params.get("state").and_then(|v| v.as_str()).unwrap_or("");
+    if pane_state == "connected" {
+        state.registry.record_pane_connected(&pane_id).await;
+        return;
+    }
+    let applied = match pane_state {
+        "closed" => {
+            state
                 .registry
                 .apply_event(crate::agent_sessions::SessionEvent::PaneClosed {
                     pane_session_id: pane_id.clone(),
                 })
-                .await;
-            if applied {
-                tracing::info!(
-                    target: "master_wt_event",
-                    pane_id,
-                    session_key = %row.session_id.0,
-                    "shell prompt ended bound session in COM event order"
-                );
-                broadcast_ext_to_helpers(
-                    state,
-                    crate::session_registry::build_sessions_changed_notification(),
-                )
-                .await;
-            }
+                .await
         }
-        return;
-    }
-    let pane_state = params.get("state").and_then(|v| v.as_str()).unwrap_or("");
-    let event = match pane_state {
-        "closed" => crate::agent_sessions::SessionEvent::PaneClosed {
-            pane_session_id: pane_id.clone(),
-        },
         "failed" => {
             let reason = params
                 .get("reason")
                 .and_then(|v| v.as_str())
                 .unwrap_or("connection failed")
                 .to_string();
-            crate::agent_sessions::SessionEvent::ConnectionFailed {
-                pane_session_id: pane_id.clone(),
-                reason,
-            }
+            state
+                .registry
+                .record_pane_connection_failure(
+                    &pane_id,
+                    &reason,
+                    params
+                        .get("process_started")
+                        .and_then(|value| value.as_bool()),
+                )
+                .await
         }
         _ => return,
     };
@@ -8574,21 +13222,15 @@ async fn handle_master_wt_event(state: &Arc<MasterStateInner>, event_json: serde
         target: "master_wt_event",
         pane_id = %pane_id,
         state = %pane_state,
-        event = ?event,
         "applying WT connection_state event to master registry"
     );
-    let applied = state.registry.apply_event(event).await;
     if applied {
         tracing::info!(
             target: "master_wt_event",
             pane_id = %pane_id,
             "broadcasting sessions/changed after WT-driven demotion"
         );
-        broadcast_ext_to_helpers(
-            state,
-            crate::session_registry::build_sessions_changed_notification(),
-        )
-        .await;
+        broadcast_session_status_change(state, None).await;
     } else {
         tracing::debug!(
             target: "master_wt_event",
@@ -8596,6 +13238,36 @@ async fn handle_master_wt_event(state: &Arc<MasterStateInner>, event_json: serde
             "WT connection_state event was a no-op (pane not bound to any session)"
         );
     }
+}
+
+async fn reconcile_master_shell_prompt(
+    state: &Arc<MasterStateInner>,
+    pane: &str,
+    context: Option<&serde_json::Value>,
+    helper_key: Option<&str>,
+) -> bool {
+    let context = match context {
+        Some(value) => {
+            let Ok(event) = serde_json::from_value::<crate::session_registry::NativeAgentObservation>(
+                value.clone(),
+            ) else {
+                return false;
+            };
+            if !native_observation_matches_receiver(state, event.receiver_generation) {
+                return false;
+            }
+            Some(event)
+        }
+        None => None,
+    };
+    let applied = state
+        .registry
+        .reconcile_raw_shell_prompt(pane, context.as_ref(), helper_key)
+        .await;
+    if applied {
+        broadcast_session_status_change(state, None).await;
+    }
+    applied
 }
 
 /// Extract the session key from event variants that carry one. Returns
@@ -8606,35 +13278,26 @@ async fn handle_master_wt_event(state: &Arc<MasterStateInner>, event_json: serde
 fn session_event_key(event: &crate::agent_sessions::SessionEvent) -> Option<&str> {
     use crate::agent_sessions::SessionEvent;
     match event {
+        SessionEvent::QualifiedResume { identity, .. }
+        | SessionEvent::QualifiedHook { identity, .. } => Some(identity.session_id.0.as_ref()),
         SessionEvent::SessionStarted { key, .. }
+        | SessionEvent::SessionRenamed { key, .. }
+        | SessionEvent::WorkingDirectoryChanged { key, .. }
         | SessionEvent::ToolStarting { key, .. }
         | SessionEvent::ToolCompleted { key }
+        | SessionEvent::ToolReturned { key, .. }
         | SessionEvent::Notification { key, .. }
+        | SessionEvent::InteractionNotification { key, .. }
         | SessionEvent::SessionStopped { key, .. }
+        | SessionEvent::SessionStoppedIfOwner { key, .. }
+        | SessionEvent::SessionUnbound { key, .. }
         | SessionEvent::ResumeDispatched { key }
+        | SessionEvent::ResumeFailed { key, .. }
         | SessionEvent::ResumePaneAssigned { key, .. } => Some(key.as_str()),
-        SessionEvent::PaneClosed { .. } | SessionEvent::ConnectionFailed { .. } => None,
+        SessionEvent::PaneClosed { .. }
+        | SessionEvent::ConnectionFailed { .. }
+        | SessionEvent::ShellPrompt { .. } => None,
     }
-}
-
-/// Upgrade every still-synthetic registry row's title from `titles`
-/// (session_id → CLI title). Returns true if any row changed.
-async fn refresh_synthetic_titles_from(
-    reg: &dyn crate::session_registry::SessionRegistry,
-    titles: &std::collections::HashMap<String, String>,
-) -> bool {
-    let mut changed = false;
-    for row in reg.snapshot().await {
-        if !crate::session_registry::title_is_synthetic(&row) {
-            continue;
-        }
-        if let Some(title) = titles.get(row.session_id.0.as_ref()) {
-            if reg.upgrade_title_if_synthetic(&row.session_id, title).await {
-                changed = true;
-            }
-        }
-    }
-    changed
 }
 
 /// Whether `info`'s row can be title-refreshed from `conn_cli`'s
@@ -8677,46 +13340,62 @@ async fn agent_for_row(
     state: &MasterStateInner,
     cli: Option<&crate::agent_sessions::CliSource>,
     location: &crate::agent_sessions::SessionLocation,
+    provider_id: Option<&str>,
 ) -> Option<Arc<AgentCli>> {
     let want = stamped_cli(cli);
-    let agents = state.agents.lock().await;
-    agents
+    let agents: Vec<_> = state
+        .agents
+        .lock()
+        .await
         .values()
         .filter_map(|cell| cell.get().cloned())
-        .find(|agent| {
-            stamped_cli(agent.cli_source.as_ref()) == want
-                && &agent.source.session_location() == location
-        })
+        .collect();
+    let catalog = state.custom_agent_commands.lock().await;
+    agents.into_iter().find(|agent| {
+        (!uses_custom_acp_catalog(agent) || catalog.permit(agent, state).is_some())
+            && provider_id.map_or_else(
+                || stamped_cli(agent.cli_source.as_ref()) == want,
+                |provider| agent.resolved_agent_id.eq_ignore_ascii_case(provider),
+            )
+            && &agent.source.session_location() == location
+    })
 }
 
 /// ACP replacement for the former on-disk single-session title refresh. Cheap
 /// early-out: only fetch the agent's session/list when this row is synthetic.
+/// The shared refresh owns history/title notifications; callers publish only
+/// their own lifecycle mutations.
 async fn try_refresh_title_via_acp(
-    state: &MasterStateInner,
+    state: &Arc<MasterStateInner>,
     sid: &acp::schema::v1::SessionId,
-) -> bool {
+) {
     let Some(info) = state.registry.lookup(sid).await else {
-        return false;
+        return;
     };
     if !crate::session_registry::title_is_synthetic(&info) {
-        return false;
+        return;
     }
     // Ask the agent that owns this row's provider AND source. Hooks and the
     // file watcher report machine-wide across CLIs and distros, so the
     // responder is chosen per row, not per master. No pooled agent for that
     // pair means nobody can title the row right now; a later poll retries once
     // one is up.
-    let Some(agent) = agent_for_row(state, info.cli_source.as_ref(), &info.location).await else {
-        return false;
+    let Some(agent) = agent_for_row(
+        state,
+        info.cli_source.as_ref(),
+        &info.location,
+        info.provider_id.as_deref(),
+    )
+    .await
+    else {
+        return;
     };
-    if !row_refreshable_by_connected_agent(&info, Some(&stamped_cli(agent.cli_source.as_ref()))) {
-        return false;
+    if !row_belongs_to_agent(&info, &agent) {
+        return;
     }
-    let titles = host_titles_via_acp(&agent).await;
-    match titles.get(sid.0.as_ref()) {
-        Some(title) => state.registry.upgrade_title_if_synthetic(sid, title).await,
-        None => false,
-    }
+    // The per-agent worker owns one coalesced refresh stream. Never hold a
+    // hook/ACP dispatch handler behind a slow history request.
+    start_agent_history_worker(state, &agent);
 }
 
 /// Pure async handler for the `intellterm.wta/focus_session` ExtRequest.

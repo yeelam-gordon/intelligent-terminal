@@ -38,6 +38,9 @@ namespace SettingsModelUnitTests
         TEST_CLASS(SerializationTests);
 
         TEST_METHOD(GlobalSettings);
+        TEST_METHOD(SidebarFilterSettingsRoundtrip);
+        TEST_METHOD(SidebarCollapsedRoundtrip);
+        TEST_METHOD(RenderAgentMarkdown);
         TEST_METHOD(Profile);
         TEST_METHOD(ColorScheme);
         TEST_METHOD(Actions);
@@ -126,6 +129,7 @@ namespace SettingsModelUnitTests
             "autoFixEnabled",
             "agentSessionManagementEnabled",
             "showTokenUsageAndCost",
+            "renderAgentMarkdown",
             "agentPanePosition",
             "agentPane.yoloMode",
             "aiIntegration.coordinator.enabled",
@@ -246,6 +250,21 @@ namespace SettingsModelUnitTests
         }
     }
 
+    void SerializationTests::RenderAgentMarkdown()
+    {
+        RoundtripTest<implementation::GlobalAppSettings>(R"({"actions": [], "keybindings": [], "renderAgentMarkdown": false})");
+        RoundtripTest<implementation::GlobalAppSettings>(R"({"actions": [], "keybindings": [], "renderAgentMarkdown": true})");
+
+        const auto defaults = implementation::GlobalAppSettings::FromJson(VerifyParseSucceeded("{}"));
+        VERIFY_IS_TRUE(defaults->RenderAgentMarkdown());
+        VERIFY_IS_FALSE(defaults->HasRenderAgentMarkdown());
+        defaults->RenderAgentMarkdown(false);
+        VERIFY_IS_FALSE(defaults->RenderAgentMarkdown());
+        const auto reloaded = implementation::GlobalAppSettings::FromJson(defaults->ToJson());
+        VERIFY_IS_FALSE(reloaded->RenderAgentMarkdown());
+        VERIFY_IS_TRUE(reloaded->HasRenderAgentMarkdown());
+    }
+
     void SerializationTests::GlobalSettings()
     {
         static constexpr std::string_view globalsString{ R"(
@@ -293,6 +312,53 @@ namespace SettingsModelUnitTests
 
         RoundtripTest<implementation::GlobalAppSettings>(globalsString);
         RoundtripTest<implementation::GlobalAppSettings>(smallGlobalsString);
+    }
+
+    void SerializationTests::SidebarFilterSettingsRoundtrip()
+    {
+        const auto defaults = implementation::GlobalAppSettings::FromJson(VerifyParseSucceeded(R"({})"));
+        VERIFY_IS_FALSE(defaults->SidebarShowAgentsOnly());
+        VERIFY_IS_TRUE(defaults->SidebarShowRecentAgentSessions());
+        VERIFY_IS_FALSE(defaults->ToJson().isMember("sidebarShowAgentsOnly"));
+        VERIFY_IS_FALSE(defaults->ToJson().isMember("sidebarShowRecentAgentSessions"));
+
+        for (const auto agentsOnly : { false, true })
+        {
+            for (const auto recentSessions : { false, true })
+            {
+                auto json = VerifyParseSucceeded(R"({})");
+                json["sidebarShowAgentsOnly"] = agentsOnly;
+                json["sidebarShowRecentAgentSessions"] = recentSessions;
+                const auto settings = implementation::GlobalAppSettings::FromJson(json);
+                VERIFY_ARE_EQUAL(agentsOnly, settings->SidebarShowAgentsOnly());
+                VERIFY_ARE_EQUAL(recentSessions, settings->SidebarShowRecentAgentSessions());
+
+                const auto roundtrip = settings->ToJson();
+                VERIFY_ARE_EQUAL(agentsOnly, roundtrip["sidebarShowAgentsOnly"].asBool());
+                VERIFY_ARE_EQUAL(recentSessions, roundtrip["sidebarShowRecentAgentSessions"].asBool());
+                settings->SidebarShowAgentsOnly(!agentsOnly);
+                VERIFY_ARE_EQUAL(!agentsOnly, settings->ToJson()["sidebarShowAgentsOnly"].asBool());
+                VERIFY_ARE_EQUAL(recentSessions, settings->ToJson()["sidebarShowRecentAgentSessions"].asBool());
+            }
+        }
+    }
+
+    void SerializationTests::SidebarCollapsedRoundtrip()
+    {
+        const auto defaults = implementation::GlobalAppSettings::FromJson(VerifyParseSucceeded(R"({})"));
+        VERIFY_IS_FALSE(defaults->SidebarCollapsed());
+        VERIFY_IS_FALSE(defaults->ToJson().isMember("sidebarCollapsed"));
+
+        for (const auto collapsed : { false, true })
+        {
+            auto json = VerifyParseSucceeded(R"({})");
+            json["sidebarCollapsed"] = collapsed;
+            const auto settings = implementation::GlobalAppSettings::FromJson(json);
+            VERIFY_ARE_EQUAL(collapsed, settings->SidebarCollapsed());
+            VERIFY_ARE_EQUAL(collapsed, settings->ToJson()["sidebarCollapsed"].asBool());
+            settings->SidebarCollapsed(!collapsed);
+            VERIFY_ARE_EQUAL(!collapsed, settings->ToJson()["sidebarCollapsed"].asBool());
+        }
     }
 
     void SerializationTests::Profile()

@@ -484,6 +484,13 @@ impl ShellManager {
             .ok_or_else(|| anyhow::anyhow!("No Windows Terminal channel available"))
     }
 
+    pub async fn wt_publish_event(
+        &self,
+        event: serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        self.wt()?.request("publish", event).await
+    }
+
     /// List all WT windows.
     pub async fn wt_list_windows(&self) -> anyhow::Result<serde_json::Value> {
         self.wt()?
@@ -519,7 +526,26 @@ impl ShellManager {
         title: Option<&str>,
         profile: Option<&str>,
     ) -> anyhow::Result<serde_json::Value> {
+        self.wt_create_tab_with_background(commandline, cwd, title, profile, false, None)
+            .await
+    }
+
+    pub async fn wt_create_tab_with_background(
+        &self,
+        commandline: Option<&str>,
+        cwd: Option<&str>,
+        title: Option<&str>,
+        profile: Option<&str>,
+        background: bool,
+        native_agent_provider_id: Option<&str>,
+    ) -> anyhow::Result<serde_json::Value> {
         let mut params = serde_json::Map::new();
+        if let Some(provider) = native_agent_provider_id {
+            params.insert("native_agent_provider_id".into(), provider.into());
+        }
+        if background {
+            params.insert("background".into(), true.into());
+        }
         if let Some(cmd) = commandline {
             params.insert("commandline".into(), cmd.into());
         }
@@ -532,9 +558,15 @@ impl ShellManager {
         if let Some(p) = profile {
             params.insert("profile".into(), p.into());
         }
-        self.wt()?
-            .request("create_tab", serde_json::Value::Object(params))
+        self.wt_create_tab_request(serde_json::Value::Object(params))
             .await
+    }
+
+    pub(crate) async fn wt_create_tab_request(
+        &self,
+        params: serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        self.wt()?.request("create_tab", params).await
     }
 
     /// Split an existing pane. Returns the raw response JSON.
@@ -546,8 +578,12 @@ impl ShellManager {
         direction: Option<&str>,
         size: Option<f64>,
         profile: Option<&str>,
+        native_agent_provider_id: Option<&str>,
     ) -> anyhow::Result<serde_json::Value> {
         let mut params = serde_json::Map::new();
+        if let Some(provider) = native_agent_provider_id {
+            params.insert("native_agent_provider_id".into(), provider.into());
+        }
         params.insert("session_id".into(), pane_id.into());
         if let Some(cmd) = commandline {
             params.insert("commandline".into(), cmd.into());

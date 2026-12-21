@@ -80,7 +80,8 @@ namespace Microsoft.Terminal.Settings.Model
     enum SplitType
     {
         Manual = 0,
-        Duplicate = 1
+        Duplicate = 1,
+        Profile = 2
     };
 
     enum SettingsTarget
@@ -207,6 +208,10 @@ namespace Microsoft.Terminal.Settings.Model
 
         // Process-local generation paired with ContentId during a live move.
         UInt64 AgentPaneTransferId { get; set; };
+        // Native interactive CLI provider; does not select assistant content.
+        String NativeAgentProviderId;
+        // Internal native profile resume data; not a new COM launch operation.
+        String NativeAgentSessionId;
     };
 
     [default_interface] runtimeclass ActionEventArgs : IActionEventArgs

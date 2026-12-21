@@ -71,6 +71,94 @@ Key security claim post-revert: shell input is **not** held behind a separate ca
 | **C-VT** | Shell <-> WT | ConPTY VT stream, including OSC marks | Not authenticated; pane output is attacker-controllable when the pane process is malicious. |
 | **C-FS** | Processes <-> disk | `settings.json`, diagnostic logs, Agent CLI hook config / bundles | NTFS ACLs and package-local storage layout. This is not a sandbox boundary. |
 
+#### Protocol proxy provenance
+
+Before exposing or consuming the private terminal-control COM protocol,
+WindowsTerminal and wtcli explicitly load `OpenConsoleProxy.dll` and register
+that module's proxy factory in-process. An interface IID or a matching proxy
+CLSID is not proof of the implementing DLL's provenance.
+
+For packaged execution, the DLL path comes from the current package's original
+installation directory and must also match the executable's sibling path.
+Signing remains the deploying package's responsibility: Store content retains
+its package signature guarantees, and an unsigned Debug deployment remains
+unsigned. The loader does not introduce a new signing policy, require a separate
+Authenticode signature on each DLL, or accept another package based on a matching
+publisher. External-location executables fail closed rather than borrowing a
+different package's proxy.
+
+Dev branding also allows unpackaged execution, but still loads only its own
+executable's sibling proxy. Release, Preview, and Canary allow this only when
+the actual process token is elevated and the identity API returns
+`APPMODEL_ERROR_NO_PACKAGE`, as elevated shells can lack package identity.
+Other package API errors never enable sibling loading. Non-elevated unpackaged
+production processes still fail closed, even with Dev installed alongside them.
+No runtime environment variable enables either exception. Package-local files in a mutable
+Debug layout are not represented as tamper-proof.
+
+Both owned processes bind all interfaces implemented by this DLL, including
+the existing handoff interfaces, to the local factory. WindowsTerminal does not
+start its inbound handoff listener if local proxy initialization failed. This
+does not change any interface ABI or global handoff registration. It does not
+control proxy selection in external Windows processes, authenticate the remote
+COM peer, or unload an already-mapped DLL. Package-mutating coexistence tests must
+run separately in an approved isolated environment.
+
+Initialization failure prevents protocol exposure/use; registration is not
+transactional. A failed IID mapping attempts class-factory revocation, but earlier
+process-local IID mappings may remain. COM provides no documented API to remove
+these mappings. Failed initialization is not cached as success: retry registers
+the factory and all eight mappings again.
+
+Terminal clears inherited `WT_COM_CLSID` before capturing its startup environment
+and publishes its own CLSID only after protocol registration succeeds. Child
+connections apply the host's current value after profile environment overrides,
+removing stale discovery data when the host has no registered server. The
+`ProtocolParsingTests::HostClsidOverridesStaleEnvironment` unit test covers
+missing and replacement identities, case-insensitive keys, and repeated launches
+without disturbing unrelated variables.
+`ProtocolParsingTests::UnpublishedStartupRemovesInheritedClsid` seeds a real
+process environment value, uses the production clear-and-capture operation,
+and verifies that unpublished startup removes it from the snapshot and child
+environment. It restores the test process's prior value afterward.
+
+The offline proxy tests run without activating Terminal or changing package
+registration. After x64 Debug builds of WindowsTerminal and wtcli, run
+`pwsh -File src\tools\wtcli\tests\Test-ProtocolProxyRegistration.ps1`
+from an x64 Visual Studio developer shell. They compile all four branding modes,
+check unpackaged path policy and failure handling, compare the registered factory
+with the explicitly loaded DLL's factory, and require exact equality between its
+generated stub-header IID metadata and the production registration list. All
+metadata IIDs are first mapped to an unregistered sentinel CLSID in the test
+process, so ambient registrations cannot hide a missing override; every mapping
+and factory proxy creation is then checked. Alongside the event callback, a
+cross-apartment query for `ITerminalProtocolNativeAgent` exercises both
+`CreateAgentCliTab` and `SplitAgentCliPane`, validating arguments and synthetic
+JSON replies without performing Terminal operations.
+Test-only package API fixtures invoke the public loader with matching,
+case-varied, and mismatched package roots and failing API responses, while keeping
+the real executable path and DLL loader. They do not substitute for installed-package
+coexistence validation or verify package signatures.
+
+Deterministic token fixtures retain real owned token handles and override only
+elevation results or known API failures; the actual-token smoke test remains.
+An in-memory COM mutation ledger tests class-registration and first/middle/last
+mapping failures, revocation attempts, and retry, including `ScopedMarshaling`.
+It is disabled for the real native COM tests and does not model mapping rollback.
+`ListenerConnection.Tests.cpp` also injects public loader/registration failures:
+listen and publish (including stdin and existing-only paths) make no activation,
+active-object lookup, or factory calls after either failure.
+
+Build and run the targeted CLI tests from the repository root (no Terminal launch):
+
+```powershell
+cmd /c "tools\razzle.cmd && msbuild src\tools\wtcli\wtcli.vcxproj /t:Build /p:Configuration=Debug /p:Platform=x64 /p:SolutionDir=%CD%\ /p:ForceImportAfterCppTargets=%CD%\src\tools\wtcli\tests\ListenerConnection.Tests.targets /m:2 /nologo /v:minimal"
+.\bin\x64\Debug\wtcli\wtcli-listener-native-tests.exe
+```
+
+Both native test builds use `/W4 /WX`. The four-brand runner bounds each compile
+to 120 seconds and each test process to 30 seconds.
+
 ### 2.3 Typical process tree
 
 ```text
@@ -256,7 +344,7 @@ COM caller restriction in this document means the observed Windows packaged-COM 
 | Pane scrollback | Sensitive | May include secrets, command output, source, or copied file contents. |
 | Process environment | Sensitive | May include customer secrets. `WT_COM_CLSID` itself is non-secret routing metadata. |
 | Agent hook configuration / bundle | Sensitive | Persistent third-party CLI plugin or extension config under user-writable CLI directories, plus the `wt-agent-hooks` bundle resolved from packaged, env-override, or dev-tree locations. Controls what native hook command future Agent CLI sessions execute. |
-| Diagnostic logs | Sensitive | Known examples under the per-version log dir `…\LocalCache\Local\IntelligentTerminal\logs\<pkgver>\` include `wta-main_*.log`, `wta-delegate.<UTC-date>.log` or fallback `wta-delegate.log`, `terminal-agent-pane.log`, and `wta-install-hooks.<UTC-date>.log` or fallback `wta-install-hooks.log`. At the helper's WT event receipt boundary, Release builds emit one `info` record with the method only; internal Debug builds instead emit one `debug` record with the method and full envelope. Separate routing diagnostics may still record metadata at `trace`. Other raw user/agent content (prompts, responses, terminal output, typed input) remains gated to `trace`. Retention: only the current version's log dir is kept, UTC-dated Rust WTA streams retain up to three files, and per-PID helper logs prune after 3 days. |
+| Diagnostic logs | Sensitive | Known examples under the per-version log dir `…\LocalCache\Local\IntelligentTerminal\logs\<pkgver>\` include `wta-main_*.log`, `wta-delegate.<UTC-date>.log` or fallback `wta-delegate.log`, `terminal-agent-pane.log`, `rich-tab-provider-*.jsonl`, and `wta-install-hooks.<UTC-date>.log` or fallback `wta-install-hooks.log`. The Rich Tab stream is content-minimized and records provider outcomes and CWD pipeline stages using process-local opaque correlation and directory-equality tokens; it excludes raw paths, session IDs, metadata values, process output, and raw diagnostic text. These tokens still reveal coarse per-process pane and directory activity. At the helper's WT event receipt boundary, Release builds emit one `info` record with the method only; internal Debug builds instead emit one `debug` record with the method and full envelope. Separate routing diagnostics may still record metadata at `trace`. Other raw user/agent content (prompts, responses, terminal output, typed input) remains gated to `trace`. Retention: only the current version's log dir is kept, UTC-dated Rust WTA streams retain up to three files, per-PID helper logs prune after 3 days, and each Rich Tab provider process stops writing at its fixed file-size cap. |
 
 ---
 
@@ -373,7 +461,7 @@ Delegation is an agent-launch and context-transfer path, not a direct shell-inpu
 | Hook event spoofing / registry poisoning | Spoofing / Tampering | Medium | `wtcli agent-hook` builds a legacy `agent_event` envelope, and `TerminalProtocolComServer::SendEvent` broadcasts it relying only on observed COM activation behavior. WTA updates its AgentSessionRegistry / agent session view from those events without cryptographic source binding. This does not grant `send_input`, but can mislead attribution, live-session state, and user decisions. |
 | Hook bridge bundle or path substitution | Supply chain / Tampering | Medium; High if untrusted bundle override is reachable in production | `wta hooks install` resolves bundle content from `WTA_HOOKS_BUNDLE_DIR`, an exe-sibling packaged directory, or a dev-tree fallback. Hook manifests invoke `wtcli.exe` through normal executable resolution. A controlled bundle or substituted `wtcli` can persist code execution in future Agent CLI hook contexts and exfiltrate hook payloads. |
 | WTA binary substitution | Supply chain / EoP | High | Production intent is co-located packaged `wta.exe`, but `_DetectWtaPath()` also supports local dev and PATH fallbacks. Any resolved WTA binary runs with WTA's normal environment (`WT_COM_CLSID` etc.) and can drive WT over COM. |
-| Diagnostic logs may disclose sensitive data | Information disclosure | Medium | WTA logs are not redacted and may contain command lines, event payload summaries, errors, and metadata. At the helper's WT event receipt boundary, Release builds emit one `info` record with the method only; internal Debug builds instead emit one `debug` record with the method and full envelope. Separate routing diagnostics may still record metadata at `trace`. Other raw user/agent content (prompts, responses, terminal output, typed input) remains gated to `trace`. Known examples include `wta-main_*.log`, `wta-delegate.<UTC-date>.log` or fallback `wta-delegate.log`, `terminal-agent-pane.log`, and `wta-install-hooks.<UTC-date>.log` or fallback `wta-install-hooks.log` under `logs\<pkgver>\`. Retention is bounded (only the current version's dir kept, UTC-dated Rust WTA streams retain up to three files, per-PID helper logs prune after 3 days). |
+| Diagnostic logs may disclose sensitive data | Information disclosure | Medium | WTA logs are not redacted and may contain command lines, event payload summaries, errors, and metadata. At the helper's WT event receipt boundary, Release builds emit one `info` record with the method only; internal Debug builds instead emit one `debug` record with the method and full envelope. Separate routing diagnostics may still record metadata at `trace`. Other raw user/agent content (prompts, responses, terminal output, typed input) remains gated to `trace`. Known examples include `wta-main_*.log`, `wta-delegate.<UTC-date>.log` or fallback `wta-delegate.log`, `terminal-agent-pane.log`, `rich-tab-provider-*.jsonl`, and `wta-install-hooks.<UTC-date>.log` or fallback `wta-install-hooks.log` under `logs\<pkgver>\`. The Rich Tab stream uses a fixed allowlist and excludes raw provider data, but its timestamps, activation reasons, field presence, and timings still reveal coarse activity. Retention is bounded (only the current version's dir kept, UTC-dated Rust WTA streams retain up to three files, per-PID helper logs prune after 3 days, and each Rich Tab provider process stops writing at its fixed file-size cap). |
 | Direct `settings.json` file write | Tampering | Critical for persistent AI-policy bypass; not OS privilege escalation | Inherits filesystem ACL behavior; no meta-confirmation for policy changes before WT honors the changed settings in future WTA / agent launches. |
 | Crafted OSC marks for Autofix | Information disclosure / Prompt injection / Tampering | High when Autofix is enabled | OSC 133 is shell-controlled. `autoFixEnabled` defaults to `false`, but after the user enables it a crafted failure mark can trigger WTA's Autofix analysis path to submit an agent prompt and read source-pane context via `wt_read_last_prompt` / `wt_read_pane_output` before any per-event confirmation. User interaction still gates applying a suggested fix, but pane-context disclosure and prompt-injection exposure can happen during analysis. |
 | Delegation context disclosure | Information disclosure / Prompt injection | High | `wta delegate` / `?<prompt>` reads the active pane's recent output (`ReadPaneOutput(..., 30)`) and appends it as terminal context to the delegate prompt. It then uses COM `CreateTab(commandline)` to have WT launch the delegate Agent CLI in a new tab, not `send_input`. Sensitive pane data can be disclosed to the Agent CLI / LLM and exposed through command-line or diagnostic surfaces without a separate context confirmation. |

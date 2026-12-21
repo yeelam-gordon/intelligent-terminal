@@ -98,8 +98,11 @@ Describe 'Feature: agent pane lifetime ownership' -Tag 'Feature', 'AgentPaneLife
         $command = "pwsh -NoProfile -EncodedCommand $encoded"
         $panePosition = if ($Position) { $Position } else { 'bottom' }
         $target = Resolve-ItApp -Package (Get-ItTestPackage)
+        Stop-StaleItInstances -App $target
         try {
-            $script:app = Start-Terminal -Package (Get-ItTestPackage) -PassFre $true -Settings @{
+            $script:app = Start-Terminal -Package (Get-ItTestPackage) -PassFre $true -State @{
+                featureRolloutId = '{00000000-0000-0000-0000-000000000001}'; sidebarRolloutVersion = 1; sidebarRolloutAssignment = 'Sidebar'; sidebarLayoutMigrationCompleted = $true; sidebarIntroductionShown = $true
+            } -Settings @{
                 acpAgent = 'custom:lifetime-fixture'
                 acpCustomCommand = $command
                 acpModel = ''
@@ -108,8 +111,8 @@ Describe 'Feature: agent pane lifetime ownership' -Tag 'Feature', 'AgentPaneLife
             }
         }
         catch {
-            Stop-AppInstances -App $target
-            Restore-WtConfig -App $target
+            # Start-Terminal recovers only its completed backup and captured activation.
+            # Unverified arrivals keep backups; teardown still requires creation ownership.
             throw
         }
         $script:shell = Get-ActivePane -App $script:app

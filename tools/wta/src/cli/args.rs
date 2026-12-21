@@ -22,7 +22,7 @@ pub(crate) struct Cli {
     pub(crate) agent: String,
 
     /// Canonical agent identifier (`copilot` / `claude` / `codex` / `gemini`
-    /// / `opencode` / `custom:<name>`). When the host (Windows Terminal) launches wta it
+    /// / `opencode` / `antigravity` / `custom:<name>`). When the host (Windows Terminal) launches wta it
     /// already knows which entry the user picked in settings, so it passes
     /// the original `acpAgent` value through here. wta uses this id as the
     /// authoritative identity for `current_agent_id` — driving the session-
@@ -108,6 +108,10 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub(crate) delegate_agent: Option<String>,
 
+    /// Canonical delegate provider identity, separate from its launch command.
+    #[arg(long)]
+    pub(crate) delegate_agent_id: Option<String>,
+
     /// Model override for the delegate agent
     #[arg(long)]
     pub(crate) delegate_model: Option<String>,
@@ -115,6 +119,14 @@ pub(crate) struct Cli {
     /// Disable auto-fix on command failure
     #[arg(long)]
     pub(crate) no_autofix: bool,
+
+    /// Keep agent replies and history as raw text after streaming stops
+    #[arg(long)]
+    pub(crate) no_agent_markdown: bool,
+
+    /// Host-resolved AllowAutoFix policy for telemetry, not an enforcement flag.
+    #[arg(long, hide = true, value_parser = ["notConfigured", "enabled", "disabled", "unknown"])]
+    pub(crate) autofix_policy_state: Option<String>,
 
     /// Disable automatic agent hook reconciliation at master startup.
     #[arg(long, hide = true)]
@@ -264,10 +276,10 @@ pub(crate) enum Command {
     /// List panes in a tab
     #[command(alias = "lsp")]
     ListPanes {
-        /// Tab ID (defaults to active tab)
+        /// Tab ID (defaults to first tab in the selected or first-listed window)
         #[arg(short = 't', long)]
         tab_id: Option<String>,
-        /// Window ID (used with tab_id)
+        /// Window ID (limits the query; explicit tab IDs without it span windows)
         #[arg(short = 'w', long)]
         window_id: Option<String>,
     },
@@ -376,6 +388,10 @@ pub(crate) enum Command {
     /// PROMPT, the prompt is baked into the agent's launch; omit PROMPT to open
     /// the agent interactively with no startup prompt.
     Delegate {
+        /// Owning Terminal's master pipe. Required for exact session splits and
+        /// live session registration; never inferred from another instance.
+        #[arg(long, value_name = "PIPE_NAME")]
+        master: Option<String>,
         /// The prompt to send to the delegate agent. Omit to open the agent
         /// interactively in a new tab with no startup prompt.
         #[arg(value_name = "PROMPT")]
@@ -386,6 +402,9 @@ pub(crate) enum Command {
         /// Delegate agent CLI command (e.g. "codex")
         #[arg(long)]
         delegate_agent: Option<String>,
+        /// Canonical configured provider identity, independent of the CLI command
+        #[arg(long)]
+        delegate_agent_id: Option<String>,
         /// Model override for the delegate agent
         #[arg(long)]
         delegate_model: Option<String>,
@@ -399,6 +418,19 @@ pub(crate) enum Command {
         /// Working directory for the delegate agent tab
         #[arg(long)]
         cwd: Option<String>,
+        /// Keep the current sidebar page when selecting the new delegate tab
+        #[arg(long)]
+        preserve_sidebar_view: bool,
+        /// Launch a fresh delegate in a split of this exact pane
+        #[arg(long, requires = "split_session")]
+        split_pane: Option<String>,
+        /// Current session identity used only to validate the split target
+        #[arg(long, requires = "split_pane")]
+        split_session: Option<String>,
+        #[arg(long, default_value = "auto", value_parser = ["auto", "right", "left", "up", "down"])]
+        split_direction: String,
+        #[arg(long, default_value_t = 0.5)]
+        split_size: f64,
     },
     /// Manage the wt-agent-hooks bridge for supported CLI agents
     /// (Copilot / Claude / Gemini). See `agent_hooks_installer` for
@@ -411,6 +443,30 @@ pub(crate) enum Command {
     Sessions {
         #[command(subcommand)]
         action: SessionsAction,
+    },
+    /// Prepare a built-in agent's separately distributed ACP dependency.
+    /// Existing complete user installations are preserved without an update.
+    InstallAcp {
+        /// Built-in agent whose separate ACP dependency should be prepared.
+        #[arg(long)]
+        agent_id: String,
+        /// Install only in this explicitly selected distro's default-user source.
+        #[arg(long)]
+        wsl_distro: Option<String>,
+        /// Explicit user retry after a previous startup check failed.
+        #[arg(long)]
+        retry_startup: bool,
+    },
+    /// Prepare the selected ACP dependency and verify one initialize round trip.
+    VerifyAcp {
+        #[arg(long)]
+        agent: String,
+        #[arg(long)]
+        agent_id: String,
+        #[arg(long)]
+        wsl_distro: Option<String>,
+        #[arg(long)]
+        retry_startup: bool,
     },
     /// One-shot ACP handshake to read an agent's advertised model list.
     /// Spawned by the Settings UI when the user picks a new ACP agent so
@@ -426,6 +482,12 @@ pub(crate) enum Command {
         /// "copilot --acp --stdio" or "npx -y @agentclientprotocol/claude-agent-acp").
         #[arg(long)]
         agent: String,
+        /// Authoritative built-in/custom identity supplied by the Settings caller.
+        #[arg(long)]
+        agent_id: Option<String>,
+        /// Explicitly retry this target after its previous startup attempt finishes.
+        #[arg(long)]
+        retry_startup: bool,
     },
     /// List built-in ACP agents installed inside one WSL distro.
     /// Used by the per-profile Settings picker.
@@ -439,6 +501,22 @@ pub(crate) enum Command {
     /// share WTA's executable resolution with the actual ACP spawn path.
     #[command(hide = true)]
     ProbeHostAgents,
+    /// Discover installed Windows interactive agent CLIs (not ACP adapters).
+    ProbeProfileAgents,
+    /// Run a built-in agent's native interactive CLI in the current console.
+    LaunchAgent {
+        #[arg(long)]
+        agent_id: String,
+        /// Native model identifier. Omit to preserve the CLI default.
+        #[arg(long)]
+        model: Option<String>,
+        /// Provider-native permission mode. Omit to preserve the CLI default.
+        #[arg(long)]
+        permission_mode: Option<String>,
+        /// Additional supported native arguments, after --.
+        #[arg(last = true, allow_hyphen_values = true)]
+        additional_args: Vec<String>,
+    },
     /// Diagnostic: spawn an agent CLI, ACP `initialize`, then call
     /// `session/list` (`list_sessions`) and print what it returns.
     /// Used to evaluate whether ACP session enumeration can replace
@@ -449,6 +527,9 @@ pub(crate) enum Command {
         /// "copilot --acp --stdio" or "npx -y @agentclientprotocol/claude-agent-acp").
         #[arg(long)]
         agent: String,
+        /// Start a new bounded retry cycle unless cleanup is quarantined.
+        #[arg(long)]
+        retry_startup: bool,
     },
     /// Diagnostic: spawn an agent CLI, call ACP `session/list`, filter
     /// agent-pane-origin rows, and print the host history rows WTA would
@@ -458,6 +539,9 @@ pub(crate) enum Command {
         /// "copilot --acp --stdio" or "npx -y @agentclientprotocol/claude-agent-acp").
         #[arg(long)]
         agent: String,
+        /// Start a new bounded retry cycle unless cleanup is quarantined.
+        #[arg(long)]
+        retry_startup: bool,
     },
     /// Submit a typed terminal-action proposal directly to the Helper that
     /// owns the current turn. Intended to be run by an agent session using
@@ -479,9 +563,9 @@ pub(crate) enum Command {
 pub(crate) enum SessionsAction {
     /// List sessions in the master registry.
     List {
-        /// Override the wta-master named pipe path.
+        /// Owning wta-master named pipe path.
         #[arg(long, value_name = "PIPE_NAME")]
-        master: Option<String>,
+        master: String,
         /// Restrict the list to a session origin. `all` (default) shows
         /// every row — that matches the historical debug behavior.
         /// `shell` shows only user-started shell-pane sessions (the
@@ -489,6 +573,43 @@ pub(crate) enum SessionsAction {
         /// WTA spawned for an Intelligent Terminal agent pane.
         #[arg(long, value_enum, default_value_t = SessionsOriginArg::All)]
         origin: SessionsOriginArg,
+        /// With --json, return a snapshot object including history loading status
+        /// instead of one session per line.
+        #[arg(long, requires = "json")]
+        include_status: bool,
+    },
+    /// Request background host-agent discovery and return the current session snapshot.
+    Refresh {
+        /// Owning wta-master named pipe path.
+        #[arg(long, value_name = "PIPE_NAME")]
+        master: String,
+        /// Reopen history recovery paused after repeated failed query cycles.
+        #[arg(long)]
+        retry_history: bool,
+    },
+    /// Activate one exact session row from the Sidebar History projection.
+    #[command(hide = true)]
+    Activate {
+        /// The same owning master used to obtain the session snapshot.
+        #[arg(long, value_name = "PIPE_NAME")]
+        master: String,
+        #[arg(long)]
+        session_id: String,
+        #[arg(long)]
+        provider: String,
+        #[arg(long, value_parser = ["host", "wsl"])]
+        location: String,
+        #[arg(long)]
+        wsl_distro: Option<String>,
+        #[arg(long)]
+        universe: Option<String>,
+        #[arg(long)]
+        window_id: u64,
+        #[arg(long)]
+        activation_id: String,
+        /// Read the existing activation outcome without focusing or restoring again.
+        #[arg(long)]
+        status_only: bool,
     },
 }
 
@@ -522,7 +643,7 @@ impl SessionsOriginArg {
 pub(crate) enum HooksAction {
     /// Ensure the wt-agent-hooks bridge is installed and current. Reconciles
     /// all supported CLIs by default, or a single CLI with `--cli`. Use
-    /// `--force` to rerun the first-install flow unconditionally. With
+    /// `--force` to bypass version checks, while still respecting disabled hooks. With
     /// `--json` returns a structured per-CLI outcome report.
     Install {
         /// Which CLI to install for. Default: `all`.
@@ -533,6 +654,25 @@ pub(crate) enum HooksAction {
         /// observe the underlying problem.
         #[arg(long)]
         force: bool,
+    },
+    #[command(hide = true)]
+    RestoreSessions {
+        #[arg(long)]
+        allow_claude: bool,
+        #[arg(long)]
+        allow_copilot: bool,
+        #[arg(long)]
+        allow_antigravity: bool,
+        #[arg(long)]
+        allow_gemini: bool,
+        #[arg(long)]
+        allow_codex: bool,
+        #[arg(long)]
+        allow_opencode: bool,
+        #[arg(long)]
+        cancel_event: String,
+        #[arg(long)]
+        settings_path: std::path::PathBuf,
     },
     /// Print per-CLI install state. Returns JSON with `--json`,
     /// or a human-readable table by default.
@@ -557,6 +697,7 @@ pub(crate) enum HooksCliFilter {
     Codex,
     #[value(name = "opencode")]
     OpenCode,
+    Antigravity,
 }
 
 impl HooksCliFilter {
@@ -569,6 +710,7 @@ impl HooksCliFilter {
             HooksCliFilter::Gemini => CliScope::One(CliKind::Gemini),
             HooksCliFilter::Codex => CliScope::One(CliKind::Codex),
             HooksCliFilter::OpenCode => CliScope::One(CliKind::OpenCode),
+            HooksCliFilter::Antigravity => CliScope::One(CliKind::Antigravity),
         }
     }
 }

@@ -8,9 +8,13 @@ setup.title.sign_in: "Bejelentkezés szükséges"
 # %{agent} is replaced with the agent display name at runtime.
 setup.subtitle.copilot_missing: "A(z) \"%{agent}\" ügynök nincs telepítve. Kövesse az alábbi lépéseket a telepítéshez. Az ügynök váltásához lépjen a Intelligens Terminál Settings > Agent oldalra."
 setup.subtitle.agent_missing: "A(z) \"%{agent}\" ügynök nincs telepítve. Telepítse újra manuálisan, majd próbálja újra. Az ügynök váltásához lépjen a Intelligens Terminál Settings > Agent oldalra."
-setup.subtitle.copilot_auth: "A(z) \"%{agent}\" ügynök hitelesítést igényel. Kövesse az alábbi lépéseket a bejelentkezéshez. Az ügynök váltásához lépjen a Intelligens Terminál Settings > Agent oldalra."
-setup.subtitle.agent_auth: "A(z) \"%{agent}\" ügynök hitelesítést igényel. Jelentkezzen be az ügynökön keresztül, majd válassza a \"Bejelentkeztem\" lehetőséget alul. Az ügynök váltásához lépjen a Intelligens Terminál Settings > Agent oldalra."
+setup.subtitle.authentication_required: "A(z) \"%{agent}\" ügynök hitelesítést igényel."  # Shared AI-agent auth intro; %{agent} is the display name. May stand alone; when available, a space and flow-specific guidance follow.
+setup.auth.sign_in: "Kövesse az alábbi lépéseket a bejelentkezéshez."  # Shared guidance for device login and initial protocol SignIn; follows the auth intro.
+setup.auth.external_sign_in: "Jelentkezzen be az ügynökön keresztül, majd válassza a \"Bejelentkeztem\" lehetőséget alul."  # External-agent sign-in, then the setup.option.retry_auth confirmation; follows the auth intro.
+setup.auth.select_method: "Válasszon bejelentkezési módot az itteni folytatáshoz."  # Shown only inside the actual sign-in method picker; follows the auth intro.
+setup.auth.switch_agent: "Az ügynök váltásához lépjen az Intelligens Terminál Settings > Agent oldalra."  # Shared auth guidance; "Agent" names the selector on the Settings "Agents" page, not the navigation label. {Locked="Settings","Agent"}
 setup.subtitle.connection_failed: "A(z) %{agent} nem indult el."
+setup.subtitle.acp_missing: "A(z) %{agent} ügynök ACP-kiszolgálója nincs telepítve. A telepítés automatikusan megtörténik."  # Shown when the ordinary CLI exists but its separate ACP server is missing. %{agent} is the AI agent display name. {Locked="ACP"}
 
 # {Locked=qps-ploc,qps-ploca,qps-plocm}
 
@@ -22,6 +26,7 @@ setup.option.retry_auth: "Bejelentkeztem — próbálja újra csatlakozni"
 setup.option.retry_connection: "Próbáljon újra csatlakozni"
 setup.status.installing: "Telepítés..."
 setup.status.installing_copilot_cli: "A GitHub Copilot CLI telepítése"
+setup.status.installing_acp: "A(z) %{agent} ügynök ACP-kiszolgálójának telepítése"  # Busy status while downloading and preparing the separate ACP server; %{agent} is the AI agent display name. {Locked="ACP"}
 setup.status.connecting_agent: "Csatlakozás a következőhöz: %{agent}"
 setup.status.install_failed: "A telepítés sikertelen: "
 setup.status.installing_winget: " Telepítés a winget segítségével..."
@@ -43,6 +48,11 @@ auth.enterprise_domain_label: "  Enterprise-tartomány: "
 auth.enterprise_hint_footer: "  Enter = bejelentkezés · Esc = github.com"  # {Locked="Enter","Esc","github.com"}
 auth.login_failed_help_enterprise: "  Nyomja meg az Enter billentyűt az újrapróbálkozáshoz, vagy az Esc billentyűt a github.com használatához. Gyakori okok: elírt vagy elérhetetlen tartomány, lejárt kód, vagy nincs Copilot-hozzáférés ezen a gazdagépen."  # {Locked="Enter","Esc","github.com","Copilot"}
 auth.login_failed_help_default: "  Nyomja meg az Enter billentyűt az újrapróbálkozáshoz, vagy az Esc billentyűt a visszalépéshez."  # {Locked="Enter","Esc"}
+auth.browser_wait_hint: "Fejezze be a bejelentkezést a böngészőben. A várakozás megszakításához nyomja meg az Esc billentyűt."  # Browser sign-in progress; Esc cancels waiting. {Locked="Esc"}
+auth.browser_link_hint: "Nem nyílt meg a böngésző? Használja ezt a bejelentkezési hivatkozást. O: megnyitás · Y: másolás."  # Manual fallback for the current sign-in URL; keyboard actions. {Locked="O","Y"}
+auth.browser_open_failed: "Nem sikerült megnyitni a böngészőt. Nyissa meg kézzel a bejelentkezési hivatkozást."  # Keep waiting for authorization after the default browser fails.
+auth.browser_copy_failed: "Nem sikerült másolni a bejelentkezési hivatkozást. Jelölje ki és másolja kézzel."  # Clipboard failure; the displayed current sign-in URL remains usable.
+auth.failure_wait_timeout: "A bejelentkezés nem fejeződött be időben. Próbálja újra, amikor készen áll."  # Sign-in wait timeout; the user can retry later.
 
 # ── Chat view (src/ui/chat.rs) ──────────────────────────────────────────────
 chat.activity_thinking: "Gondolkodás..."
@@ -116,19 +126,52 @@ agent.install.launch_failed: "Failed to launch winget: %{error}"
 agent.install.winget_exited: "winget exited unexpectedly: %{error}"
 agent.install.winget_failed_code: "winget install failed (exit code %{code})"
 agent.install.unsupported: "Automatic install not supported for %{agent}"
+agent.install.acp_failed: "Nem sikerült telepíteni a(z) %{agent} ügynök ACP-kiszolgálóját: %{error}"  # Installation failure; %{agent} is the AI agent display name and %{error} is a diagnostic description. {Locked="ACP"}
 agent.custom.auth_hint: "Győződjön meg róla, hogy a(z) %{name} telepítve van és elérhető a PATH-ban."  # {Locked="PATH"}
 
 # ── Agents view (src/ui/agents_view.rs) ─────────────────────────────────────
 agents.loading: "Betöltés..."
 # {Locked="Enter","Esc","F5","↑","↓","/"} - key combinations, do not translate
 agents.footer_hint: "(↑ ↓ navigáláshoz • Enter munkamenet indításához • Esc kilépéshez • F5 frissítéshez • / kereséshez)"
-agents.status.active: "Aktív"
+agents.status.active: "Dolgozik"
 agents.status.waiting_for_input: "Bemenetre vár"
 agents.status.error: "Hiba"
 agents.status.idle: "Tétlen"
+# Program status: a terminal program has completed work. This is not process exit or connection closure.
+agents.status.completed: "Befejezve"
+# Status badge for a session in use outside Intelligent Terminal's live registrations; detailed activity is not shown.
+agents.status.in_use: "Használatban"
 
 # ── Layout welcome hint (src/ui/layout.rs) ──────────────────────────────────
 layout.welcome_hint: "  (Ctrl+Shift+. ügynökpanel megjelenítése/elrejtése • Ctrl+Shift+/ ügynökmunkamenet megjelenítése/elrejtése)"  # {Locked="Ctrl+Shift+.","Ctrl+Shift+/"}
+
+# ── Prompt queue (agent pane) ───────────────────────────────────────────────
+# Pending input has not been sent to the AI agent.
+queue.header: "Várólistán lévő üzenetek: %{count}"  # Single-line pending count above input; includes user and automatic requests; hidden when empty
+queue.header_one: "Várólistán lévő üzenetek: %{count}"  # Same count indicator when exactly one request is waiting; %{count} is 1
+queue.full: "A várólista megtelt. A bevitt szöveg megmaradt."
+queue.enqueued: "Az üzenet várólistára került."  # Info notification when a user message must wait before being sent to the AI agent
+queue.cancelled: "%{count} várólistán lévő üzenet küldése megszakítva. Küldhet új üzenetet."  # Info notification when waiting requests are discarded after cancellation, failure, or session reset
+queue.session_busy: "A várólistán lévő üzenetek ehhez a beszélgetéshez tartoznak. A munkamenet vagy a konfiguráció módosítása előtt küldje el vagy vesse el őket."
+queue.paused_header: "Szüneteltetve: %{count} függőben; nem lesznek automatikusan elküldve"  # Pinned heading: automatic sending is stopped
+queue.recall: "Legutóbbi visszaállítása"  # Button: restore the newest pending request to the editor
+queue.send_remaining: "Többi elküldése"  # Button: resume sending pending requests
+queue.discard: "Többi elvetése"  # Button: discard pending requests, not the draft or active task
+queue.draft_busy: "A várólistán lévő kérés visszaállítása előtt küldje el vagy törölje az aktuális piszkozatot."
+queue.enqueued_paused: "Hozzáadva a leállított várólistához. Az indításhoz válassza a Többi elküldése lehetőséget."
+queue.resubmit: "Újra el kell küldeni"  # Prefix: fix evidence expired; recall and submit again
+queue.resume_blocked: "A várakozó kérések még nem küldhetők el. Oldja meg a kapcsolati problémát vagy fejezze be az aktív interakciót; állítsa vissza és küldje el újra a lejárt javítási kéréseket."
+queue.stopped: "Az automatikus küldés leállt. A függőben lévő felhasználói kérések megmaradtak."
+queue.capture_failed: "Nem sikerült megőrizni a hiba környezetét: %{error}"
+queue.auto: "Automatikus javítás"  # Label for a queued, automatically requested analysis of a failed shell command
+# Auto-fix diagnostic capture errors for the source terminal pane, shown through queue.capture_failed.
+# Capture collects shell context, working directory and output, not a screenshot. %{pane} is a pane ID.
+queue.snapshot_source_required: "Az automatikus javításhoz szükséges diagnosztikai adatok gyűjtéséhez kifejezetten meg kell adni a forráspanelt."
+queue.snapshot_source_unavailable: "Az automatikus javítás %{pane} forráspanelje nem érhető el."
+queue.snapshot_shell_unavailable: "Az automatikus javítás %{pane} forráspaneljének nincs shellkörnyezete."
+queue.snapshot_cwd_unavailable: "Az automatikus javítás %{pane} forráspaneljének nincs munkakönyvtára."
+queue.snapshot_output_unavailable: "Az automatikus javítás %{pane} forráspaneljének nincs olvasható kimenete."
+queue.snapshot_context_changed: "A(z) %{pane} forráspanelen lévő parancs megváltozott, mielőtt a hibához kapcsolódó diagnosztikai adatokat meg lehetett volna őrizni."
 
 # ── Connection state ────────────────────────────────────────────────────────
 # Preparing the AI agent connection, including preflight and reuse of a cached agent.
@@ -266,3 +309,5 @@ system.config_update_failed: "A(z) %{option} frissítése sikertelen: %{error}"
 system.yolo_disable_pending: "az AI-ügynök szolgáltatója nem erősítette meg, hogy a munkamenet az előírt, emelt jogosultság nélküli állapotban van"  # Shown after the localized failure prefix while prompts remain blocked until the AI agent provider confirms that its privileged session mode is off. Provider means an AI agent provider, not a network provider.
 system.provider_command_blocked_by_policy: "%{command}: Az automatikus jóváhagyást a szervezet szabályzata letiltotta."  # {Locked="%{command}"} Shown when AllowAutomaticApproval blocks a provider-advertised privileged command.
 system.model_unknown: "Ismeretlen modell: %{model} — írja be a /model parancsot az elérhető lista megtekintéséhez."  # {Locked="%{model}","/model"}
+
+setup.subtitle.wsl_agent_missing: "Nem találtuk a(z) \"%{agent}\" ügynököt a(z) %{distro} bejelentkezési környezetében. Ellenőrizze ennek a Linux-felhasználónak a telepítését, PATH változóját és rendszerhéjprofilját, majd próbálja újra."  # WSL login-shell detection; %{agent} is the agent display name, %{distro} is the Linux distribution name. {Locked="PATH"}

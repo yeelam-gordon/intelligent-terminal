@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <json/json.h>
 
 namespace TerminalApp::AgentSessionTelemetry
@@ -30,13 +31,12 @@ namespace TerminalApp::AgentSessionTelemetry
     inline const char* AgentId(std::string_view value) noexcept
     {
         return value.empty() ? "none" :
-                               Bucket<char>(value, { "copilot", "claude", "codex", "gemini", "opencode" }, "custom");
+                               Bucket<char>(value, { "copilot", "claude", "codex", "gemini", "opencode", "antigravity" }, "custom");
     }
 
     struct Start
     {
         std::string startId;
-        std::string sessionId;
         const char* kind;
         const char* agentId;
         const char* source;
@@ -46,7 +46,25 @@ namespace TerminalApp::AgentSessionTelemetry
         const char* automaticYolo;
         bool yoloPolicyBlocked;
         const char* yoloControlOwner;
+        std::string telemetrySessionId;
     };
+
+    inline std::string ParseTelemetrySessionId(const Json::Value& value)
+    {
+        if (!value.isString())
+        {
+            return {};
+        }
+        const auto candidate = value.asString();
+        bool valid = candidate.size() == 36;
+        for (size_t i = 0; valid && i < candidate.size(); ++i)
+        {
+            const auto c = candidate[i];
+            valid = (i == 8 || i == 13 || i == 18 || i == 23) ? c == '-' :
+                                                                ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'));
+        }
+        return valid ? candidate : std::string{};
+    }
 
     inline std::optional<Start> Parse(const Json::Value& value)
     {
@@ -54,7 +72,7 @@ namespace TerminalApp::AgentSessionTelemetry
         {
             return std::nullopt;
         }
-        for (const auto name : { "start_id", "session_id", "start_kind", "agent_id", "agent_source", "model_source" })
+        for (const auto name : { "start_id", "start_kind", "agent_id", "agent_source", "model_source" })
         {
             if (!value[name].isString() || value[name].asString().empty())
             {
@@ -75,7 +93,6 @@ namespace TerminalApp::AgentSessionTelemetry
         }
         return Start{
             value["start_id"].asString(),
-            value["session_id"].asString(),
             kind == "New" ? "New" : "Load",
             AgentId(value["agent_id"].asString()),
             Bucket<char>(value["agent_source"].asString(), { "host", "wsl" }, "unknown"),
@@ -85,6 +102,7 @@ namespace TerminalApp::AgentSessionTelemetry
             value["automatic_yolo"].isNull() ? "provider" : (value["automatic_yolo"].asBool() ? "enabled" : "disabled"),
             value["yolo_policy_blocked"].asBool(),
             Bucket<char>(value["yolo_control_owner"].asString(), { "automatic", "manual", "provider-restored" }, "unknown"),
+            ParseTelemetrySessionId(value["telemetry_session_id"]),
         };
     }
 }

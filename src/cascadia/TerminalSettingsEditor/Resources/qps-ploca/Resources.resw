@@ -1255,6 +1255,10 @@
     <value>Ĉћõоšė τћε αģėňţ ůšěð ƒòґ čσммąиď ρåłєтťē δеľєġâťìбπ ìŋ ţнïѕ рŗóƒιĺέ. Ţħĩŝ śëĺéċŧіőл ţâķ℮ŝ рґēčёδёпсз ονέґ тĥę ğľǿваℓ ďęľĕĝàŧέ ªğĕñť ŝĕŧŧίňğ. !!! !!! !!! !!! !!! !!! !!! !!! !!! !!! !!! !!! !!! !!!</value>
     <comment>Description for the per-profile command palette agent setting.</comment>
   </data>
+  <data name="Profile_AgentPaneBackend_GlobalFormat" xml:space="preserve">
+    <value>[!!_Ųŝè ġļσьàĺ ѕęтŧìпğ ({0}) !!! !!_!!]</value>
+    <comment>{Locked="{0}"} Option in the per-profile agent pane and command palette agent lists that follows the corresponding global agent setting. The current global agent display name replaces {0}.</comment>
+  </data>
   <data name="Profile_AgentPaneBackend_AgentFormat" xml:space="preserve">
     <value>{0} · {1}</value>
     <comment>{Locked="{0}","{1}"} Agent display name replaces {0}; Windows or a WSL distro name replaces {1}.</comment>
@@ -2826,12 +2830,15 @@
     <value>Тĥїś ťэхť ẃĭŀł вё îⁿŝέŗŧеď вēťщ℮ěπ τĥę ρªτħѕ óƒ мџĺţīрℓé ƒĭļèś đяǿρрεδ ιйţθ ţħê ţèřмĭлªŀ. !!! !!! !!! !!! !!! !!! !!! !!! !!!</value>
     <comment>A description for what the "drag drop delimiter" setting does.</comment>
   </data>
-<data name="AIAgents_DelegateAgent.Header" xml:space="preserve"><value>Agent CLI</value><comment>{Locked="CLI"} Header for the agent CLI selector in Settings &gt; Agents &gt; Command palette. Here "agent" means an AI intelligent agent (e.g. Copilot, Claude, Gemini), not a proxy or human agent. CLI means command-line interface.</comment></data><data name="AIAgents_AcpGroupHeader.Text" xml:space="preserve"><value>Agent pane</value><comment>Section header for the agent pane settings group.</comment></data><data name="AIAgents_AutoFix.Header" xml:space="preserve"><value>Auto-error detection</value><comment>Header for the toggle that enables automatic fix suggestions when commands fail.</comment></data><data name="AIAgents_YoloMode.Header" xml:space="preserve"><value>Automatic approval</value><comment>Header for the Settings toggle that enables automatic approval for the AI agent running in the agent pane.</comment></data>
+<data name="AIAgents_AcpErrorDetails.Header" xml:space="preserve">
+  <value>[!!_Ｅｒｒｏｒ ｄｅｔａｉｌｓ_!!]</value>
+  <comment>Header of a read-only, selectable text field showing safely filtered native startup diagnostics separately from the localized failure summary.</comment>
+</data>
+<data name="AIAgents_DelegateAgent.Header" xml:space="preserve"><value>Agent CLI</value><comment>{Locked="CLI"} Header for the agent CLI selector in Settings &gt; Agents &gt; Command palette. Here "agent" means an AI intelligent agent (e.g. Copilot, Claude, Gemini), not a proxy or human agent. CLI means command-line interface.</comment></data><data name="AIAgents_AcpGroupHeader.Text" xml:space="preserve"><value>Agent pane</value><comment>Section header for the agent pane settings group.</comment></data><data name="AIAgents_YoloMode.Header" xml:space="preserve"><value>Automatic approval</value><comment>Header for the Settings toggle that enables automatic approval for the AI agent running in the agent pane.</comment></data>
 <data name="AIAgents_YoloMode.HelpText" xml:space="preserve"><value>Your agent in the agent pane runs with full permissions provided by the agent CLI</value><comment>{Locked="CLI"} Description shown under the automatic approval toggle. Agent means an AI intelligent agent in the agent pane, not a proxy or human representative. Full permissions are provided by the agent CLI.</comment></data>
 <data name="AIAgents_AcpModel.Header" xml:space="preserve"><value>Model</value><comment>Header for the setting that specifies the model used by the agent pane agent.</comment></data><data name="AIAgents_DelegateAgent.HelpText" xml:space="preserve"><value>Create a new tab with your preferred agent CLI, optionally including a prompt and context from the active pane.
-Alt+Shift+/ enter a prompt; Alt+Shift+B launch without an initial prompt.</value><comment>{Locked="CLI","Alt+Shift+/","Alt+Shift+B"} Agent CLI help in Settings &gt; Agents. Keep exactly one line break between the description and the shortcut reference. The UI renders the hotkeys with the same keycap style as Settings &gt; Actions. Start the description after each shortcut with lowercase where the language uses case. Context comes from the active pane; launching without an initial prompt is still interactive. Separate each hotkey and its description with a space, not a colon.</comment></data><data name="AIAgents_AcpAgent.HelpText" xml:space="preserve"><value>Choose the agent used in the agent pane. Any compatible ACP agent will be detected.</value><comment>Supplementary description for the agent pane setting. {Locked="ACP"}</comment></data><data name="AIAgents_AcpAgent.Header" xml:space="preserve"><value>Agent</value><comment>Header for the setting that specifies which AI agent CLI powers the agent pane.</comment></data><data name="AIAgents_AcpModel.HelpText" xml:space="preserve"><value>Choose the model used by this agent.</value><comment>Supplementary description for the model setting.</comment></data><data name="AIAgents_PageSubtitle.Text" xml:space="preserve"><value>Configure how agents work across your terminal experience</value><comment>Subtitle shown beneath the page title on the AI Agents settings page.</comment></data>
-  <data name="AIAgents_PageSubtitlePrefix" xml:space="preserve">
-    <value>Configure how agents work across your terminal experience.</value>
+Alt+Shift+/ enter a prompt; Alt+Shift+B launch without an initial prompt.</value><comment>{Locked="CLI","Alt+Shift+/","Alt+Shift+B"} Agent CLI help in Settings &gt; Agents. Keep exactly one line break between the description and the shortcut reference. The UI renders the hotkeys with the same keycap style as Settings &gt; Actions. Start the description after each shortcut with lowercase where the language uses case. Context comes from the active pane; launching without an initial prompt is still interactive. Separate each hotkey and its description with a space, not a colon.</comment></data><data name="AIAgents_AcpAgent.HelpText" xml:space="preserve"><value>Choose the agent used in the agent pane. Any compatible ACP agent will be detected.</value><comment>Supplementary description for the agent pane setting. {Locked="ACP"}</comment></data><data name="AIAgents_AcpAgent.Header" xml:space="preserve"><value>Agent</value><comment>Header for the setting that specifies which AI agent CLI powers the agent pane.</comment></data><data name="AIAgents_AcpModel.HelpText" xml:space="preserve"><value>Choose the model used by this agent.</value><comment>Supplementary description for the model setting.</comment></data>  <data name="AIAgents_PageSubtitlePrefix" xml:space="preserve">
+    <value>[Çôñƒîğûŕë ĥôŵ áğëñţš ŵôŕķ áçŕôšš ýöûŕ ţëŕmîñáļ ëxþëŕîëñçë. !!! !!! !!!]</value>
     <comment>Subtitle shown beneath the page title on the AI Agents settings page. The hyperlink in AIAgents_PageSubtitlePrivacyLink follows this sentence inline; the trailing period belongs to this prefix.</comment>
   </data>
   <data name="AIAgents_PageSubtitlePrivacyLink" xml:space="preserve">
@@ -2853,7 +2860,7 @@ Alt+Shift+/ enter a prompt; Alt+Shift+B launch without an initial prompt.</value
   <data name="AIAgents_PanePosition_Left" xml:space="preserve">
     <value>Left</value>
     <comment>Value shown in the agent pane position dropdown (selects which side of the terminal the agent pane opens on). Translation should match the existing FreOverlay_PanePositionLeft string used in the first-run experience.</comment>
-  </data><data name="AIAgents_PanePosition.Header" xml:space="preserve"><value>Pane position</value><comment>Header for the setting that controls where the agent pane appears relative to the active pane.</comment></data><data name="AIAgents_AutoFix.HelpText" xml:space="preserve"><value>Detect command errors and suggest fixes automatically.</value><comment>Supplementary description for the auto-error-detection setting.</comment></data>  <data name="AIAgents_SessionManagement.Header" xml:space="preserve">
+  </data><data name="AIAgents_PanePosition.Header" xml:space="preserve"><value>Pane position</value><comment>Header for the setting that controls where the agent pane appears relative to the active pane.</comment></data>  <data name="AIAgents_SessionManagement.Header" xml:space="preserve">
     <value>Sessions</value>
     <comment>Title for the setting that controls agent session tracking.</comment>
   </data>
@@ -2991,5 +2998,130 @@ Alt+Shift+/ enter a prompt; Alt+Shift+B launch without an initial prompt.</value
   <data name="AIAgents_CustomAgentRemove.[using:Windows.UI.Xaml.Controls]ToolTipService.ToolTip" xml:space="preserve">
     <value>Remove</value>
     <comment>Tooltip for the X button that removes a custom agent from the agent list.</comment>
+  </data>
+  <data name="Profile_AgentModel.Header" xml:space="preserve">
+    <value>Ａｇｅｎｔ ｍｏｄｅｌ !!!</value>
+    <comment>Model identifier passed to the native interactive AI agent command-line application.</comment>
+  </data>
+  <data name="Profile_AgentModel.HelpText" xml:space="preserve">
+    <value>Ｅｎｔｅｒ ａ ｍｏｄｅｌ ｉｄｅｎｔｉｆｉｅｒ ｓｕｐｐｏｒｔｅｄ ｂｙ ｔｈｉｓ ａｇｅｎｔ. Ｌｅａｖｅ ｅｍｐｔｙ ｔｏ ｕｓｅ ｔｈｅ ａｇｅｎｔ'ｓ ｏｗｎ ｃｏｎｆｉｇｕｒａｔｉｏｎ. !!! !!! !!! !!! !!! !!! !!! !!!</value>
+    <comment>The model is a free-text CLI identifier, not a model discovered through ACP.</comment>
+  </data>
+  <data name="Profile_AgentArguments.Header" xml:space="preserve">
+    <value>Ａｄｄｉｔｉｏｎａｌ ａｇｅｎｔ ａｒｇｕｍｅｎｔｓ !!! !!!</value>
+    <comment>Additional startup arguments for the native AI agent command-line application.</comment>
+  </data>
+  <data name="Profile_AgentArguments.HelpText" xml:space="preserve">
+    <value>Ｕｓｅ Windows ｃｏｍｍａｎｄ-ｌｉｎｅ ｑｕｏｔｉｎｇ ｆｏｒ ｖａｌｕｅｓ ｃｏｎｔａｉｎｉｎｇ ｓｐａｃｅｓ. !!! !!! !!! !!!</value>
+    <comment>{Locked="Windows"}</comment>
+  </data>
+  <data name="Actions_SplitTypeProfile.Content" xml:space="preserve">
+    <value>Ｕｓｅ ｐｒｏｆｉｌｅ ｓｐｌｉｔ ｐｒｅｆｅｒｅｎｃｅ !!! !!!</value>
+    <comment>Split action mode that uses the current profile's configured split target, or duplicates the profile when no target is configured.</comment>
+  </data>
+  <data name="Globals_TabLayout.HelpText" xml:space="preserve">
+    <value>[Ŧôğğļë ƀëţŵëëñ ţĥë ñëŵ šîđëƀáŕ ôŕ çļáššîç ĥôŕîžôñţáļ ţáƀš vîëŵ !!! !!! !!!]</value>
+    <comment>A description for what the &quot;tab layout&quot; setting does. Presented near &quot;Globals_TabLayout.Header&quot;.</comment>
+  </data>
+  <data name="Globals_TabLayoutHorizontal.Content" xml:space="preserve">
+    <value>[Ĥôŕîžôñţáļ !!!]</value>
+    <comment>An option to choose from for the &quot;tab layout&quot; setting. When selected, tabs run across the top of the window.</comment>
+  </data>
+  <data name="Globals_TabLayoutVertical.Content" xml:space="preserve">
+    <value>[Šîđëƀáŕ !!!]</value>
+    <comment>An option to choose from for the &quot;tab layout&quot; setting. When selected, tabs run down the left side of the window in a resizable sidebar. Use the same translation as FreOverlay_TabModeSidebar in TerminalApp.</comment>
+  </data>
+  <data name="Globals_TabLayout.Header" xml:space="preserve">
+    <value>[Ŧáƀ Môđë !!!]</value>
+    <comment>Header for a control to choose whether tabs are laid out horizontally across the top of the window or vertically down the left side.</comment>
+  </data>
+  <data name="AIAgents_RenderAgentMarkdown.Header" xml:space="preserve">
+    <value>[!!_Markdown ｆｏｒｍａｔｔｉｎｇ_!!]</value>
+    <comment>{Locked="Markdown"} Title of the AI agent reply-formatting toggle, shared by Settings and first-run setup. Markdown is a markup format name.</comment>
+  </data>
+  <data name="AIAgents_RenderAgentMarkdown.HelpText" xml:space="preserve">
+    <value>[!!_Ｆｏｒｍａｔ ａｇｅｎｔ ｒｅｐｌｉｅｓ ａｆｔｅｒ ｓｔｒｅａｍｉｎｇ ｓｔｏｐｓ， ｉｎｃｌｕｄｉｎｇ ｒｅｐｌｉｅｓ ｉｎ ｓａｖｅｄ ｈｉｓｔｏｒｙ．_!!]</value>
+    <comment>Description of the reply-formatting toggle, shared by Settings and first-run setup. Only AI agent replies are formatted; live text stays literal. Stopped replies include completed, canceled, or failed responses. History means saved conversations, not shell command history.</comment>
+  </data>
+  <data name="AIAgents_AcpPreparing.Text" xml:space="preserve">
+    <value>[!!_Ｐｒｅｐａｒｉｎｇ ａｎｄ ｃｈｅｃｋｉｎｇ ｔｈｅ ACP ｃｏｎｎｅｃｔｉｏｎ．．．_!!]</value>
+    <comment>Progress shown while preparing required ACP dependencies and checking the connection. Does not sign in or send a model prompt. {Locked="ACP"}</comment>
+  </data>
+  <data name="AIAgents_AcpPreparationFailed.Text" xml:space="preserve">
+    <value>[!!_Ｔｈｅ ａｇｅｎｔ＇ｓ ACP ｓｅｒｖｅｒ ｃｏｕｌｄ ｎｏｔ ｂｅ ｉｎｓｔａｌｌｅｄ．_!!]</value>
+    <comment>Factual summary shown when the separate ACP server cannot be installed. Native error details appear below; do not add remediation or retry advice. {Locked="ACP"}</comment>
+  </data>
+  <data name="AIAgents_AcpStartupFailed.Text" xml:space="preserve">
+    <value>[!!_Ｔｈｅ ACP ｃｏｎｎｅｃｔｉｏｎ ｃｏｕｌｄ ｎｏｔ ｓｔａｒｔ．_!!]</value>
+    <comment>Factual summary shown when ACP startup fails. Native error details appear below; do not add remediation or retry advice. {Locked="ACP"}</comment>
+  </data>
+  <data name="AIAgents_AcpCleanupFailed.Text" xml:space="preserve">
+    <value>[!!_ACP ｐｒｏｃｅｓｓ ｃｌｅａｎｕｐ ｃｏｕｌｄ ｎｏｔ ｂｅ ｃｏｎｆｉｒｍｅｄ． Ａｕｔｏｍａｔｉｃ ｓｔａｒｔｕｐ ｈａｓ ｓｔｏｐｐｅｄ．_!!]</value>
+    <comment>Shown when the previous ACP process tree could not be confirmed stopped. Automatic startup must not continue. {Locked="ACP"}</comment>
+  </data>
+  <data name="AIAgents_RetryAcpPreparation.Content" xml:space="preserve">
+    <value>[!!_Ｔｒｙ ａｇａｉｎ_!!]</value>
+    <comment>Button in AI Agents Settings that explicitly retries ACP setup after a failure without changing the selected agent. {Locked="ACP"}</comment>
+  </data>
+  <data name="AgentProfilesIntroductionTitle.Text" xml:space="preserve">
+    <value>Ａｇｅｎｔ ｐｒｏｆｉｌｅｓ ａｄｄｅｄ ａｕｔｏｍａｔｉｃａｌｌｙ !!! !!!</value>
+    <comment>Title of a one-time guide next to Profiles in Settings. Profiles are terminal launch configurations, not user accounts.</comment>
+  </data>
+  <data name="AgentProfilesIntroductionDescription.Text" xml:space="preserve">
+    <value>Terminal ａｕｔｏｍａｔｉｃａｌｌｙ ａｄｄｓ ｙｏｕｒ ｉｎｓｔａｌｌｅｄ ａｇｅｎｔ ＣＬＩｓ ａｓ ｐｒｏｆｉｌｅｓ. Ｏｐｅｎ ｏｎｅ ｆｒｏｍ ｔｈｅ ｎｅｗ ｔａｂ ｍｅｎｕ ｔｏ ｇｅｔ ｓｔａｒｔｅｄ. !!! !!! !!! !!! !!!</value>
+    <comment>Explains automatically generated profiles for installed AI command-line tools. The new tab menu is the dropdown beside the new tab button. {Locked="Terminal"}</comment>
+  </data>
+  <data name="AIAgents_ComplianceInfo.Message" xml:space="preserve">
+    <value>Ｔｈｅ ｃｈｏｉｃｅ ｏｆ ａｇｅｎｔ ａｎｄ ｍｏｄｅｌ ｉｓ ｅｎｔｉｒｅｌｙ ｙｏｕｒｓ. Ｙｏｕ ａｒｅ ｒｅｓｐｏｎｓｉｂｌｅ ｆｏｒ ｖａｌｉｄａｔｉｎｇ ｔｈａｔ ｙｏｕｒ ｃｈｏｉｃｅ ｉｓ ａｐｐｒｏｐｒｉａｔｅ ｆｏｒ ｕｓｅ ｉｎ ｙｏｕｒ ｒｅｇｉｏｎ. !!! !!! !!! !!! !!!</value>
+    <comment>Persistent informational notice above the Agent pane settings, followed by a Learn more link. Agent means an AI software agent; model means the AI model it uses.</comment>
+  </data>
+  <data name="AIAgents_ComplianceLearnMore.Text" xml:space="preserve">
+    <value>Ｌｅａｒｎ ｍｏｒｅ. !!! !!! !!! !!! !!!</value>
+    <comment>Inline link that opens a modal explaining responsibility for agent and model choices.</comment>
+  </data>
+  <data name="AIAgents_ComplianceDialog.Title" xml:space="preserve">
+    <value>Ａｇｅｎｔ ａｎｄ ｍｏｄｅｌ ｃｈｏｉｃｅｓ !!! !!! !!! !!! !!!</value>
+    <comment>Title of the informational dialog about responsibility for choosing AI agents and models.</comment>
+  </data>
+  <data name="AIAgents_ComplianceDialog.CloseButtonText" xml:space="preserve">
+    <value>Ｃｌｏｓｅ !!! !!! !!! !!! !!!</value>
+  </data>
+  <data name="AIAgents_ComplianceHosting" xml:space="preserve">
+    <value>ＡＩ ａｇｅｎｔｓ ａｎｄ ｍｏｄｅｌｓ ｔｈａｔ ｙｏｕ ｈｏｓｔ ａｎｄ ｃｈｏｏｓｅ ｔｏ ｃｏｎｎｅｃｔ ｔｏ ｉｓ ｙｏｕｒ ｃｈｏｉｃｅ. Ｉｆ ｙｏｕ ｃｈｏｏｓｅ ａ ｔｈｉｒｄ ｐａｒｔｙ ａｇｅｎｔ ｏｒ ｍｏｄｅｌ, Microsoft ｍａｙ ｎｏｔ ｐｒｏｖｉｄｅ, ｈｏｓｔ, ｏｐｅｒａｔｅ, ｏｒ ｍｏｎｉｔｏｒ ｔｈｅｍ. Ｉｆ ｙｏｕ ｕｓｅ {0} ｔｏ ｉｎｔｅｒａｃｔ ｗｉｔｈ ａｎ ａｇｅｎｔ ｏｒ ｍｏｄｅｌ ｙｏｕ ｈｏｓｔ, ｙｏｕ ｄｏ ｓｏ ａｔ ｙｏｕｒ ｏｗｎ ｒｉｓｋ. !!! !!! !!! !!! !!!</value>
+    <comment>First dialog paragraph. {0} is the application product display name from its existing resource, such as Intelligent Terminal, not an agent or model name. Agent means AI software. {Locked=&quot;Microsoft&quot;}</comment>
+  </data>
+  <data name="AIAgents_ComplianceModels.Text" xml:space="preserve">
+    <value>Ｉｆ ｙｏｕ ｃｈｏｏｓｅ ａ ｔｈｉｒｄ-ｐａｒｔｙ ｍｏｄｅｌ, Microsoft ｄｏｅｓ ｎｏｔ ｆｉｌｔｅｒ, ｍｏｄｅｒａｔｅ, ｏｒ ｖａｌｉｄａｔｅ ｍｏｄｅｌ ｒｅｓｐｏｎｓｅｓ. Ｙｏｕ ａｒｅ ｒｅｓｐｏｎｓｉｂｌｅ ｆｏｒ ｉｍｐｌｅｍｅｎｔｉｎｇ ｙｏｕｒ ｏｗｎ ｃｏｎｔｅｎｔ ｐｒｏｖｅｎａｎｃｅ ｓｏｌｕｔｉｏｎｓ, ｒｅｓｐｏｎｓｉｂｌｅ ＡＩ ｍｉｔｉｇａｔｉｏｎｓ, ｓｕｃｈ ａｓ ｓｙｓｔｅｍ ｐｒｏｍｐｔｓ, ｃｏｎｔｅｎｔ ｆｉｌｔｅｒｓ ｏｒ ｏｔｈｅｒ ｓａｆｅｔｙ ｓｙｓｔｅｍｓ, ａｎｄ ｆｏｒ ｒｅｖｉｅｗｉｎｇ ｏｕｔｐｕｔ ｂｅｆｏｒｅ ｙｏｕ ｕｓｅ ｉｔ; ｏｒ ｄｅｔｅｒｍｉｎｉｎｇ ｔｈａｔ ｙｏｕｒ ｓｅｌｅｃｔｅｄ ｍｏｄｅｌ ｉｍｐｌｅｍｅｎｔｓ ｔｈｅｓｅ ｓｏｌｕｔｉｏｎｓ ｏｎ ｙｏｕｒ ｂｅｈａｌｆ. !!! !!! !!! !!! !!!</value>
+    <comment>Second dialog paragraph. Content provenance means tracking the origin of generated content; responsible AI mitigations are safety measures. {Locked=&quot;Microsoft&quot;}</comment>
+  </data>
+  <data name="AIAgents_ComplianceRegulations.Text" xml:space="preserve">
+    <value>Ｙｏｕ ａｒｅ ａｌｓｏ ｒｅｓｐｏｎｓｉｂｌｅ ｆｏｒ ｅｎｓｕｒｉｎｇ ｔｈａｔ ｙｏｕｒ ｕｓｅ ｃｏｍｐｌｉｅｓ ｗｉｔｈ ａｎｙ ａｐｐｌｉｃａｂｌｅ ＡＩ ｒｅｇｕｌａｔｉｏｎｓ, ｄａｔａ ｈａｎｄｌｉｎｇ ｒｅｑｕｉｒｅｍｅｎｔｓ ａｎｄ/ｏｒ ｄａｔａ ｒｅｓｉｄｅｎｃｙ ｃｏｍｍｉｔｍｅｎｔｓ. !!! !!! !!! !!! !!!</value>
+    <comment>Third dialog paragraph. Data residency commitments concern the geographic locations where data is stored or processed.</comment>
+  </data>
+  <data name="Profile_AgentIndicator.Text" xml:space="preserve">
+    <value>[!!_Ａｇｅｎｔ ｐｒｏｆｉｌｅ_!!]</value>
+    <comment>Indicator identifying a native interactive AI agent profile, including user-created copies. This does not indicate whether the profile can be deleted.</comment>
+  </data>
+  <data name="Profile_AgentResumeArguments.Header" xml:space="preserve">
+    <value>[!!_Ｒｅｓｕｍｅ ａｒｇｕｍｅｎｔｓ_!!]</value>
+    <comment>Profile setting: native agent CLI arguments used only when resuming an existing conversation.</comment>
+  </data>
+  <data name="Profile_AgentResumeArguments.HelpText" xml:space="preserve">
+    <value>[!!_Ａｄｄｅｄ ａｆｔｅｒ ｔｈｅ ｎｏｒｍａｌ ｓｔａｒｔｕｐ ａｒｇｕｍｅｎｔｓ ｏｎｌｙ ｗｈｅｎ ｒｅｓｕｍｉｎｇ ａ ｓｅｓｓｉｏｎ. Ｔｈｅ ｓｅｓｓｉｏｎ ＩＤ ｉｓ ａｐｐｅｎｄｅｄ ａｕｔｏｍａｔｉｃａｌｌｙ._!!]</value>
+    <comment>The user enters arguments, never a placeholder for the session identifier.</comment>
+  </data>
+  <data name="Settings_SessionHooksRestored" xml:space="preserve">
+    <value>[!!_Ţûŕńïńĝ öń “Sessions” ŕé-éńåƀļéð åĝéńţ ħööķš ƒöŕ {0}. Ýöû çåń šţïļļ ðïšåƀļé ţħéḿ ïń éåçħ CLI._!!]</value>
+    <comment>{0} is a list of CLI names.</comment>
+  </data>
+  <data name="Settings_SessionHooksNotRestored" xml:space="preserve">
+    <value>[!!_Çöûļðń'ţ çöńƒïŕḿ ţħåţ åĝéńţ ħööķš ŵéŕé ŕé-éńåƀļéð ƒöŕ {0}._!!]</value>
+    <comment>{0} is a list of CLI names.</comment>
+  </data>
+  <data name="Settings_SessionHooksRestoreUnverified" xml:space="preserve">
+    <value>[!!_Çöûļðń'ţ ṽéŕïƒý ŵħïçħ åĝéńţ ħööķš ŵéŕé ŕé-éńåƀļéð._!!]</value>
+  </data>
+  <data name="Settings_SessionHooksSaveBusy" xml:space="preserve">
+    <value>[!!_Šéţţïńĝš åŕé ƀéïńĝ ûþðåţéð. Ýöûŕ çħåńĝéš ħåṽéń'ţ ƀééń šåṽéð. Šéļéçţ “Śāνэ !” ţö ţŕý åĝåïń._!!]</value>
   </data>
 </root>

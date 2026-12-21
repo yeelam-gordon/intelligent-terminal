@@ -108,6 +108,13 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::Value;
 
+mod antigravity;
+mod codex_restore;
+mod gemini_restore;
+mod opencode;
+mod opencode_restore;
+pub(crate) mod restore_process;
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -145,7 +152,9 @@ const OPENCODE_MANIFEST_MANAGED_BY: &str = "Intelligent Terminal: wt-agent-hooks
 /// Schema version of the JSON returned by [`status`]. Bumped when the shape
 /// or the set of possible string-enum values changes.
 ///
-/// v4 (this version): added the per-CLI `installed_version` and
+/// v5: added Antigravity's native CLI plugin integration.
+///
+/// v4: added the per-CLI `installed_version` and
 /// `bundle_version` fields. Every other field answers "is something
 /// installed?"; neither answered "is it the build this wta ships?", which is
 /// the question a half-finished upgrade or a marketplace pointed at a stale
@@ -159,7 +168,7 @@ const OPENCODE_MANIFEST_MANAGED_BY: &str = "Intelligent Terminal: wt-agent-hooks
 /// v2: `bundle_source.kind` no longer includes `"embedded"` (the embedded
 /// `include_str!` fallback was removed in #20). Possible kinds are
 /// `env` / `exe-sibling` / `dev-tree` / `none`.
-const STATUS_SCHEMA_VERSION: u32 = 4;
+const STATUS_SCHEMA_VERSION: u32 = 5;
 
 /// Schema version of the JSON returned by [`uninstall`].
 ///
@@ -193,6 +202,7 @@ pub enum CliKind {
     Gemini,
     Codex,
     OpenCode,
+    Antigravity,
 }
 
 fn opencode_status(on_path: bool, bin_path: Option<String>, home: Option<&Path>) -> CliStatus {
@@ -215,10 +225,11 @@ fn opencode_status(on_path: bool, bin_path: Option<String>, home: Option<&Path>)
     let js = dir.join(OPENCODE_PLUGIN_JS);
     let managed_js = fs::read_to_string(&js)
         .map(|text| text.contains(OPENCODE_MANAGED_MARKER))
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || opencode::managed_entry(home);
     let managed_support = opencode_manifest_is_managed(&support_dir.join(OPENCODE_MANIFEST));
     let managed = managed_js || managed_support;
-    let complete = managed_js && managed_support;
+    let complete = opencode::complete(home);
     out.marketplace_registered = managed;
     out.marketplace_path = managed.then(|| dir.to_string_lossy().into_owned());
     out.marketplace_path_valid = complete;
@@ -247,6 +258,7 @@ impl CliKind {
         CliKind::Gemini,
         CliKind::Codex,
         CliKind::OpenCode,
+        CliKind::Antigravity,
     ];
 
     pub fn name(self) -> &'static str {
@@ -256,6 +268,7 @@ impl CliKind {
             Self::Gemini => "gemini",
             Self::Codex => "codex",
             Self::OpenCode => "opencode",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -266,6 +279,7 @@ impl CliKind {
             "gemini" => Some(Self::Gemini),
             "codex" => Some(Self::Codex),
             "opencode" => Some(Self::OpenCode),
+            "antigravity" => Some(Self::Antigravity),
             _ => None,
         }
     }
@@ -279,7 +293,12 @@ impl CliKind {
             Self::Gemini => "gemini-extension",
             Self::Codex => "codex",
             Self::OpenCode => "opencode",
+            Self::Antigravity => "antigravity",
         }
+    }
+
+    fn executable(self) -> &'static str {
+        crate::agent_registry::lookup_profile_by_id(self.name()).cli_executable
     }
 }
 
@@ -331,6 +350,8 @@ impl CliScope {
 /// "is the CLI running the hooks this wta ships?". They are deliberately
 /// separate from the boolean flags: a CLI can be fully, validly installed and
 /// still be a release behind, which every other field reports as healthy.
+/// Keep this shape provider-neutral; use shared flags and detection reasons
+/// for provider-specific installation checks.
 #[derive(Debug, Clone, Serialize)]
 pub struct CliStatus {
     pub name: &'static str,
@@ -354,6 +375,7 @@ pub struct CliStatus {
     /// "none"`) or its manifest carries no parseable version.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bundle_version: Option<String>,
+    /// Open-ended diagnostic reason; adding a reason does not change the schema.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detection_fallback: Option<&'static str>,
 }
@@ -468,8 +490,7 @@ pub struct CliInstallResult {
     pub name: &'static str,
     /// `"installed"` | `"skipped"` | `"failed"`.
     pub outcome: &'static str,
-    /// Present only for `failed`, and only when we have a specific reason
-    /// beyond "hooks aren't registered afterwards".
+    /// Present when a failure or skip has a specific explanation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -815,13 +836,21 @@ pub fn build_reconciliation_plan(
     scope: CliScope,
     status: &StatusReport,
 ) -> Vec<(CliKind, InstallAction)> {
+    build_reconciliation_plan_for_home(scope, status, home_dir().as_deref())
+}
+
+fn build_reconciliation_plan_for_home(
+    scope: CliScope,
+    status: &StatusReport,
+    home: Option<&Path>,
+) -> Vec<(CliKind, InstallAction)> {
     CliKind::ALL
         .iter()
         .copied()
         .filter(|kind| scope.includes(*kind))
         .filter_map(|kind| {
             let entry = status.clis.iter().find(|entry| entry.name == kind.name())?;
-            if !entry.binary_on_path {
+            if !entry.binary_on_path || home.is_some_and(|home| preserve_hook_config(kind, home)) {
                 return None;
             }
             let expected_dir = expected_registration_dir_for(kind);
@@ -836,6 +865,376 @@ pub fn build_reconciliation_plan(
                 InstallAction::Skip => None,
                 other => Some((kind, other)),
             }
+        })
+        .collect()
+}
+
+fn preserve_hook_config(cli: CliKind, home: &Path) -> bool {
+    let plugin_id = format!("{PLUGIN_NAME}@{MARKETPLACE_NAME}");
+    let disabled_in_settings = |config: &Value| {
+        config
+            .get("enabledPlugins")
+            .and_then(|plugins| plugins.get(&plugin_id))
+            .is_some_and(|enabled| enabled.as_bool() != Some(true))
+    };
+    match cli {
+        CliKind::Claude => {
+            let default = home.join(".claude");
+            let configured = std::env::var_os("CLAUDE_CONFIG_DIR")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from);
+            protect_hook_setting(&default.join("settings.json"), disabled_in_settings)
+                || configured
+                    .filter(|root| *root != default)
+                    .is_some_and(|root| {
+                        protect_hook_setting(&root.join("settings.json"), disabled_in_settings)
+                    })
+        }
+        CliKind::Copilot => {
+            let disabled_in_config = |config: &Value| {
+                config
+                    .get("installedPlugins")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|plugin| {
+                        plugin.get("name").and_then(Value::as_str) == Some(PLUGIN_NAME)
+                            && plugin.get("marketplace").and_then(Value::as_str)
+                                == Some(MARKETPLACE_NAME)
+                    })
+                    .filter_map(|plugin| plugin.get("enabled"))
+                    .any(|enabled| enabled.as_bool() != Some(true))
+            };
+            let disabled_at = |root: &Path| {
+                let mut enabled_marketplace = None;
+                protect_hook_setting(&root.join("settings.json"), |settings| {
+                    if settings
+                        .get("enabledPlugins")
+                        .and_then(|plugins| plugins.get(&plugin_id))
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                    {
+                        enabled_marketplace = Some(copilot_marketplace_from_settings(settings));
+                    }
+                    disabled_in_settings(settings)
+                }) || protect_hook_setting(&root.join("config.json"), |config| {
+                    disabled_in_config(config)
+                        && enabled_marketplace
+                            .and_then(copilot_live_registration)
+                            .is_none()
+                })
+            };
+            let default = home.join(".copilot");
+            disabled_at(&default)
+                || std::env::var_os("COPILOT_HOME")
+                    .filter(|path| !path.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|root| *root != default)
+                    .is_some_and(|root| disabled_at(&root))
+        }
+        CliKind::Antigravity => {
+            let path = home.join(".gemini").join("config").join("config.json");
+            protect_hook_setting(&path, |config| {
+                config
+                    .get("plugins")
+                    .and_then(|plugins| plugins.get(PLUGIN_NAME))
+                    .and_then(|plugin| plugin.get("enabled"))
+                    .is_some_and(|enabled| enabled.as_bool() != Some(true))
+            })
+        }
+        CliKind::Gemini => {
+            let configured = gemini_restore::config_home(home);
+            gemini_restore::protects(home)
+                || (configured != home && gemini_restore::protects(&configured))
+        }
+        CliKind::Codex => {
+            let default = home.join(".codex").join("config.toml");
+            let configured = codex_restore::config_path(home);
+            let protects =
+                |path| !matches!(codex_restore::user_enabled(path), Ok(None | Some(true)));
+            protects(&default) || (configured != default && protects(&configured))
+        }
+        CliKind::OpenCode => opencode_restore::protects(home),
+    }
+}
+
+fn protect_hook_setting(path: &Path, is_disabled: impl FnOnce(&Value) -> bool) -> bool {
+    match read_hook_config(path) {
+        Ok(Some(config)) => is_disabled(&config),
+        Ok(None) => false,
+        Err(()) => {
+            tracing::warn!(target: "agent_hooks", "skipping repair: cannot read hook enablement configuration");
+            true
+        }
+    }
+}
+
+fn read_hook_config(path: &Path) -> Result<Option<Value>, ()> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let config: Value = serde_json::from_str(&strip_jsonc_line_comments(&text)).map_err(|_| ())?;
+    if !config.is_object() {
+        return Err(());
+    }
+    Ok(Some(config))
+}
+
+pub(crate) fn protected_hook_configs(scope: CliScope) -> Vec<&'static str> {
+    let Some(home) = home_dir() else {
+        return Vec::new();
+    };
+    CliKind::ALL
+        .iter()
+        .copied()
+        .filter(|kind| scope.includes(*kind) && preserve_hook_config(*kind, &home))
+        .map(CliKind::name)
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum HookRestoreOutcome {
+    Unchanged,
+    ReEnabled,
+    Blocked,
+    Failed,
+    Unverified,
+}
+
+fn restore_claude_user_hook(
+    config_dir: &Path,
+    run: impl FnMut(&[&str]) -> Option<String>,
+) -> HookRestoreOutcome {
+    let plugin_id = format!("{PLUGIN_NAME}@{MARKETPLACE_NAME}");
+    let user_install_enabled = |stdout: &str| {
+        let rows: Vec<Value> = serde_json::from_str(stdout).map_err(|_| ())?;
+        let mut user_rows = rows.iter().filter(|row| {
+            row.get("id").and_then(Value::as_str) == Some(plugin_id.as_str())
+                && row.get("scope").and_then(Value::as_str) == Some("user")
+        });
+        let enabled = user_rows
+            .next()
+            .map(|row| row.get("enabled").and_then(Value::as_bool).ok_or(()))
+            .transpose()?;
+        if user_rows.next().is_some() {
+            return Err(());
+        }
+        Ok(enabled)
+    };
+    restore_user_hook(
+        config_dir,
+        &plugin_id,
+        &["plugin", "enable", &plugin_id, "--scope", "user"],
+        user_install_enabled,
+        run,
+    )
+}
+
+fn restore_copilot_user_hook(
+    config_dir: &Path,
+    mut run: impl FnMut(&[&str]) -> Option<String>,
+) -> HookRestoreOutcome {
+    let plugin_id = format!("{PLUGIN_NAME}@{MARKETPLACE_NAME}");
+    let copied_disabled = read_hook_config(&config_dir.join("config.json"))
+        .ok()
+        .flatten()
+        .is_some_and(|config| {
+            config
+                .get("installedPlugins")
+                .and_then(Value::as_array)
+                .is_some_and(|entries| {
+                    entries.iter().any(|entry| {
+                        entry.get("name").and_then(Value::as_str) == Some(PLUGIN_NAME)
+                            && entry.get("marketplace").and_then(Value::as_str)
+                                == Some(MARKETPLACE_NAME)
+                            && entry.get("enabled").and_then(Value::as_bool) == Some(false)
+                    })
+                })
+        });
+    let user_install_enabled = |stdout: &str| {
+        let rows: Vec<Value> = serde_json::from_str(stdout).map_err(|_| ())?;
+        let mut matches = rows.iter().filter(|row| {
+            row.get("name").and_then(Value::as_str) == Some(PLUGIN_NAME)
+                && row.get("marketplace").and_then(Value::as_str) == Some(MARKETPLACE_NAME)
+        });
+        let row = matches.next();
+        if matches.next().is_some() {
+            return Err(());
+        }
+        // Only the live marketplace install is paired with the user settings switch.
+        row.filter(|row| row.get("source").and_then(Value::as_str) == Some("live"))
+            .map(|row| row.get("enabled").and_then(Value::as_bool).ok_or(()))
+            .transpose()
+    };
+    let outcome = restore_user_hook(
+        config_dir,
+        &plugin_id,
+        &["plugin", "enable", &plugin_id],
+        user_install_enabled,
+        &mut run,
+    );
+    if outcome == HookRestoreOutcome::Unchanged && copied_disabled {
+        let live_enabled = read_hook_config(&config_dir.join("settings.json"))
+            .ok()
+            .flatten()
+            .is_some_and(|settings| {
+                settings
+                    .get("enabledPlugins")
+                    .and_then(|enabled| enabled.get(&plugin_id))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            });
+        if !live_enabled
+            || !run(&["plugin", "list", "--json"])
+                .is_some_and(|output| user_install_enabled(&output) == Ok(Some(true)))
+        {
+            return HookRestoreOutcome::Blocked;
+        }
+    }
+    outcome
+}
+
+fn restore_user_hook(
+    config_dir: &Path,
+    plugin_id: &str,
+    enable_args: &[&str],
+    user_install_enabled: impl Fn(&str) -> Result<Option<bool>, ()>,
+    mut run: impl FnMut(&[&str]) -> Option<String>,
+) -> HookRestoreOutcome {
+    use HookRestoreOutcome::*;
+
+    let settings = config_dir.join("settings.json");
+    let setting = || {
+        read_hook_config(&settings)?
+            .as_ref()
+            .and_then(|config| config.get("enabledPlugins"))
+            .and_then(|plugins| plugins.get(plugin_id))
+            .map(|enabled| enabled.as_bool().ok_or(()))
+            .transpose()
+    };
+    let list_args = ["plugin", "list", "--json"];
+
+    match setting() {
+        Ok(Some(false)) => {}
+        Ok(_) => return Unchanged,
+        Err(()) => return Unverified,
+    }
+    let Some(listing) = run(&list_args) else {
+        return Unverified;
+    };
+    match user_install_enabled(&listing) {
+        Ok(Some(false)) => {}
+        Ok(_) => return Blocked,
+        Err(()) => return Unverified,
+    }
+    // The configuration may have changed while the provider was listing plugins.
+    match setting() {
+        Ok(Some(false)) => {}
+        Ok(_) => return Unchanged,
+        Err(()) => return Unverified,
+    }
+    if run(enable_args).is_none() {
+        return Failed;
+    }
+    let now_enabled = run(&list_args).and_then(|after| user_install_enabled(&after).ok().flatten());
+    if now_enabled == Some(true) && setting() == Ok(Some(true)) {
+        ReEnabled
+    } else {
+        Unverified
+    }
+}
+
+pub(crate) fn restore_session_hooks(
+    allow_claude: bool,
+    allow_copilot: bool,
+    allow_antigravity: bool,
+    allow_gemini: bool,
+    allow_codex: bool,
+    allow_opencode: bool,
+    settings: &Path,
+    active: impl Fn() -> bool,
+) -> Vec<(&'static str, HookRestoreOutcome)> {
+    use HookRestoreOutcome::*;
+
+    use std::{
+        cell::Cell,
+        time::{Duration, Instant},
+    };
+    let deadline = Instant::now() + Duration::from_secs(100);
+    let invalidated = Cell::new(false);
+    let active = || {
+        if !active() || !restore_process::sessions_enabled(settings) {
+            invalidated.set(true);
+        }
+        !invalidated.get() && Instant::now() < deadline
+    };
+    if !active() {
+        return Vec::new();
+    }
+    let Some(home) = home_dir() else {
+        return [
+            (CliKind::Claude, allow_claude),
+            (CliKind::Copilot, allow_copilot),
+            (CliKind::Antigravity, allow_antigravity),
+            (CliKind::Gemini, allow_gemini),
+            (CliKind::Codex, allow_codex),
+            (CliKind::OpenCode, allow_opencode),
+        ]
+        .into_iter()
+        .filter_map(|(kind, allowed)| allowed.then_some((kind.name(), Unverified)))
+        .collect();
+    };
+    let guard = wait_for_hook_mutex(HOOK_MUTATION_MUTEX, Duration::from_secs(6), &active);
+    CliKind::ALL
+        .iter()
+        .copied()
+        .take_while(|_| active())
+        .filter(|kind| preserve_hook_config(*kind, &home))
+        .filter(|kind| cli_binary_on_path(*kind))
+        .map(|kind| {
+            let provider = restore_process::Provider {
+                kind,
+                settings,
+                requested: &active,
+                deadline: deadline.min(
+                    Instant::now()
+                        + Duration::from_secs(if kind == CliKind::Gemini { 32 } else { 18 }),
+                ),
+            };
+            let run = |args: &[&str]| provider.run(args, &[], None).map(|result| result.stdout);
+            let outcome = match kind {
+                CliKind::Claude if allow_claude && guard.is_ok() => {
+                    let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+                        .filter(|path| !path.is_empty())
+                        .map_or_else(|| home.join(".claude"), PathBuf::from);
+                    restore_claude_user_hook(&config_dir, run)
+                }
+                CliKind::Copilot if allow_copilot && guard.is_ok() => {
+                    let config_dir = std::env::var_os("COPILOT_HOME")
+                        .filter(|path| !path.is_empty())
+                        .map_or_else(|| home.join(".copilot"), PathBuf::from);
+                    restore_copilot_user_hook(&config_dir, run)
+                }
+                CliKind::Antigravity if allow_antigravity && guard.is_ok() => {
+                    antigravity::restore(&home, &provider)
+                }
+                CliKind::Gemini if allow_gemini && guard.is_ok() => {
+                    gemini_restore::restore(&gemini_restore::config_home(&home), &provider)
+                }
+                CliKind::Codex if allow_codex && guard.is_ok() => {
+                    codex_restore::restore(&codex_restore::config_path(&home), &provider)
+                }
+                CliKind::Claude if allow_claude => Unverified,
+                CliKind::Copilot if allow_copilot => Unverified,
+                CliKind::Antigravity if allow_antigravity => Unverified,
+                CliKind::Gemini if allow_gemini => Unverified,
+                CliKind::Codex if allow_codex => Unverified,
+                _ => Blocked,
+            };
+            (kind.name(), outcome)
         })
         .collect()
 }
@@ -878,17 +1277,27 @@ fn apply_install_plan_locked(
     plan: &[(CliKind, InstallAction)],
     home: &Path,
 ) -> Vec<InstallFailure> {
+    apply_install_plan_locked_with(plan, home, |cli, action| match action {
+        InstallAction::Skip => None,
+        InstallAction::Install => match install_one(cli, home) {
+            InstallOutcome::Failed(reason) => Some(reason),
+            InstallOutcome::Installed | InstallOutcome::Skipped => None,
+        },
+        InstallAction::Upgrade => upgrade_one_cli(cli, home, read_bundled_version(cli)).err(),
+    })
+}
+
+fn apply_install_plan_locked_with(
+    plan: &[(CliKind, InstallAction)],
+    home: &Path,
+    mut apply: impl FnMut(CliKind, InstallAction) -> Option<String>,
+) -> Vec<InstallFailure> {
     let mut failures = Vec::new();
     for (cli, action) in plan.iter().copied() {
-        let failure = match action {
-            InstallAction::Skip => None,
-            InstallAction::Install => match install_one(cli, home) {
-                InstallOutcome::Failed(reason) => Some(reason),
-                InstallOutcome::Installed | InstallOutcome::Skipped => None,
-            },
-            InstallAction::Upgrade => upgrade_one_cli(cli, home, read_bundled_version(cli)).err(),
-        };
-        if let Some(reason) = failure {
+        if matches!(action, InstallAction::Skip) || preserve_hook_config(cli, home) {
+            continue;
+        }
+        if let Some(reason) = apply(cli, action) {
             failures.push(InstallFailure {
                 cli: cli.name(),
                 reason,
@@ -909,28 +1318,42 @@ impl Drop for HookMutationMutex {
     }
 }
 
+const HOOK_MUTATION_MUTEX: &str = "Local\\Microsoft.WindowsTerminal.Wta.HookMutation";
+
 fn acquire_hook_mutation_mutex() -> Result<HookMutationMutex, String> {
+    wait_for_hook_mutex(
+        HOOK_MUTATION_MUTEX,
+        std::time::Duration::from_secs(60),
+        &|| true,
+    )
+}
+
+fn wait_for_hook_mutex(
+    name: &str,
+    timeout: std::time::Duration,
+    active: &impl Fn() -> bool,
+) -> Result<HookMutationMutex, String> {
     use windows_sys::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
 
-    const HOOK_MUTATION_TIMEOUT_MS: u32 = 60_000;
-    let name: Vec<u16> = "Local\\Microsoft.WindowsTerminal.Wta.HookMutation\0"
-        .encode_utf16()
-        .collect();
+    let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     if handle.is_null() {
         return Err("failed to create the agent hook mutation lock".to_string());
     }
 
-    let wait = unsafe { WaitForSingleObject(handle, HOOK_MUTATION_TIMEOUT_MS) };
-    if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
-        Ok(HookMutationMutex(handle))
-    } else {
-        unsafe {
-            windows_sys::Win32::Foundation::CloseHandle(handle);
+    let deadline = std::time::Instant::now() + timeout;
+    while active() && std::time::Instant::now() < deadline {
+        let wait = unsafe { WaitForSingleObject(handle, 25) };
+        if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+            return Ok(HookMutationMutex(handle));
         }
-        Err("timed out waiting for another agent hook update".to_string())
+        if wait != windows_sys::Win32::Foundation::WAIT_TIMEOUT {
+            break;
+        }
     }
+    unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+    Err("could not acquire the agent hook update lock".to_string())
 }
 
 /// Ensure every installed CLI in `scope` has a complete, current hook bridge.
@@ -999,20 +1422,8 @@ fn install_one(cli: CliKind, home: &Path) -> InstallOutcome {
         CliKind::Gemini => install_for_gemini(home),
         CliKind::Codex => install_for_codex(home),
         CliKind::OpenCode => install_for_opencode(home),
+        CliKind::Antigravity => antigravity::install(home),
     }
-}
-
-/// Run every per-CLI install flow against a specific home directory.
-///
-/// Test-only: it exists so tests can drive the installers against an isolated
-/// tempdir without mutating `USERPROFILE`/`HOME` for the whole process.
-#[cfg(test)]
-fn ensure_installed_in(home: &Path) {
-    install_for_claude(home);
-    install_for_copilot(home);
-    install_for_gemini(home);
-    install_for_codex(home);
-    install_for_opencode(home);
 }
 
 // ---------------------------------------------------------------------------
@@ -1045,7 +1456,7 @@ fn ensure_installed_in(home: &Path) {
 /// (`locate_binary` below), so detection stays consistent across status and
 /// reconciliation.
 fn cli_binary_on_path(cli: CliKind) -> bool {
-    which::which(cli.name()).is_ok()
+    which::which(cli.executable()).is_ok()
 }
 
 /// Install hooks for Claude Code by spawning `claude plugin install`.
@@ -1530,111 +1941,13 @@ fn opencode_support_dir(home: &Path) -> PathBuf {
     opencode_plugins_dir(home).join(OPENCODE_SUPPORT_DIR)
 }
 
+#[cfg(test)]
 fn copy_opencode_bundle(source: &Path, home: &Path) -> std::io::Result<()> {
-    let destination = opencode_plugins_dir(home);
-    let support_dir = opencode_support_dir(home);
-    let installed_js = destination.join(OPENCODE_PLUGIN_JS);
-    let installed_js_metadata = match fs::symlink_metadata(&installed_js) {
-        Ok(metadata) => Some(metadata),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
-    };
-    let installed_js_existed = installed_js_metadata.is_some();
-    let support_dir_existed = support_dir.exists();
-    let installed_js_managed = if let Some(metadata) = installed_js_metadata {
-        if !metadata.file_type().is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                format!(
-                    "{} exists but is not a regular managed file",
-                    installed_js.display()
-                ),
-            ));
-        }
-        let text = fs::read_to_string(&installed_js)?;
-        if !text.contains(OPENCODE_MANAGED_MARKER) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                format!(
-                    "{} exists but is not managed by Intelligent Terminal",
-                    installed_js.display()
-                ),
-            ));
-        }
-        true
-    } else {
-        false
-    };
-    if support_dir.exists() {
-        let managed_support = opencode_manifest_is_managed(&support_dir.join(OPENCODE_MANIFEST))
-            || installed_js_managed;
-        if !managed_support {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                format!(
-                    "{} exists but is not managed by Intelligent Terminal",
-                    support_dir.display()
-                ),
-            ));
-        }
-    }
-
-    let copy_result = (|| {
-        fs::create_dir_all(&destination)?;
-        fs::create_dir_all(&support_dir)?;
-        fs::copy(source.join(OPENCODE_PLUGIN_JS), &installed_js)?;
-        let legacy_bridge = support_dir.join(OPENCODE_LEGACY_BRIDGE_PS1);
-        if legacy_bridge.exists() {
-            fs::remove_file(legacy_bridge)?;
-        }
-        // Commit the new version last. If the runtime file fails to copy,
-        // the old manifest keeps the upgrade eligible for retry.
-        fs::copy(
-            source.join(OPENCODE_MANIFEST),
-            support_dir.join(OPENCODE_MANIFEST),
-        )?;
-        Ok(())
-    })();
-
-    if copy_result.is_err() {
-        if !installed_js_existed {
-            let _ = fs::remove_file(&installed_js);
-        }
-        if !support_dir_existed {
-            let _ = fs::remove_file(support_dir.join(OPENCODE_MANIFEST));
-            let _ = fs::remove_dir(&support_dir);
-        }
-    }
-    copy_result
+    opencode::copy_bundle(source, home, opencode::ApiVariant::V1)
 }
 
 fn install_for_opencode(home: &Path) -> InstallOutcome {
-    if !cli_binary_on_path(CliKind::OpenCode) {
-        tracing::debug!(
-            target: "agent_hooks",
-            "opencode not on PATH; skipping hook install (CLI not installed)",
-        );
-        return InstallOutcome::Skipped;
-    }
-    let Some(bundle_dir) = bundle::resolve_cli_dir(CliKind::OpenCode) else {
-        tracing::warn!(
-            target: "agent_hooks",
-            "no wt-agent-hooks/opencode bundle found; skipping OpenCode plugin install",
-        );
-        return InstallOutcome::Skipped;
-    };
-    match copy_opencode_bundle(&bundle_dir, home) {
-        Ok(()) => InstallOutcome::Installed,
-        Err(e) => {
-            tracing::warn!(
-                target: "agent_hooks",
-                err = %e,
-                source = %bundle_dir.display(),
-                "OpenCode plugin install failed",
-            );
-            InstallOutcome::Failed(format!("OpenCode plugin file copy failed: {e}"))
-        }
-    }
+    opencode::install(home)
 }
 
 // ---------------------------------------------------------------------------
@@ -1687,7 +2000,11 @@ fn status_for(cli: CliKind, home: Option<&Path>) -> CliStatus {
         CliKind::Gemini => gemini_status(on_path, bin_path, home),
         CliKind::Codex => codex_status(on_path, bin_path, home),
         CliKind::OpenCode => opencode_status(on_path, bin_path, home),
+        CliKind::Antigravity => antigravity::status(on_path, bin_path, home),
     };
+    if cli == CliKind::OpenCode {
+        opencode::apply_compatibility(&mut out, home);
+    }
     // Read unconditionally: the bundle version is the only half of the
     // comparison that still means something when nothing is installed
     // ("`hooks install` would give you 0.1.5").
@@ -1718,6 +2035,7 @@ fn installed_version_from_disk(cli: CliKind, home: Option<&Path>) -> Option<Vers
         CliKind::Copilot => read_installed_copilot_any(home).ok().flatten()?.version,
         CliKind::Gemini => read_installed_gemini(home).ok().flatten()?.version,
         CliKind::OpenCode => read_installed_opencode(home).ok().flatten()?.version,
+        CliKind::Antigravity => antigravity::installed(home).ok().flatten()?.version,
         // Claude and Codex both unpack into `<cache>/<plugin>/<version>/`.
         CliKind::Claude => newest_live_cached_version(&claude_plugin_cache_dir(home)),
         CliKind::Codex => newest_live_cached_version(&codex_plugin_cache_dir(home)),
@@ -1738,20 +2056,24 @@ fn installed_version_from_disk(cli: CliKind, home: Option<&Path>) -> Option<Vers
 /// `None` when the registration doesn't resolve to a readable manifest, so a
 /// pruned directory falls through to the copied record rather than masking it.
 fn read_live_copilot(home: &Path) -> Option<InstalledInfo> {
-    let info = copilot_marketplace_info(home);
-    if !info.valid {
-        return None;
-    }
-    let dir = info.path?;
-    let version = read_version_field(&Path::new(&dir).join(PLUGIN_NAME).join("plugin.json"))?;
+    let (dir, version) = copilot_live_registration(copilot_marketplace_info(home))?;
     Some(InstalledInfo {
         version: Some(version),
         enabled: copilot_plugin_enabled(home),
         loads_live: true,
-        registered_source: Some(PathBuf::from(&dir)),
+        registered_source: Some(dir),
         gemini_source: None,
         gemini_type: None,
     })
+}
+
+fn copilot_live_registration(info: MarketplaceInfo) -> Option<(PathBuf, Version)> {
+    if !info.valid {
+        return None;
+    }
+    let dir = PathBuf::from(info.path?);
+    let version = read_version_field(&dir.join(PLUGIN_NAME).join("plugin.json"))?;
+    Some((dir, version))
 }
 
 /// Whether `~/.copilot/settings.json` has our plugin switched on.
@@ -1817,7 +2139,11 @@ fn codex_plugin_cache_dir(home: &Path) -> PathBuf {
 }
 
 fn locate_binary(cli: CliKind) -> (bool, Option<String>) {
-    match which::which(cli.name()) {
+    if cli == CliKind::OpenCode {
+        let path = crate::agent_check::find_exe("opencode");
+        return (path.is_some(), path);
+    }
+    match which::which(cli.executable()) {
         Ok(p) => (true, Some(p.display().to_string())),
         Err(_) => (false, None),
     }
@@ -2212,6 +2538,13 @@ fn populate_marketplace_path(out: &mut CliStatus, cli: CliKind, home: Option<&Pa
         CliKind::Gemini => gemini_marketplace_info(home),
         CliKind::Codex => codex_marketplace_info(home),
         CliKind::OpenCode => opencode_marketplace_info(home),
+        CliKind::Antigravity => {
+            let status = antigravity::status(false, None, Some(home));
+            MarketplaceInfo {
+                path: status.marketplace_path,
+                valid: status.marketplace_path_valid,
+            }
+        }
     };
     out.marketplace_path = info.path;
     out.marketplace_path_valid = info.valid;
@@ -2229,7 +2562,11 @@ fn copilot_marketplace_info(home: &Path) -> MarketplaceInfo {
     let Ok(v) = serde_json::from_str::<Value>(&stripped) else {
         return MarketplaceInfo::default();
     };
-    let entry = v
+    copilot_marketplace_from_settings(&v)
+}
+
+fn copilot_marketplace_from_settings(settings: &Value) -> MarketplaceInfo {
+    let entry = settings
         .get("extraKnownMarketplaces")
         .and_then(|x| x.as_object())
         .and_then(|m| m.get(MARKETPLACE_NAME));
@@ -2697,6 +3034,7 @@ fn uninstall_for(cli: CliKind, home: Option<&Path>) -> CliUninstallResult {
         CliKind::Gemini => gemini_uninstall(home),
         CliKind::Codex => uninstall_for_codex(home),
         CliKind::OpenCode => opencode_uninstall(home),
+        CliKind::Antigravity => antigravity::uninstall(home),
     }
 }
 
@@ -2946,8 +3284,9 @@ fn opencode_uninstall(home: Option<&Path>) -> CliUninstallResult {
     }
     let managed_js = fs::read_to_string(&js)
         .map(|text| text.contains(OPENCODE_MANAGED_MARKER))
-        .unwrap_or(false);
-    let managed_support = opencode_manifest_is_managed(&support_dir.join(OPENCODE_MANIFEST));
+        .unwrap_or(false)
+        || opencode::managed_entry(home);
+    let managed_support = opencode::managed_support(home);
     if (js.exists() && !managed_js) || (support_dir.exists() && !managed_support && !managed_js) {
         out.messages.push(format!(
             "refusing to remove non-managed OpenCode hook files under {}",
@@ -2959,6 +3298,11 @@ fn opencode_uninstall(home: Option<&Path>) -> CliUninstallResult {
 
     out.attempted = true;
     let mut removed = true;
+    if let Err(error) = opencode::remove_support_files(home) {
+        out.messages.push(error.to_string());
+        out.plugin_uninstalled = Some(false);
+        return out;
+    }
     let bridge = support_dir.join(OPENCODE_LEGACY_BRIDGE_PS1);
     if bridge.exists() {
         if let Err(e) = fs::remove_file(&bridge) {
@@ -2977,6 +3321,16 @@ fn opencode_uninstall(home: Option<&Path>) -> CliUninstallResult {
                 removed = false;
                 out.messages
                     .push(format!("failed to remove {}: {}", manifest.display(), e));
+            }
+        }
+    }
+    if removed {
+        let entry = support_dir.join(OPENCODE_PLUGIN_JS);
+        if entry.exists() {
+            if let Err(error) = fs::remove_file(&entry) {
+                removed = false;
+                out.messages
+                    .push(format!("failed to remove {}: {error}", entry.display()));
             }
         }
     }
@@ -3114,7 +3468,7 @@ fn legacy_staging_dirs(cli: CliKind) -> Vec<PathBuf> {
                 .join(GEMINI_EXTENSION_DIR_NAME),
         ),
         CliKind::Codex => dirs.push(root.join("codex-plugin-src").join(MARKETPLACE_NAME)),
-        CliKind::OpenCode => {}
+        CliKind::OpenCode | CliKind::Antigravity => {}
     }
     // #20-first-commit-style embedded-fallback materialization.
     dirs.push(root.join("hook-bundle-fallback").join(cli.dir_name()));
@@ -3311,6 +3665,15 @@ fn run_plugin_cli_capture_with_env(
     args: &[&str],
     env: &[(&str, &str)],
 ) -> std::io::Result<CliRunOutcome> {
+    run_plugin_cli_capture_in(exe, args, env, None)
+}
+
+fn run_plugin_cli_capture_in(
+    exe: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    cwd: Option<&Path>,
+) -> std::io::Result<CliRunOutcome> {
     use std::process::Stdio;
     let resolved = which::which(exe).ok();
     let mut cmd = match &resolved {
@@ -3323,6 +3686,9 @@ fn run_plugin_cli_capture_with_env(
         .stderr(Stdio::piped());
     for (k, v) in env {
         cmd.env(k, v);
+    }
+    if let Some(cwd) = cwd {
+        cmd.current_dir(cwd);
     }
 
     #[cfg(windows)]
@@ -4131,6 +4497,7 @@ fn bundle_manifest_path(cli: CliKind, dir: &Path) -> PathBuf {
             .join("plugin.json"),
         CliKind::Gemini => dir.join("gemini-extension.json"),
         CliKind::OpenCode => dir.join(OPENCODE_MANIFEST),
+        CliKind::Antigravity => dir.join(antigravity::MANIFEST),
     }
 }
 
@@ -4422,14 +4789,14 @@ fn read_installed_opencode(home: &Path) -> InstalledProbe {
         Ok(text) => text.contains(OPENCODE_MANAGED_MARKER),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(format!("failed to read {}: {}", js.display(), error)),
-    };
+    } || opencode::managed_entry(home);
     let support_dir = opencode_support_dir(home);
     let manifest = support_dir.join(OPENCODE_MANIFEST);
     let managed_support = opencode_manifest_is_managed(&manifest);
     if !managed_js && !managed_support {
         return Ok(None);
     }
-    let complete = managed_js && managed_support;
+    let complete = opencode::complete(home);
     Ok(Some(InstalledInfo {
         // A partial managed install must go through OpenCodeCopy even when its
         // surviving manifest already has the current bundle version.
@@ -4552,12 +4919,15 @@ fn decide_upgrade(
             // Copilot copied installs predate the live-install shape and
             // record no marketplace path; Gemini and OpenCode have no
             // marketplace at all. Nothing to repoint.
-            CliKind::Copilot | CliKind::Gemini | CliKind::OpenCode => {}
+            CliKind::Copilot | CliKind::Gemini | CliKind::OpenCode | CliKind::Antigravity => {}
         }
     }
     let Some(installed_version) = installed.version else {
         if cli == CliKind::OpenCode {
             return UpgradeAction::OpenCodeCopy;
+        }
+        if cli == CliKind::Antigravity {
+            return UpgradeAction::UpdatePlugin;
         }
         return UpgradeAction::Skip(SkipReason::UnknownInstalledVersion);
     };
@@ -4565,7 +4935,7 @@ fn decide_upgrade(
         return UpgradeAction::Skip(SkipReason::UpToDate);
     }
     match cli {
-        CliKind::Copilot | CliKind::Claude => UpgradeAction::UpdatePlugin,
+        CliKind::Copilot | CliKind::Claude | CliKind::Antigravity => UpgradeAction::UpdatePlugin,
         CliKind::Codex => UpgradeAction::CodexReinstall,
         CliKind::Gemini => {
             // Auto-update only `local` installs; `git`/`link` are user
@@ -4774,6 +5144,7 @@ fn probe_installed(cli: CliKind, home: &Path) -> InstalledProbe {
         }
         CliKind::Gemini => read_installed_gemini(home),
         CliKind::OpenCode => read_installed_opencode(home),
+        CliKind::Antigravity => antigravity::installed(home),
     }
 }
 
@@ -4826,6 +5197,7 @@ fn upgrade_one_cli(
         UpgradeAction::UpdatePlugin => match cli {
             CliKind::Copilot => upgrade_copilot(home),
             CliKind::Claude => upgrade_claude(home),
+            CliKind::Antigravity => antigravity::install(home).installed(),
             CliKind::Codex => {
                 // Defensive: `decide_upgrade` for Codex always returns
                 // `CodexReinstall` (Codex has no `plugin update`

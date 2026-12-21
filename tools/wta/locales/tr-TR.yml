@@ -8,9 +8,13 @@ setup.title.sign_in: "Oturum açma gerekli"
 # %{agent} is replaced with the agent display name at runtime.
 setup.subtitle.copilot_missing: "Aracınız \"%{agent}\" yüklü değil. Yüklemek için aşağıdaki adımları izleyin. Aracı değiştirmek için Akıllı Terminal Settings > Agent'e gidin."
 setup.subtitle.agent_missing: "Aracınız \"%{agent}\" yüklü değil. Lütfen elle yeniden yükleyin, ardından tekrar deneyin. Aracı değiştirmek için Akıllı Terminal Settings > Agent'e gidin."
-setup.subtitle.copilot_auth: "Aracınız \"%{agent}\" kimlik doğrulama gerektiriyor. Oturum açmak için aşağıdaki adımları izleyin. Aracı değiştirmek için Akıllı Terminal Settings > Agent'e gidin."
-setup.subtitle.agent_auth: "Aracınız \"%{agent}\" kimlik doğrulama gerektiriyor. Lütfen aracı üzerinden oturum açın, ardından aşağıda \"Oturum açtım\" seçeneğini belirleyin. Aracı değiştirmek için Akıllı Terminal Settings > Agent'e gidin."
+setup.subtitle.authentication_required: "Aracınız \"%{agent}\" kimlik doğrulama gerektiriyor."  # Shared AI-agent auth intro; %{agent} is the display name. May stand alone; when available, a space and flow-specific guidance follow.
+setup.auth.sign_in: "Oturum açmak için aşağıdaki adımları izleyin."  # Shared guidance for device login and initial protocol SignIn; follows the auth intro.
+setup.auth.external_sign_in: "Lütfen aracı üzerinden oturum açın, ardından aşağıda \"Oturum açtım\" seçeneğini belirleyin."  # External-agent sign-in, then the setup.option.retry_auth confirmation; follows the auth intro.
+setup.auth.select_method: "Burada devam etmek için bir oturum açma yöntemi seçin."  # Shown only inside the actual sign-in method picker; follows the auth intro.
+setup.auth.switch_agent: "Aracı değiştirmek için Akıllı Terminal Settings > Agent'e gidin."  # Shared auth guidance; "Agent" names the selector on the Settings "Agents" page, not the navigation label. {Locked="Settings","Agent"}
 setup.subtitle.connection_failed: "%{agent} başlatılamadı."
+setup.subtitle.acp_missing: "%{agent} için ACP sunucusu yüklü değil. Otomatik olarak yüklenecek."  # Shown when the ordinary CLI exists but its separate ACP server is missing. %{agent} is the AI agent display name. {Locked="ACP"}
 
 # {Locked=qps-ploc,qps-ploca,qps-plocm}
 
@@ -22,6 +26,7 @@ setup.option.retry_auth: "Oturum açtım — tekrar bağlanmayı dene"
 setup.option.retry_connection: "Tekrar bağlanmayı dene"
 setup.status.installing: "Yükleniyor..."
 setup.status.installing_copilot_cli: "GitHub Copilot CLI yükleniyor"
+setup.status.installing_acp: "%{agent} için ACP yükleniyor"  # Busy status while downloading and preparing the separate ACP server; %{agent} is the AI agent display name. {Locked="ACP"}
 setup.status.connecting_agent: "%{agent} ile bağlantı kuruluyor"
 setup.status.install_failed: "Yükleme başarısız: "
 setup.status.installing_winget: " winget üzerinden yükleniyor..."
@@ -43,6 +48,11 @@ auth.enterprise_domain_label: "  Enterprise etki alanı: "
 auth.enterprise_hint_footer: "  Enter = oturum aç · Esc = github.com"  # {Locked="Enter","Esc","github.com"}
 auth.login_failed_help_enterprise: "  Yeniden denemek için Enter tuşuna veya github.com için Esc tuşuna basın. Yaygın nedenler: yanlış yazılmış ya da ulaşılamayan etki alanı, süresi dolmuş kod veya bu konakta Copilot erişiminin olmaması."  # {Locked="Enter","Esc","github.com","Copilot"}
 auth.login_failed_help_default: "  Yeniden denemek için Enter tuşuna veya geri gitmek için Esc tuşuna basın."  # {Locked="Enter","Esc"}
+auth.browser_wait_hint: "Tarayıcınızda oturum açmayı tamamlayın. Beklemeyi iptal etmek için Esc tuşuna basın."  # Browser sign-in progress; Esc cancels waiting. {Locked="Esc"}
+auth.browser_link_hint: "Tarayıcı açılmadı mı? Bu oturum açma bağlantısını kullanın. O: aç · Y: kopyala."  # Manual fallback for the current sign-in URL; keyboard actions. {Locked="O","Y"}
+auth.browser_open_failed: "Tarayıcı açılamadı. Oturum açma bağlantısını elle açın."  # Keep waiting for authorization after the default browser fails.
+auth.browser_copy_failed: "Oturum açma bağlantısı kopyalanamadı. Bağlantıyı seçip elle kopyalayın."  # Clipboard failure; the displayed current sign-in URL remains usable.
+auth.failure_wait_timeout: "Oturum açma işlemi zamanında tamamlanmadı. Hazır olduğunuzda yeniden deneyin."  # Sign-in wait timeout; the user can retry later.
 
 # ── Chat view (src/ui/chat.rs) ──────────────────────────────────────────────
 chat.activity_thinking: "Düşünüyor…"
@@ -129,19 +139,52 @@ agent.install.launch_failed: "winget başlatılamadı: %{error}"
 agent.install.winget_exited: "winget beklenmedik şekilde çıktı: %{error}"
 agent.install.winget_failed_code: "winget install başarısız oldu (çıkış kodu %{code})"
 agent.install.unsupported: "%{agent} için otomatik yükleme desteklenmiyor"
+agent.install.acp_failed: "%{agent} için ACP sunucusu yüklenemedi: %{error}"  # Installation failure; %{agent} is the AI agent display name and %{error} is a diagnostic description. {Locked="ACP"}
 agent.custom.auth_hint: "%{name} yüklü olduğundan ve PATH'te bulunduğundan emin olun."  # {Locked="PATH"}
 
 # ── Agents view (src/ui/agents_view.rs) ─────────────────────────────────────
 agents.loading: "Yükleniyor..."
 # {Locked="Enter","Esc","F5","↑","↓","/"} - key combinations, do not translate
 agents.footer_hint: "(↑ ↓ gezinmek için • Enter oturum açmak için • Esc çıkmak için • F5 yenilemek için • / aramak için)"
-agents.status.active: "Aktif"
+agents.status.active: "Çalışıyor"
 agents.status.waiting_for_input: "Giriş bekleniyor"
 agents.status.error: "Hata"
 agents.status.idle: "Boşta"
+# Program status: a terminal program has completed work. This is not process exit or connection closure.
+agents.status.completed: "Tamamlandı"
+# Status badge for a session in use outside Intelligent Terminal's live registrations; detailed activity is not shown.
+agents.status.in_use: "Kullanımda"
 
 # ── Layout welcome hint (src/ui/layout.rs) ──────────────────────────────────
 layout.welcome_hint: "  (Ctrl+Shift+. aracı panelini göster/gizle • Ctrl+Shift+/ aracı oturumunu göster/gizle)"  # {Locked="Ctrl+Shift+.","Ctrl+Shift+/"}
+
+# ── Prompt queue (agent pane) ───────────────────────────────────────────────
+# Pending input has not been sent to the AI agent.
+queue.header: "Kuyruktaki iletiler: %{count}"  # Single-line pending count above input; includes user and automatic requests; hidden when empty
+queue.header_one: "Kuyruktaki iletiler: %{count}"  # Same count indicator when exactly one request is waiting; %{count} is 1
+queue.full: "Kuyruk dolu. Girdiniz korundu."
+queue.enqueued: "İleti kuyruğa eklendi."  # Info notification when a user message must wait before being sent to the AI agent
+queue.cancelled: "Kuyruktaki %{count} ileti iptal edildi. Yeni bir ileti gönderebilirsiniz."  # Info notification when waiting requests are discarded after cancellation, failure, or session reset
+queue.session_busy: "Kuyruktaki iletiler bu konuşmaya aittir. Oturumları veya yapılandırmayı değiştirmeden önce iletileri gönderin ya da atın."
+queue.paused_header: "Duraklatıldı: %{count} bekliyor; otomatik olarak gönderilmez"  # Pinned heading: automatic sending is stopped
+queue.recall: "Sonuncuyu geri al"  # Button: restore the newest pending request to the editor
+queue.send_remaining: "Kalanları gönder"  # Button: resume sending pending requests
+queue.discard: "Kalanları at"  # Button: discard pending requests, not the draft or active task
+queue.draft_busy: "Kuyruktaki bir isteği geri almadan önce geçerli taslağı gönderin veya temizleyin."
+queue.enqueued_paused: "Durdurulan kuyruğa eklendi. Başlatmak için Kalanları gönder'i seçin."
+queue.resubmit: "Yeniden gönderilmeli"  # Prefix: fix evidence expired; recall and submit again
+queue.resume_blocked: "Bekleyen istekler henüz gönderilemiyor. Bağlantı sorununu giderin veya etkin etkileşimi tamamlayın; süresi dolmuş düzeltme isteklerini geri alıp yeniden gönderin."
+queue.stopped: "Otomatik gönderim durduruldu. Bekleyen kullanıcı istekleri korundu."
+queue.capture_failed: "Hata bağlamı korunamadı: %{error}"
+queue.auto: "Otomatik düzeltme"  # Label for a queued, automatically requested analysis of a failed shell command
+# Auto-fix diagnostic capture errors for the source terminal pane, shown through queue.capture_failed.
+# Capture collects shell context, working directory and output, not a screenshot. %{pane} is a pane ID.
+queue.snapshot_source_required: "Otomatik düzeltme için veri toplama, kaynak bölmenin açıkça belirtilmesini gerektirir."
+queue.snapshot_source_unavailable: "Otomatik düzeltme kaynak bölmesi %{pane} kullanılamıyor."
+queue.snapshot_shell_unavailable: "Otomatik düzeltme kaynak bölmesi %{pane} için kabuk bağlamı yok."
+queue.snapshot_cwd_unavailable: "Otomatik düzeltme kaynak bölmesi %{pane} için çalışma dizini yok."
+queue.snapshot_output_unavailable: "Otomatik düzeltme kaynak bölmesi %{pane} için okunabilir çıktı yok."
+queue.snapshot_context_changed: "Kaynak bölme %{pane} içindeki komut, hata bağlamı korunamadan değişti."
 
 # ── Connection state ────────────────────────────────────────────────────────
 # Preparing the AI agent connection, including preflight and reuse of a cached agent.
@@ -267,3 +310,5 @@ system.config_update_failed: "%{option} güncelleştirilemedi: %{error}"
 system.yolo_disable_pending: "AI aracı sağlayıcısı oturumun gerekli ayrıcalıksız durumda olduğunu onaylamadı"  # Shown after the localized failure prefix while prompts remain blocked until the AI agent provider confirms that its privileged session mode is off. Provider means an AI agent provider, not a network provider.
 system.provider_command_blocked_by_policy: "%{command}: Otomatik onay, kuruluşunuzun ilkesi tarafından devre dışı bırakıldı."  # {Locked="%{command}"} Shown when AllowAutomaticApproval blocks a provider-advertised privileged command.
 system.model_unknown: "Bilinmeyen model %{model} — kullanılabilir listeyi görmek için /model yazın."  # {Locked="%{model}","/model"}
+
+setup.subtitle.wsl_agent_missing: "%{distro} oturum açma ortamında \"%{agent}\" bulunamadı. Bu Linux kullanıcısının kurulumunu, PATH değişkenini ve kabuk profilini kontrol edip yeniden deneyin."  # WSL login-shell detection; %{agent} is the agent display name, %{distro} is the Linux distribution name. {Locked="PATH"}

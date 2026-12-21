@@ -2,7 +2,7 @@
 <#
 .SYNOPSIS
     Inspect, install, or remove the wt-agent-hooks bridge for one or all
-    supported agent CLIs (Copilot, Claude, Gemini, Codex).
+    supported agent CLIs (Copilot, Claude, Gemini, Codex, OpenCode, Antigravity).
 
 .DESCRIPTION
     Wrapper around `wta hooks status --json` / `wta hooks install` /
@@ -24,8 +24,7 @@
 
 .PARAMETER CliFilter
     Restrict Uninstall (and the SmokeTest) to one CLI. Defaults to `all`.
-    Has no effect on Check / Install (Install always installs all four;
-    Check always reports all four).
+    Has no effect on Check / Install (these inspect all supported CLIs).
 
 .PARAMETER SmokeTest
     After Check / Install, verify that the installed wtcli exposes the native
@@ -55,7 +54,7 @@ param(
     [string]$Mode = 'Check',
 
     [Parameter()]
-    [ValidateSet('all', 'copilot', 'claude', 'gemini', 'codex')]
+    [ValidateSet('all', 'copilot', 'claude', 'gemini', 'codex', 'opencode', 'antigravity')]
     [string]$CliFilter = 'all',
 
     [Parameter()]
@@ -73,13 +72,15 @@ Set-StrictMode -Version Latest
 
 # Schema version this script understands. Mirrors STATUS_SCHEMA_VERSION
 # in tools/wta/src/agent_hooks_installer.rs. Bump in lockstep.
-$script:SupportedStatusSchemaVersion = 4
+$script:SupportedStatusSchemaVersion = 5
 
 $script:CliDisplayNames = @{
     copilot = 'Copilot CLI'
     claude  = 'Claude Code'
     gemini  = 'Gemini CLI'
     codex   = 'Codex CLI'
+    opencode = 'OpenCode'
+    antigravity = 'Google Antigravity'
 }
 
 # ── Helpers ──────────────────────────────────────────────────────────
@@ -210,6 +211,20 @@ function Get-AgentHookVersionLabel {
     return "v$installed"
 }
 
+function Get-AgentHookDetectionLabel {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][psobject]$Cli)
+
+    if (-not (Get-Member -InputObject $Cli -Name detection_fallback -ErrorAction SilentlyContinue) -or -not $Cli.detection_fallback) {
+        return ''
+    }
+    switch ($Cli.detection_fallback) {
+        'opencode-api-variant-mismatch' { return 'OpenCode API variant mismatch' }
+        'opencode-version-unknown' { return 'OpenCode CLI version unknown' }
+        default { return 'fs fallback' }
+    }
+}
+
 # Render one row of the table as a hashtable (consumed by Format-Table /
 # Write-Host). Returns:
 #   @{ CLI = 'copilot'; OnPath = $true; State = 'installed'; Color = 'Green'; Detail = '...'; Version = 'v0.1.5' }
@@ -266,8 +281,9 @@ function Get-AgentHookCliRow {
         Version = Get-AgentHookVersionLabel -Cli $Cli -PluginInstalled $plugin
     }
 
-    if ((Get-Member -InputObject $Cli -Name detection_fallback -ErrorAction SilentlyContinue) -and $Cli.detection_fallback) {
-        $row.Detail = if ($row.Detail) { "$($row.Detail); fs fallback" } else { 'fs fallback' }
+    $detectionLabel = Get-AgentHookDetectionLabel -Cli $Cli
+    if ($detectionLabel) {
+        $row.Detail = if ($row.Detail) { "$($row.Detail); $detectionLabel" } else { $detectionLabel }
     }
     return $row
 }
@@ -332,8 +348,11 @@ function Test-AgentHooksConsistent {
             # (which wouldn't be possible without an install). Otherwise
             # we treat it as "user hasn't installed yet", not failure.
         }
-        if ((Get-Member -InputObject $cli -Name detection_fallback -ErrorAction SilentlyContinue) -and $cli.detection_fallback) {
+        $detectionLabel = Get-AgentHookDetectionLabel -Cli $cli
+        if ($detectionLabel -eq 'fs fallback') {
             $reasons += "$($cli.name): wta fell back to fs detection ($($cli.detection_fallback))"
+        } elseif ($detectionLabel) {
+            $reasons += "$($cli.name): $detectionLabel ($($row.Detail))"
         }
     }
 

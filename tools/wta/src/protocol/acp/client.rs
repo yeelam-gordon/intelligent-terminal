@@ -3,6 +3,7 @@ use super::failure::{AgentFailure, HandshakeStage};
 use super::prompt_builder::{
     acp_log_built_prompt, build_prompt_text, log_turn_trace, TemplateKind, TemplateMemo,
 };
+pub(crate) use super::prompt_context::{capture_autofix_snapshot, AutofixSnapshot};
 use super::soft_stop::SoftStopReason;
 use super::turn_metrics::{now_unix_s, prompt_preview, PromptTimingState};
 use agent_client_protocol as acp;
@@ -81,6 +82,7 @@ pub struct PromptSubmission {
     /// inputs. Automatic summaries are untrusted diagnostic context, while
     /// text supplied to `/fix` is user intent.
     pub autofix_text_kind: Option<AutofixTextKind>,
+    pub(crate) autofix_snapshot: Option<AutofixSnapshot>,
     /// Agent-advertised slash commands are sent verbatim, without planner
     /// templates or terminal context.
     agent_command: bool,
@@ -91,6 +93,8 @@ pub struct PromptSubmission {
     pub images: Vec<crate::clipboard_image::PastedImage>,
     is_byok: bool,
     agent_id: String,
+    reattached_session_id: Option<String>,
+    restore_identity: Option<crate::telemetry::RestoreIdentity>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -359,6 +363,7 @@ pub enum MasterExtRequest {
     },
     SessionBornBound {
         event: crate::agent_sessions::SessionEvent,
+        wsl_distro: Option<String>,
     },
     SessionResumeDispatched {
         request_id: u64,
@@ -472,6 +477,22 @@ pub struct DropSessionRequest {
     pub notify_master: bool,
 }
 
+// Startup has not begun dispatching drops yet. Retain them for normal
+// processing, but don't publish a session whose tab was reset or closed.
+fn bootstrap_tab_was_dropped(
+    tab_id: &str,
+    aliases: &SharedTabAliases,
+    rx: &mut mpsc::UnboundedReceiver<DropSessionRequest>,
+    pending: &mut std::collections::VecDeque<DropSessionRequest>,
+) -> bool {
+    let mut dropped = false;
+    while let Ok(req) = rx.try_recv() {
+        dropped |= resolve_tab_alias(aliases, &req.tab_id) == tab_id;
+        pending.push_back(req);
+    }
+    dropped
+}
+
 /// Rekey the `tab_to_session` binding when WT mints a new stable tab id
 /// for an existing tab (cross-window tab drag — see
 /// `App::rename_tab_session`). The chat-history side rekeys in `app.rs`,
@@ -520,10 +541,13 @@ impl PromptSubmission {
             pane_context,
             submitted_at_unix_s: now_unix_s(),
             autofix_text_kind,
+            autofix_snapshot: None,
             agent_command: false,
             images: Vec::new(),
             is_byok: false,
             agent_id: String::new(),
+            reattached_session_id: None,
+            restore_identity: None,
         }
     }
 
@@ -551,6 +575,23 @@ impl PromptSubmission {
 
     pub fn agent_id(&self) -> &str {
         &self.agent_id
+    }
+
+    pub fn with_reattached_session(mut self, session_id: Option<String>) -> Self {
+        self.reattached_session_id = session_id;
+        self
+    }
+
+    pub fn with_restore_identity(
+        mut self,
+        identity: Option<crate::telemetry::RestoreIdentity>,
+    ) -> Self {
+        self.restore_identity = identity;
+        self
+    }
+
+    fn was_reattached_at_dispatch(&self, session_id: &str) -> bool {
+        self.reattached_session_id.as_deref() == Some(session_id)
     }
 
     pub fn cancellation_token(&self) -> CancellationToken {
@@ -599,17 +640,18 @@ async fn complete_prompt_request<T>(
             //
             // Once Copilot honors the spec, this delay can be removed.
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            let _ = event_tx.send(AppEvent::AgentMessageEnd {
-                session_id: session_id.clone(),
-            });
             // A successful turn can still end on a soft stop (truncation /
             // request-budget / refusal). It is NOT a connection failure — the
-            // session stays Connected — so it rides its own event and only
-            // appends an informational line AFTER `AgentMessageEnd` has flushed
-            // the agent's streamed content.
+            // session stays Connected. Publish the outcome before the terminal
+            // boundary so dependent queued requests are discarded before End
+            // can dispatch another prompt. The warning joins that transcript.
             if let Some(reason) = soft_stop {
-                let _ = event_tx.send(AppEvent::AgentSoftStop { session_id, reason });
+                let _ = event_tx.send(AppEvent::AgentSoftStop {
+                    session_id: session_id.clone(),
+                    reason,
+                });
             }
+            let _ = event_tx.send(AppEvent::AgentMessageEnd { session_id });
         }
         Err(e) => {
             let error_message = e.to_string();
@@ -634,7 +676,7 @@ fn acp_log(msg: &str) {
     tracing::debug!(target: "acp", "{}", msg);
 }
 
-fn acp_error_detail(error: &acp::Error) -> String {
+pub(crate) fn acp_error_detail(error: &acp::Error) -> String {
     error
         .data
         .as_ref()
@@ -683,6 +725,28 @@ struct ClientState {
     standard_usage_sessions: Mutex<HashSet<String>>,
     proposal_channels: Arc<crate::agent_tools::action_proposal::channel::ProposalChannelManager>,
     hidden_tool_calls: std::sync::Mutex<HashMap<(String, String), HiddenToolCall>>,
+    origin_scope: std::sync::OnceLock<crate::agent_pane_origin::OriginScope>,
+    origin_store: crate::agent_pane_origin::OriginStore,
+}
+
+async fn record_agent_pane_origin(
+    state: &ClientState,
+    session_id: &str,
+    pane_session_id: Option<&str>,
+) {
+    let tx = state.event_tx.clone();
+    state
+        .origin_store
+        .record(
+            state.origin_scope.get(),
+            session_id,
+            pane_session_id,
+            move |pane_id, key| {
+                // The hook can precede persistence and its lookup may have missed.
+                let _ = tx.send(AppEvent::AgentPaneOriginRecorded { pane_id, key });
+            },
+        )
+        .await;
 }
 
 #[derive(Default)]
@@ -2431,6 +2495,22 @@ impl WtaClient {
     /// surfacing the error here would tear down the connection on what
     /// is by definition optional, advisory data.
     async fn ext_notification(&self, args: acp::schema::v1::ExtNotification) -> acp::Result<()> {
+        if let Some(progress) =
+            crate::protocol::acp::authentication::parse_browser_notification(&args)
+        {
+            match progress {
+                Ok((attempt_id, url)) => {
+                    let _ = self
+                        .state
+                        .event_tx
+                        .send(AppEvent::AcpAuthenticationBrowser { attempt_id, url });
+                }
+                Err(reason) => {
+                    tracing::warn!(target: "auth", reason, "rejected authentication browser notification");
+                }
+            }
+            return Ok(());
+        }
         if let Some(catalog) =
             crate::protocol::acp::model_select::parse_wta_cloud_catalog_notification(&args)
         {
@@ -2463,8 +2543,11 @@ impl WtaClient {
             WtaExtNotification::SessionAdded(info) => {
                 let _ = self.state.event_tx.send(AppEvent::AliveSessionAdded(info));
             }
-            WtaExtNotification::SessionRemoved(sid) => {
-                let _ = self.state.event_tx.send(AppEvent::AliveSessionRemoved(sid));
+            WtaExtNotification::SessionRemoved(params) => {
+                let _ = self
+                    .state
+                    .event_tx
+                    .send(AppEvent::AliveSessionRemoved(params));
             }
             WtaExtNotification::SessionsChanged => {
                 let _ = self.state.event_tx.send(AppEvent::SessionsChanged);
@@ -2733,10 +2816,8 @@ fn log_acp_new_session_result(
     started: std::time::Instant,
     result: &acp::Result<acp::schema::v1::NewSessionResponse>,
 ) {
-    let session_id = result.as_ref().ok().map(|resp| resp.session_id.to_string());
     let (failure_kind, acp_error_code) = acp_result_failure_fields(result);
     crate::telemetry::log_acp_new_session_complete(
-        session_id.as_deref(),
         elapsed_ms_since(started),
         result.is_ok(),
         route,
@@ -2826,6 +2907,7 @@ async fn apply_native_yolo_checked(
 ///     was always created.
 async fn handle_load_failure(
     old_sid: Option<&acp::schema::v1::SessionId>,
+    failed_sid: String,
     tab_id: String,
     binding_generation: u64,
     cwd: std::path::PathBuf,
@@ -2847,6 +2929,12 @@ async fn handle_load_failure(
     ) else {
         return;
     };
+    let _ = event_tx.send(AppEvent::AgentSessionEvent(
+        crate::agent_sessions::SessionEvent::ResumeFailed {
+            key: failed_sid,
+            reason: error_message.clone(),
+        },
+    ));
     if let Some(old) = old_sid {
         // Mid-life session management load failure path: restore prior binding.
         let mut g = tab_to_session.lock().await;
@@ -2883,14 +2971,16 @@ async fn handle_load_failure(
                 );
                 return;
             }
-            let Some(current_tab_id) = current_tab_binding_operation(
+            if current_tab_binding_operation(
                 &tab_aliases,
                 &tab_binding_generations,
                 &tab_id,
                 binding_generation,
-            ) else {
+            )
+            .is_none()
+            {
                 return;
-            };
+            }
             let new_sid = resp.session_id.clone();
             tracing::info!(
                 target: "acp_load_session",
@@ -2898,10 +2988,6 @@ async fn handle_load_failure(
                 fallback_session_id = %new_sid,
                 "boot-time load fell back to new_session successfully"
             );
-            tab_to_session
-                .lock()
-                .await
-                .insert(current_tab_id.clone(), new_sid.clone());
             // Index the fallback session as an agent-pane origin so
             // session management view can show it as a Historical row on next cold start
             // (it is now a real, persistent session).
@@ -2911,10 +2997,27 @@ async fn handle_load_failure(
             } else {
                 Some(pane_session_id.as_str())
             };
-            crate::agent_pane_origin::append_default(new_sid.0.as_ref(), pane_for_index);
+            record_agent_pane_origin(&client_state, new_sid.0.as_ref(), pane_for_index).await;
+            let mut bindings = tab_to_session.lock().await;
+            let Some(current_tab_id) = current_tab_binding_operation(
+                &tab_aliases,
+                &tab_binding_generations,
+                &tab_id,
+                binding_generation,
+            ) else {
+                return;
+            };
+            bindings.insert(current_tab_id.clone(), new_sid.clone());
+            drop(bindings);
             let (available_models, current_model_id) =
                 crate::protocol::acp::model_select::models_from_new_session(&resp);
             record_native_yolo(&resp, &client_state);
+            publish_session_telemetry_binding(
+                &event_tx,
+                &client_state.prompt_timing,
+                &current_tab_id,
+                new_sid.0.as_ref(),
+            );
             let _ = event_tx.send(AppEvent::SessionAttached {
                 tab_id: current_tab_id,
                 session_id: new_sid.to_string(),
@@ -2981,6 +3084,10 @@ pub async fn run_acp_client_over_pipe(
     shell_mgr: Arc<ShellManager>,
     wt_connected: bool,
     post_login_reconnect: bool,
+    retry_startup: bool,
+    requested_authentication: Option<
+        crate::protocol::acp::authentication::AcpAuthenticationAttempt,
+    >,
     proposal_channels: Arc<crate::agent_tools::action_proposal::channel::ProposalChannelManager>,
 ) -> Result<AcpClientExit> {
     let startup_probe = StartupProbe::new();
@@ -3094,6 +3201,8 @@ pub async fn run_acp_client_over_pipe(
         standard_usage_sessions: Mutex::new(HashSet::new()),
         proposal_channels: Arc::clone(&proposal_channels),
         hidden_tool_calls: std::sync::Mutex::new(std::collections::HashMap::new()),
+        origin_scope: std::sync::OnceLock::new(),
+        origin_store: Default::default(),
     });
     let client = WtaClient {
         state: state.clone(),
@@ -3308,13 +3417,16 @@ pub async fn run_acp_client_over_pipe(
                 },
                 cloud_models_source: (!supplied_cloud_models.is_empty())
                     .then(|| "helper".to_string()),
+                startup_intent: (retry_startup || post_login_reconnect)
+                    .then(|| "retry".to_string()),
                 ..Default::default()
             },
         );
         req
     };
     let init_future = conn.initialize(init_request);
-    let init_result = tokio::time::timeout(std::time::Duration::from_secs(60), init_future).await;
+    let init_result =
+        tokio::time::timeout(crate::agent_lifecycle::HELPER_STARTUP_TIMEOUT, init_future).await;
     log_acp_initialize_timeout_result("HelperPipe", init_started, &init_result);
     let mut init_resp = init_result
         .map_err(|_| {
@@ -3322,11 +3434,12 @@ pub async fn run_acp_client_over_pipe(
                 target: "helper",
                 step = "acp_initialize",
                 pipe = %pipe_name,
-                "ACP initialize over master pipe timed out after 60s — wta-master did not respond"
+                timeout_secs = crate::agent_lifecycle::HELPER_STARTUP_TIMEOUT.as_secs(),
+                "ACP startup over master pipe exceeded its overall deadline"
             );
             anyhow::anyhow!(
-                "ACP initialize over master pipe timed out after 60s — \
-             wta-master did not respond"
+                "ACP startup over master pipe timed out after {}s — wta-master did not respond",
+                crate::agent_lifecycle::HELPER_STARTUP_TIMEOUT.as_secs()
             )
         })?
         .map_err(|e| {
@@ -3337,13 +3450,24 @@ pub async fn run_acp_client_over_pipe(
                 error = %e,
                 "ACP initialize over master pipe failed"
             );
-            anyhow::Error::new(AgentFailure::HandshakeFailed {
-                stage: HandshakeStage::Initialize,
-                detail: acp_error_detail(&e),
-            })
-            .context("initialize over master pipe failed")
+            anyhow::Error::new(AgentFailure::from_initialize_error(&e))
+                .context("initialize over master pipe failed")
         })?;
     let wta_meta = crate::session_registry::extract_wta_meta(&mut init_resp.meta);
+    if let Some(scope) = wta_meta
+        .resolved_agent_id
+        .as_deref()
+        .or(agent_id.as_deref())
+        .and_then(|provider_id| {
+            crate::agent_pane_origin::OriginScope::new(
+                provider_id,
+                agent_source.session_location(),
+                None,
+            )
+        })
+    {
+        let _ = state.origin_scope.set(scope);
+    }
     let telemetry_byok_binding = match wta_meta.resolved_model_source.as_deref() {
         Some("byok") => Some(true),
         Some("provider") => Some(false),
@@ -3384,6 +3508,51 @@ pub async fn run_acp_client_over_pipe(
         "Agent init response received (over pipe): {:?}",
         init_resp
     ));
+    let _ = event_tx.send(AppEvent::AcpAuthenticationMethods {
+        agent_id: agent_id.clone().unwrap_or_else(|| "copilot".to_string()),
+        source: agent_source.clone(),
+        methods: init_resp.auth_methods.clone(),
+    });
+
+    let mut explicit_authentication_completed = false;
+    if let Some(attempt) = requested_authentication.as_ref() {
+        if !init_resp
+            .auth_methods
+            .iter()
+            .any(|method| method.id() == &attempt.method_id)
+        {
+            anyhow::bail!("selected authentication method is not advertised by this agent");
+        }
+        let _ = event_tx.send(AppEvent::ConnectionStage(
+            t!("connection.authenticating").into_owned(),
+        ));
+        let request = acp::schema::v1::AuthenticateRequest::new(attempt.method_id.clone()).meta(
+            serde_json::json!({"wta": {"auth_attempt_id": attempt.attempt_id.to_string()}})
+                .as_object()
+                .cloned(),
+        );
+        let result = tokio::select! {
+            biased;
+            _ = attempt.cancelled.cancelled() => return Ok(AcpClientExit::ChannelsClosed),
+            result = tokio::time::timeout(std::time::Duration::from_secs(300), conn.authenticate(request)) => result,
+        };
+        match result {
+            Ok(Ok(_)) => explicit_authentication_completed = true,
+            Ok(Err(error)) => {
+                tracing::warn!(target: "auth", error_code = Into::<i32>::into(error.code), "agent authentication failed");
+                return Err(anyhow::Error::new(AgentFailure::HandshakeFailed {
+                    stage: crate::protocol::acp::failure::HandshakeStage::Authenticate,
+                    detail: crate::protocol::acp::authentication::safe_auth_error_message(&error),
+                }));
+            }
+            Err(_) => {
+                return Err(anyhow::Error::new(AgentFailure::HandshakeFailed {
+                    stage: crate::protocol::acp::failure::HandshakeStage::Authenticate,
+                    detail: t!("auth.failure_wait_timeout").into_owned(),
+                }));
+            }
+        }
+    }
 
     // ── Post-login authenticate ──────────────────────────────────────────
     // If this is a reconnect after LoginComplete (the user just completed
@@ -3579,6 +3748,12 @@ pub async fn run_acp_client_over_pipe(
             );
             let mut session = new_session_result.map_err(|e| {
                 let failure = AgentFailure::from_acp_error(&e);
+                if explicit_authentication_completed && failure.is_auth() {
+                    return anyhow::Error::new(AgentFailure::HandshakeFailed {
+                        stage: crate::protocol::acp::failure::HandshakeStage::NewSession,
+                        detail: crate::protocol::acp::authentication::safe_auth_error_message(&e),
+                    });
+                }
                 // If we just completed post-login authenticate successfully
                 // but new_session STILL returns AuthRequired, do NOT route
                 // back to the login screen (that would recreate the auth
@@ -3637,7 +3812,12 @@ pub async fn run_acp_client_over_pipe(
                     pane_session_id = %pane_session_id,
                     "recording agent-pane session origin (startup over pipe)",
                 );
-                crate::agent_pane_origin::append_default(session_id.0.as_ref(), pane_for_index);
+                record_agent_pane_origin(&state, session_id.0.as_ref(), pane_for_index).await;
+                // Bootstrap precedes the tab request dispatcher. There is no
+                // local binding generation yet, but the pipe may have retired.
+                if conn.transport_ended() {
+                    anyhow::bail!("bootstrap transport retired while recording session origin");
+                }
             }
 
             let (available_models, current_model_id) =
@@ -3740,6 +3920,57 @@ pub async fn run_acp_client_over_pipe(
         "Agent capabilities (over pipe): loadSession={} image={}",
         load_session_supported, image_supported
     ));
+    let initial_tab_key = owner_tab_id.unwrap_or_else(|| "0".to_string());
+    let tab_to_session: Arc<tokio::sync::Mutex<HashMap<String, acp::schema::v1::SessionId>>> =
+        Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let in_flight_tabs: SharedInFlightPrompts = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let tab_aliases: SharedTabAliases = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let tab_binding_generations: SharedTabBindingGenerations =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let mut startup_drops = std::collections::VecDeque::new();
+    if has_bootstrap {
+        // A tab may have moved before the reset arrived. Apply queued aliases
+        // before checking drops, as the normal dispatcher would.
+        while let Ok(req) = rename_session_rx.try_recv() {
+            dispatch_rename_session_with_aliases(
+                req,
+                &tab_to_session,
+                &in_flight_tabs,
+                &tab_aliases,
+                &tab_binding_generations,
+            )
+            .await;
+        }
+    }
+    let mut startup_bindings = tab_to_session.lock().await;
+    let initial_tab_key = resolve_tab_alias(&tab_aliases, &initial_tab_key);
+    let dropped_bootstrap = has_bootstrap
+        && bootstrap_tab_was_dropped(
+            &initial_tab_key,
+            &tab_aliases,
+            &mut drop_session_rx,
+            &mut startup_drops,
+        );
+    let session_id = if dropped_bootstrap {
+        state.native_yolo.forget_session(&session_id);
+        available_models.clear();
+        current_model_id = None;
+        session_config.clear();
+        acp::schema::v1::SessionId::new("")
+    } else {
+        session_id
+    };
+    let has_bootstrap = has_bootstrap && !dropped_bootstrap;
+    if has_bootstrap {
+        startup_bindings.insert(initial_tab_key.clone(), session_id.clone());
+        publish_session_telemetry_binding(
+            &event_tx,
+            &prompt_timing,
+            &initial_tab_key,
+            session_id.0.as_ref(),
+        );
+    }
+    drop(startup_bindings);
     let _ = event_tx.send(AppEvent::AgentConnected {
         name: agent_name,
         // We have no `--agent` cmdline to mine a model identifier
@@ -3759,41 +3990,38 @@ pub async fn run_acp_client_over_pipe(
             .native_yolo
             .is_native_config_option(&session_id, &option.id);
     }
-    let _ = event_tx.send(AppEvent::SessionConfigUpdated {
-        session_id: session_id.to_string(),
-        options: session_config,
-    });
-    // Per-tab session cache. Only
-    // prepopulate the owner-tab binding when we actually have a
-    // bootstrap session — otherwise the `load_session_rx` arm would
-    // see the placeholder sid as a prior session, try to `cancel` it,
-    // and the agent CLI would reject the cancel for an unknown sid.
-    // With no entry, the load arm sees `old_sid = None` and loads
-    // cleanly.
-    let tab_to_session: Arc<tokio::sync::Mutex<HashMap<String, acp::schema::v1::SessionId>>> =
-        Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-    if has_bootstrap {
-        let mut g = tab_to_session.lock().await;
-        let initial_tab_key = owner_tab_id.clone().unwrap_or_else(|| "0".to_string());
-        g.insert(initial_tab_key, session_id.clone());
+    if !session_id.0.is_empty() {
+        let _ = event_tx.send(AppEvent::SessionConfigUpdated {
+            session_id: session_id.to_string(),
+            options: session_config,
+        });
     }
 
     let template_memo = TemplateMemo::default();
-    let in_flight_tabs: SharedInFlightPrompts = Arc::new(std::sync::Mutex::new(HashMap::new()));
-    let tab_aliases: SharedTabAliases = Arc::new(std::sync::Mutex::new(HashMap::new()));
-    let tab_binding_generations: SharedTabBindingGenerations =
-        Arc::new(std::sync::Mutex::new(HashMap::new()));
     let mut prompt_tasks: Vec<PromptTask> = Vec::new();
     let mut lifecycle_tasks: Vec<LifecycleTask> = Vec::new();
 
     let conn = Arc::new(conn);
 
-    // Periodic 5s tick that fans out an AppEvent::SessionsChanged to
-    // force a refetch in any open session management view. Belt-and-suspenders against
-    // missed `intellterm.wta/sessions/changed` broadcasts. Cheap:
-    // refetch only fires for tabs whose snapshot.is_some() (i.e. session management view is
-    // currently open).
-    let mut periodic_refetch = tokio::time::interval(std::time::Duration::from_secs(5));
+    for req in startup_drops {
+        if let Some(task) = dispatch_drop_session_with_aliases(
+            req,
+            &conn,
+            &tab_to_session,
+            &tab_aliases,
+            &tab_binding_generations,
+            &template_memo,
+            &state,
+        )
+        .await
+        {
+            lifecycle_tasks.push(task);
+        }
+    }
+
+    // The app applies this fallback only to open helper session views in
+    // nonvertical layouts. Master notifications remain independent of layout.
+    let mut periodic_refetch = tokio::time::interval(std::time::Duration::from_secs(60));
     periodic_refetch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Burn the first tick (fires immediately on creation).
     periodic_refetch.tick().await;
@@ -3806,7 +4034,7 @@ pub async fn run_acp_client_over_pipe(
         tokio::select! {
             biased;
             _ = periodic_refetch.tick() => {
-                let _ = event_tx.send(AppEvent::SessionsChanged);
+                let _ = event_tx.send(AppEvent::SessionsFallbackTick);
             }
             Some(event) = session_hook_rx.recv() => {
                 let conn_for_hook = conn.clone();
@@ -4076,41 +4304,12 @@ fn dispatch_master_ext_request_with_yolo_timeout(
         match req {
             MasterExtRequest::SessionsList { request_id, rescan } => {
                 let wire = crate::session_registry::build_sessions_list_request(rescan);
-                // Bound the wait so a single dropped RPC response can't
-                // permanently strand the tab's `refetch_in_flight=true`.
-                //
-                // Root cause is in agent-client-protocol@0.10's
-                // `RpcConnection::handle_io`: `read_line` is *not*
-                // cancellation-safe, but it's polled in a
-                // `select_biased!` whose outgoing arm has priority. When
-                // a concurrent outgoing message preempts an in-progress
-                // `read_line`, BufReader bytes already pulled off the
-                // pipe vanish; the next read starts mid-message, JSON
-                // parse fails, and the pending response future for the
-                // request whose response was being read never resolves.
-                // From our side `conn.ext_method(...)` then awaits
-                // forever.
-                //
-                // Without this timeout the failure mode is: helper opens
-                // /sessions, fires `sessions/list`, response gets
-                // truncated → `refetch_in_flight` stuck `true` → every
-                // subsequent `sessions/changed` broadcast and 5s tick
-                // hits `if refetch_in_flight { dirty=true; return; }`
-                // and never refetches → the tab's row activity / status
-                // is frozen until the user toggles /sessions off and
-                // on (which calls `close_agents_view_for_tab` and
-                // resets the gate).
-                //
-                // 8s > the 5s periodic tick so a healthy in-flight
-                // request never gets cancelled spuriously; under the
-                // bug the worst-case visible staleness becomes
-                // ~timeout + tick ≈ 13s instead of "until next manual
-                // toggle".
-                //
-                // The proper fix lives upstream — ACP 0.12 rewrote
-                // `handle_io` into separate incoming/outgoing actors,
-                // which is cancellation-safe by construction. Until we
-                // upgrade, this timeout is the guardrail.
+                // Bound stalled responses so refetch_in_flight cannot suppress
+                // every later request indefinitely. Eight seconds allows the
+                // bound-agent rescan's five-second timeout plus local IPC overhead.
+                // Without a push, a nonvertical view may need this timeout plus
+                // the next 60-second fallback (up to about 68 seconds) to recover.
+                // Vertical helper views instead rely on pushes or explicit reads.
                 const SESSIONS_LIST_TIMEOUT: std::time::Duration =
                     std::time::Duration::from_secs(8);
                 let result =
@@ -4142,15 +4341,20 @@ fn dispatch_master_ext_request_with_yolo_timeout(
                             timeout_secs = SESSIONS_LIST_TIMEOUT.as_secs(),
                             "sessions/list timed out — likely ACP-0.10 \
                              cancellation-safety bug; unblocking refetch_in_flight \
-                             so 5s tick can retry"
+                             so the fallback tick can retry"
                         );
                         let _ = event_tx.send(AppEvent::AgentsSnapshotFailed { request_id });
                     }
                 }
             }
-            MasterExtRequest::SessionBornBound { event } => {
+            MasterExtRequest::SessionBornBound { event, wsl_distro } => {
                 const BORN_BOUND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
-                let wire = crate::session_registry::build_born_bound_request(&event);
+                let wire = match wsl_distro.as_deref() {
+                    Some(distro) => {
+                        crate::session_registry::build_born_bound_request_wsl(&event, distro)
+                    }
+                    None => crate::session_registry::build_born_bound_request(&event),
+                };
                 match tokio::time::timeout(BORN_BOUND_TIMEOUT, conn.ext_method(wire)).await {
                     Ok(Ok(response)) => tracing::debug!(
                         target: "session_hook",
@@ -4689,6 +4893,7 @@ fn dispatch_load_session_with_aliases(
                 {
                     crate::protocol::acp::model_select::forget_session(old.0.as_ref());
                     client_state.native_yolo.forget_session(old);
+                    client_state.prompt_timing.forget_session(old.0.as_ref());
                 }
                 client_state
                     .native_yolo
@@ -4705,6 +4910,12 @@ fn dispatch_load_session_with_aliases(
                 // restored conversation speaks for itself, and the in-pane
                 // resuming indicator ends when this event clears
                 // `loading_session`.
+                publish_session_telemetry_binding(
+                    &event_tx,
+                    &client_state.prompt_timing,
+                    &current_tab_id,
+                    session_id.0.as_ref(),
+                );
                 let _ = event_tx.send(AppEvent::SessionAttached {
                     tab_id: current_tab_id,
                     session_id: session_id.to_string(),
@@ -4737,6 +4948,7 @@ fn dispatch_load_session_with_aliases(
                 dispatch_load_failure(
                     use_load_failure_handler,
                     old_sid.as_ref(),
+                    req.session_id.to_string(),
                     &request_tab_id,
                     binding_generation,
                     &cwd,
@@ -4771,6 +4983,7 @@ fn dispatch_load_session_with_aliases(
                 dispatch_load_failure(
                     use_load_failure_handler,
                     old_sid.as_ref(),
+                    req.session_id.to_string(),
                     &request_tab_id,
                     binding_generation,
                     &cwd,
@@ -4798,6 +5011,7 @@ fn dispatch_load_session_with_aliases(
 async fn dispatch_load_failure(
     use_load_failure_handler: bool,
     old_sid: Option<&acp::schema::v1::SessionId>,
+    failed_sid: String,
     tab_id: &str,
     binding_generation: u64,
     cwd: &std::path::Path,
@@ -4814,6 +5028,7 @@ async fn dispatch_load_failure(
     if use_load_failure_handler {
         handle_load_failure(
             old_sid,
+            failed_sid,
             tab_id.to_string(),
             binding_generation,
             cwd.to_path_buf(),
@@ -4900,6 +5115,7 @@ fn dispatch_new_session_with_aliases(
             let old_str = old.to_string();
             crate::protocol::acp::model_select::forget_session(&old_str);
             client_state.native_yolo.forget_session(old);
+            client_state.prompt_timing.forget_session(&old_str);
             template_memo.forget(&old_str).await;
         }
 
@@ -4942,14 +5158,16 @@ fn dispatch_new_session_with_aliases(
             );
             return;
         }
-        let Some(current_tab_id) = current_tab_binding_operation(
+        if current_tab_binding_operation(
             &tab_aliases,
             &tab_binding_generations,
             &request_tab_id,
             binding_generation,
-        ) else {
+        )
+        .is_none()
+        {
             return;
-        };
+        }
 
         let new_sid = new_session.session_id.clone();
         if is_agent_pane {
@@ -4965,16 +5183,29 @@ fn dispatch_new_session_with_aliases(
                 pane_session_id = %pane_session_id,
                 "recording agent-pane session origin (new_session_for_tab)",
             );
-            crate::agent_pane_origin::append_default(new_sid.0.as_ref(), pane_for_index);
+            record_agent_pane_origin(&client_state, new_sid.0.as_ref(), pane_for_index).await;
         }
+        let mut bindings = tab_to_session.lock().await;
+        let Some(current_tab_id) = current_tab_binding_operation(
+            &tab_aliases,
+            &tab_binding_generations,
+            &request_tab_id,
+            binding_generation,
+        ) else {
+            return;
+        };
+        bindings.insert(current_tab_id.clone(), new_sid.clone());
+        drop(bindings);
         let (available_models, current_model_id) =
             crate::protocol::acp::model_select::models_from_new_session(&new_session);
         record_native_yolo(&new_session, &client_state);
-        tab_to_session
-            .lock()
-            .await
-            .insert(current_tab_id.clone(), new_sid.clone());
 
+        publish_session_telemetry_binding(
+            &event_tx,
+            &client_state.prompt_timing,
+            &current_tab_id,
+            new_sid.0.as_ref(),
+        );
         let _ = event_tx.send(AppEvent::SessionAttached {
             tab_id: current_tab_id,
             session_id: new_sid.to_string(),
@@ -5019,10 +5250,14 @@ async fn dispatch_drop_session_with_aliases(
         let old_str = old.to_string();
         crate::protocol::acp::model_select::forget_session(&old_str);
         client_state.native_yolo.forget_session(&old);
+        client_state.prompt_timing.forget_session(&old_str);
         template_memo.forget(&old_str).await;
     }
 
     if !req.notify_master {
+        // Master handles reset_tab_session against its authoritative route.
+        // A stale callback must not close by ID: a newer load can already
+        // own that same ID in master before it appears in our binding map.
         return None;
     }
 
@@ -5337,6 +5572,19 @@ async fn complete_transport_shutdown(
     exit
 }
 
+fn publish_session_telemetry_binding(
+    event_tx: &mpsc::UnboundedSender<AppEvent>,
+    timing: &PromptTimingState,
+    tab_id: &str,
+    session_id: &str,
+) {
+    let _ = event_tx.send(AppEvent::SessionTelemetryBound {
+        tab_id: tab_id.to_string(),
+        session_id: session_id.to_string(),
+        observation_id: timing.observation_id(session_id),
+    });
+}
+
 fn publish_prompt_cancellation_settled(
     cleanup: &mut PromptDispatchCleanup,
     event_tx: &mpsc::UnboundedSender<AppEvent>,
@@ -5585,16 +5833,18 @@ async fn dispatch_prompt_body(
                 publish_prompt_cancellation_settled(&mut cleanup, &event_tx_task, prompt_id, false);
                 return;
             }
-            let Some(current_tab_key) = current_tab_binding_operation(
+            if current_tab_binding_operation(
                 &tab_aliases_task,
                 &tab_binding_generations_task,
                 &binding_tab_id,
                 binding_generation,
-            ) else {
+            )
+            .is_none()
+            {
                 cancellation.cancelled().await;
                 publish_prompt_cancellation_settled(&mut cleanup, &event_tx_task, prompt_id, false);
                 return;
-            };
+            }
             let new_sid = new_session.session_id.clone();
             if is_agent_pane {
                 let pane_session_id = std::env::var("WT_SESSION").unwrap_or_default();
@@ -5609,8 +5859,28 @@ async fn dispatch_prompt_body(
                     pane_session_id = %pane_session_id,
                     "recording agent-pane session origin (lazy_create_on_first_prompt)",
                 );
-                crate::agent_pane_origin::append_default(new_sid.0.as_ref(), pane_for_index);
+                record_agent_pane_origin(&client_task.state, new_sid.0.as_ref(), pane_for_index)
+                    .await;
             }
+            let mut bindings = tab_to_session_task.lock().await;
+            let current_tab_key = current_tab_binding_operation(
+                &tab_aliases_task,
+                &tab_binding_generations_task,
+                &binding_tab_id,
+                binding_generation,
+            );
+            let Some(current_tab_key) = current_tab_key else {
+                drop(bindings);
+                cancellation.cancelled().await;
+                publish_prompt_cancellation_settled(&mut cleanup, &event_tx_task, prompt_id, false);
+                return;
+            };
+            if cancellation.is_cancelled() {
+                publish_prompt_cancellation_settled(&mut cleanup, &event_tx_task, prompt_id, false);
+                return;
+            }
+            bindings.insert(current_tab_key.clone(), new_sid.clone());
+            drop(bindings);
             let (available_models, current_model_id) =
                 crate::protocol::acp::model_select::models_from_new_session(&new_session);
             record_native_yolo(&new_session, &client_task.state);
@@ -5628,10 +5898,12 @@ async fn dispatch_prompt_body(
                 .state
                 .native_yolo
                 .reserve_operation(new_sid.clone(), enabled);
-            tab_to_session_task
-                .lock()
-                .await
-                .insert(current_tab_key.clone(), new_sid.clone());
+            publish_session_telemetry_binding(
+                &event_tx_task,
+                &prompt_timing_task,
+                &current_tab_key,
+                new_sid.0.as_ref(),
+            );
             let _ = event_tx_task.send(AppEvent::SessionAttached {
                 tab_id: current_tab_key.clone(),
                 session_id: new_sid.to_string(),
@@ -5809,6 +6081,8 @@ async fn dispatch_prompt_body(
             &shell_mgr_task,
             wt_connected,
             prompt.pane_context.as_ref(),
+            prompt.autofix_snapshot.as_ref(),
+            Some(&conn_task),
         )
         .await;
         let _ = event_tx_task.send(AppEvent::PromptTemplateLoaded { name });
@@ -5912,6 +6186,10 @@ async fn dispatch_prompt_body(
     };
     let telemetry_is_byok = prompt.is_byok();
     let telemetry_agent_id = prompt.agent_id().to_string();
+    let telemetry_reattached = prompt.was_reattached_at_dispatch(&telemetry_session_id);
+    let telemetry_restore = telemetry_reattached
+        .then_some(prompt.restore_identity)
+        .flatten();
     let telemetry_prompt_id = prompt.id;
     let telemetry_is_agent_command = prompt.is_agent_command();
     let prompt_started = Arc::new(AtomicBool::new(false));
@@ -5954,6 +6232,7 @@ async fn dispatch_prompt_body(
                 if should_send {
                     prompt_started.store(true, Ordering::Release);
                     if telemetry_is_agent_command {
+                        crate::telemetry::log_agent_provided_slash_command_used();
                         tracing::info!(
                             target: "acp",
                             prompt_id = telemetry_prompt_id,
@@ -5963,14 +6242,23 @@ async fn dispatch_prompt_body(
                         );
                     }
                     telemetry_timing.mark_prompt_sent(&telemetry_session_id);
-                    crate::telemetry::log_agent_prompt_sent(
-                        &telemetry_session_id,
-                        telemetry_prompt_len,
-                        telemetry_is_autofix,
-                        telemetry_source,
-                        telemetry_is_byok,
-                        &telemetry_agent_id,
-                    );
+                    let user_prompt_ordinal = telemetry_timing
+                        .record_user_prompt_dispatch(&telemetry_session_id, telemetry_is_autofix);
+                    if let Some(identity) = telemetry_timing.telemetry_identity(&telemetry_session_id, telemetry_is_autofix) {
+                        crate::telemetry::log_agent_prompt_sent(
+                            telemetry_prompt_len,
+                            telemetry_is_autofix,
+                            telemetry_source,
+                            telemetry_is_byok,
+                            &telemetry_agent_id,
+                            telemetry_reattached,
+                            user_prompt_ordinal,
+                            identity,
+                            telemetry_restore,
+                        );
+                    } else {
+                        tracing::error!(target: "telemetry", "dispatched prompt has no timing identity");
+                    }
                 }
                 should_send
             }
@@ -5986,11 +6274,6 @@ async fn dispatch_prompt_body(
             // session and keep its future alive until the producer resolves.
             let started = prompt_started.load(Ordering::Acquire);
             tracing::info!(target: "acp_cancel", session_id = %prompt_session_id_str, "waiting for cancelled prompt to quiesce");
-            let _ = prompt_timing_task.complete(
-                &prompt_session_id_str,
-                false,
-                Some("cancelled"),
-            );
             if started {
                 if let Err(e) = conn_task
                     .cancel(acp::schema::v1::CancelNotification::new(prompt_session_id.clone()))
@@ -6002,11 +6285,24 @@ async fn dispatch_prompt_body(
                 // not synthesize completion on a timeout unless master can
                 // atomically retire this exact session; otherwise late output
                 // can be attached to the next turn on the same session.
-                let _ = (&mut prompt_fut).await;
+                let result = (&mut prompt_fut).await;
+                let success = result.is_ok();
+                let error = result.err().map(|error| error.to_string());
+                let _ = prompt_timing_task.complete(
+                    &prompt_session_id_str,
+                    success,
+                    error.as_deref(),
+                );
                 // Some providers flush trailing chunks just after returning
                 // PromptResponse, so a scheduler yield is not a sufficient
                 // compatibility drain here.
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            } else {
+                let _ = prompt_timing_task.complete(
+                    &prompt_session_id_str,
+                    false,
+                    Some("cancelled"),
+                );
             }
             publish_prompt_cancellation_settled(
                 &mut cleanup,
@@ -6537,6 +6833,8 @@ mod tests {
             standard_usage_sessions: Mutex::new(HashSet::new()),
             proposal_channels: manager,
             hidden_tool_calls: Mutex::new(HashMap::new()),
+            origin_scope: std::sync::OnceLock::new(),
+            origin_store: Default::default(),
         });
         (WtaClient { state }, event_rx)
     }
@@ -6716,6 +7014,7 @@ mod tests {
                 format!("intellterm_0123456789abcdef/{}", tool.name()),
                 format!("Use MCP tool: intellterm_0123456789abcdef/{}", tool.name()),
                 format!("intellterm_0123456789abcdef-{}", tool.name()),
+                format!("intellterm_0123456789abcdef_{}", tool.name()),
                 format!("mcp__intellterm_0123456789abcdef__{}", tool.name()),
             ] {
                 let manager = Arc::new(
@@ -6805,6 +7104,7 @@ mod tests {
                 format!("{server_name}/{name}"),
                 format!("Use MCP tool: {server_name}/{name}"),
                 format!("{server_name}-{name}"),
+                format!("{server_name}_{name}"),
                 format!("mcp__{server_name}__{name}"),
             ] {
                 for source in ["permission", "tool-call", "tool-call-update"] {
@@ -7450,6 +7750,7 @@ mod tests {
             for title in [
                 format!("{dynamic}/{name}"),
                 format!("{dynamic}-{name}"),
+                format!("{dynamic}_{name}"),
                 format!("Use MCP tool: {dynamic}/{name}"),
                 format!("mcp__{dynamic}__{name}"),
             ] {
@@ -7479,6 +7780,11 @@ mod tests {
             "intellterm_01234567890123456789/run_command_in_current_shell",
             "intellterm_0123456789abcde/run_command_in_current_shell",
             "intellterm_0123456789abcdeA/run_command_in_current_shell",
+            "intellterm_0123456789abcde_run_command_in_current_shell",
+            "intellterm_0123456789abcdefextra_run_command_in_current_shell",
+            "intellterm_0123456789abcdeA_run_command_in_current_shell",
+            "intellterm_0123456789abcdef__run_command_in_current_shell",
+            "intellterm_0123456789abcdef_request_terminal_actions",
             "Use MCP tool: other/run_command_in_current_shell",
             "Use MCP tool: intelligent_terminal/terminal_send",
             "Use MCP tool: intelligent_terminal/terminal_open",
@@ -7785,7 +8091,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn soft_stop_emits_message_end_then_soft_stop() {
+    async fn soft_stop_prompt_completion_emits_outcome_before_message_end() {
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
         let prompt_timing = PromptTimingState::default();
 
@@ -7798,22 +8104,21 @@ mod tests {
         )
         .await;
 
-        // Order matters: the turn-closing AgentMessageEnd must land first so the
-        // soft-stop notice appends after the agent's streamed content.
-        match event_rx.try_recv() {
-            Ok(AppEvent::AgentMessageEnd { session_id }) => {
-                assert_eq!(session_id, "test-session");
-            }
-            Ok(_) => panic!("expected AgentMessageEnd first"),
-            Err(err) => panic!("expected AgentMessageEnd first, got channel error: {err}"),
-        }
+        // The queue must observe the outcome before End releases the turn.
         match event_rx.try_recv() {
             Ok(AppEvent::AgentSoftStop { session_id, reason }) => {
                 assert_eq!(session_id, "test-session");
                 assert_eq!(reason, SoftStopReason::Refusal);
             }
-            Ok(_) => panic!("expected AgentSoftStop second"),
-            Err(err) => panic!("expected AgentSoftStop second, got channel error: {err}"),
+            Ok(_) => panic!("expected AgentSoftStop first"),
+            Err(err) => panic!("expected AgentSoftStop first, got channel error: {err}"),
+        }
+        match event_rx.try_recv() {
+            Ok(AppEvent::AgentMessageEnd { session_id }) => {
+                assert_eq!(session_id, "test-session");
+            }
+            Ok(_) => panic!("expected AgentMessageEnd second"),
+            Err(err) => panic!("expected AgentMessageEnd second, got channel error: {err}"),
         }
         assert!(event_rx.try_recv().is_err());
     }
@@ -7989,6 +8294,8 @@ mod tests {
                     crate::agent_tools::action_proposal::channel::ProposalChannelManager::new(),
                 ),
                 hidden_tool_calls: std::sync::Mutex::new(std::collections::HashMap::new()),
+                origin_scope: std::sync::OnceLock::new(),
+                origin_store: Default::default(),
             });
             (WtaClient { state }, rx)
         }
@@ -8031,7 +8338,10 @@ mod tests {
             client.ext_notification(ext).await.unwrap();
 
             match rx.try_recv() {
-                Ok(AppEvent::AliveSessionRemoved(got)) => assert_eq!(got, sid),
+                Ok(AppEvent::AliveSessionRemoved(got)) => {
+                    assert_eq!(got.session_id, sid);
+                    assert!(got.history_key.is_none());
+                }
                 other => panic!(
                     "expected AliveSessionRemoved, got something else: {}",
                     match &other {

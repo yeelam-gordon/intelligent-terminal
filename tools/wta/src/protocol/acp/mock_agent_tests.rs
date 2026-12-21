@@ -57,6 +57,7 @@ enum MockBehavior {
     StreamTwoChunks,
     /// Keep the prompt request in flight briefly so cancellation can race it.
     DelayedReply,
+    ControlledReply,
     /// Reject the prompt before accepting the provider command.
     RejectPrompt,
     /// Return a provider-level refusal without accepting the command.
@@ -80,6 +81,7 @@ struct MockAgent {
     seen_prompts: Arc<Mutex<Vec<String>>>,
     /// Side-channel: number of `session/cancel` notifications received.
     seen_cancels: Arc<AtomicUsize>,
+    prompt_release: Arc<tokio::sync::Notify>,
     /// Side-channel: every image content block (mime, base64 data) that reached
     /// the agent on the wire — used by the Alt+V image-paste integration test.
     seen_images: Arc<Mutex<Vec<(String, String)>>>,
@@ -481,6 +483,9 @@ impl MockAgent {
                 MockBehavior::DelayedReply => {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
+                MockBehavior::ControlledReply => {
+                    self.prompt_release.notified().await;
+                }
                 MockBehavior::RejectPrompt
                 | MockBehavior::RefusePrompt
                 | MockBehavior::CancelPrompt => {
@@ -549,6 +554,8 @@ fn connect_with(
             crate::agent_tools::action_proposal::channel::ProposalChannelManager::new(),
         ),
         hidden_tool_calls: Mutex::new(HashMap::new()),
+        origin_scope: std::sync::OnceLock::new(),
+        origin_store: Default::default(),
     });
     let wta = WtaClient { state };
 
@@ -560,6 +567,7 @@ fn connect_with(
         behavior,
         seen_prompts: seen_prompts.clone(),
         seen_cancels: Arc::new(AtomicUsize::new(0)),
+        prompt_release: Arc::new(tokio::sync::Notify::new()),
         seen_images: Arc::new(Mutex::new(Vec::new())),
         permission_outcome: permission_outcome.clone(),
         closed_sessions: Arc::new(Mutex::new(Vec::new())),
@@ -706,6 +714,19 @@ fn spawn_mock_pair(
                                 responder,
                                 m.set_session_mode(a).await.map(R::SetSessionModeResponse),
                             ),
+                            Q::PromptRequest(a)
+                                if matches!(m.behavior, MockBehavior::ControlledReply) =>
+                            {
+                                // Keep the mock's receive loop available for session/cancel.
+                                tokio::task::spawn_local(async move {
+                                    conn::respond_enum(
+                                        responder,
+                                        m.prompt(a).await.map(R::PromptResponse),
+                                    )
+                                    .expect("gated prompt response failed");
+                                });
+                                Ok(())
+                            }
                             Q::PromptRequest(a) => conn::respond_enum(
                                 responder,
                                 m.prompt(a).await.map(R::PromptResponse),
@@ -925,12 +946,14 @@ pub(crate) struct DispatchHarness {
         Arc<crate::agent_tools::action_proposal::channel::ProposalChannelManager>,
     pub seen_prompts: Arc<Mutex<Vec<String>>>,
     pub seen_cancels: Arc<AtomicUsize>,
+    pub prompt_release: Arc<tokio::sync::Notify>,
     pub permission_outcome: Arc<Mutex<Option<String>>>,
     /// Agent-side record of every image content block (mime, base64) assembled
     /// onto the wire — the Alt+V image-paste assertion target.
     pub seen_images: Arc<Mutex<Vec<(String, String)>>>,
     pub seen_config_updates: Arc<Mutex<Vec<(String, String)>>>,
     pub close_tab_requests: Arc<Mutex<Vec<String>>>,
+    pub closed_sessions: Arc<Mutex<Vec<String>>>,
     /// Flip to `true` before dispatching to make the mock's `new_session`
     /// fail, exercising the dispatcher's session-establishment error path.
     pub fail_new_session: Arc<AtomicBool>,
@@ -976,11 +999,14 @@ fn connect_for_dispatch(behavior: MockBehavior) -> DispatchHarness {
         standard_usage_sessions: Mutex::new(HashSet::new()),
         proposal_channels: Arc::clone(&proposal_channels),
         hidden_tool_calls: Mutex::new(HashMap::new()),
+        origin_scope: std::sync::OnceLock::new(),
+        origin_store: Default::default(),
     });
     let wta = WtaClient { state };
 
     let seen_prompts = Arc::new(Mutex::new(Vec::new()));
     let seen_cancels = Arc::new(AtomicUsize::new(0));
+    let prompt_release = Arc::new(tokio::sync::Notify::new());
     let seen_images = Arc::new(Mutex::new(Vec::new()));
     let permission_outcome = Arc::new(Mutex::new(None));
     let closed_sessions = Arc::new(Mutex::new(Vec::new()));
@@ -1008,6 +1034,7 @@ fn connect_for_dispatch(behavior: MockBehavior) -> DispatchHarness {
         behavior,
         seen_prompts: seen_prompts.clone(),
         seen_cancels: seen_cancels.clone(),
+        prompt_release: Arc::clone(&prompt_release),
         seen_images: seen_images.clone(),
         permission_outcome: permission_outcome.clone(),
         closed_sessions: closed_sessions.clone(),
@@ -1043,10 +1070,12 @@ fn connect_for_dispatch(behavior: MockBehavior) -> DispatchHarness {
         proposal_channels,
         seen_prompts,
         seen_cancels,
+        prompt_release,
         permission_outcome,
         seen_images,
         seen_config_updates,
         close_tab_requests,
+        closed_sessions,
         fail_new_session,
         block_new_session,
         new_session_started,
@@ -1088,11 +1117,23 @@ fn test_prompt(id: u64, text: &str, is_autofix: bool) -> PromptSubmission {
         pane_context: None,
         submitted_at_unix_s: 0.0,
         autofix_text_kind: is_autofix.then_some(AutofixTextKind::UserRequest),
+        autofix_snapshot: None,
         agent_command: false,
         images: Vec::new(),
         is_byok: false,
         agent_id: "copilot".to_string(),
+        reattached_session_id: None,
+        restore_identity: None,
     }
+}
+
+#[test]
+fn reattached_prompt_matches_the_dispatched_session() {
+    let prompt =
+        test_prompt(1, "hello", false).with_reattached_session(Some("surviving-session".into()));
+    assert!(prompt.was_reattached_at_dispatch("surviving-session"));
+    assert!(!prompt.was_reattached_at_dispatch("replacement-session"));
+    assert!(!test_prompt(2, "hello", false).was_reattached_at_dispatch("surviving-session"));
 }
 
 fn record_copilot_yolo_state(
@@ -3779,6 +3820,316 @@ async fn setup_unwind_still_publishes_transport_retired() {
 }
 
 #[tokio::test]
+async fn bootstrap_gate_rejects_reset_queued_during_origin_append_on_live_transport() {
+    use super::{bootstrap_tab_was_dropped, record_agent_pane_origin};
+    use crate::agent_pane_origin::{load_index_from, OriginScope};
+    use crate::agent_sessions::SessionLocation;
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let h = connect_for_dispatch(MockBehavior::Reply);
+            let scope = OriginScope::new("copilot", SessionLocation::Host, None).unwrap();
+            h.client.state.origin_scope.set(scope.clone()).unwrap();
+            let path = std::env::current_dir().unwrap().join(format!(
+                "bootstrap-origin-test-{}.jsonl",
+                uuid::Uuid::new_v4()
+            ));
+            let lock = std::fs::File::create(&path).unwrap();
+            lock.lock().unwrap();
+            let started = h.client.state.origin_store.set_test_path(path.clone());
+            let (drop_tx, mut drop_rx) = mpsc::unbounded_channel();
+            let aliases = Arc::new(Mutex::new(HashMap::from([(
+                "before-drag".into(),
+                "owner".into(),
+            )])));
+            let mut pending = std::collections::VecDeque::new();
+            drop_tx
+                .send(DropSessionRequest {
+                    tab_id: "sibling".into(),
+                    notify_master: true,
+                })
+                .unwrap();
+            assert!(!bootstrap_tab_was_dropped(
+                "owner",
+                &aliases,
+                &mut drop_rx,
+                &mut pending
+            ));
+            let sid = h
+                .conn
+                .new_session(acp::schema::v1::NewSessionRequest::new("."))
+                .await
+                .unwrap()
+                .session_id;
+            let ((), ()) = tokio::join!(
+                record_agent_pane_origin(&h.client.state, sid.0.as_ref(), None),
+                async {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+                        .await
+                        .expect("bootstrap append did not start");
+                    drop_tx
+                        .send(DropSessionRequest {
+                            tab_id: "before-drag".into(),
+                            notify_master: false,
+                        })
+                        .unwrap();
+                    drop(lock);
+                }
+            );
+            assert!(
+                !h.conn.transport_ended(),
+                "reset must not close the transport"
+            );
+            assert!(bootstrap_tab_was_dropped(
+                "owner",
+                &aliases,
+                &mut drop_rx,
+                &mut pending
+            ));
+            assert!(load_index_from(&path).contains_key(&scope.row_key(sid.0.as_ref()).unwrap()));
+            assert_eq!(pending.pop_front().unwrap().tab_id, "sibling");
+            assert_eq!(pending.pop_front().unwrap().tab_id, "before-drag");
+            std::fs::remove_file(path).unwrap();
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn new_session_waits_for_origin_append_and_rechecks_tab_binding() {
+    use crate::agent_pane_origin::{load_index_from, OriginScope};
+    use crate::agent_sessions::SessionLocation;
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            enum Case {
+                Success,
+                Reset,
+                FallbackReset,
+                LazyReset,
+                SameIdReload,
+                Timeout,
+            }
+            use Case::*;
+            for case in [
+                Reset,
+                FallbackReset,
+                LazyReset,
+                SameIdReload,
+                Timeout,
+                Success,
+            ] {
+                let reset = !matches!(case, Success | Timeout);
+                let mut h = connect_for_dispatch(MockBehavior::Reply);
+                let scope = OriginScope::new("copilot", SessionLocation::Host, None).unwrap();
+                h.client.state.origin_scope.set(scope.clone()).unwrap();
+                let path = std::env::current_dir()
+                    .unwrap()
+                    .join(format!("acp-origin-test-{}.jsonl", uuid::Uuid::new_v4()));
+                let lock = std::fs::File::create(&path).unwrap();
+                lock.lock().unwrap();
+                let started = h.client.state.origin_store.set_test_path(path.clone());
+                let (tab_to_session, in_flight, memo) = fresh_dispatch_state();
+                let aliases = Arc::new(Mutex::new(HashMap::new()));
+                let generations = Arc::new(Mutex::new(HashMap::new()));
+                let prompt = test_prompt(1, "must not run", false);
+                let cancellation = prompt.cancellation.clone();
+                let task = match case {
+                    FallbackReset => {
+                        h.fail_load_session.store(true, Ordering::SeqCst);
+                        dispatch_load_session_with_aliases(
+                            LoadSessionForTab {
+                                tab_id: "0".into(),
+                                session_id: "unavailable".into(),
+                                cwd: None,
+                            },
+                            &h.conn,
+                            &tab_to_session,
+                            &aliases,
+                            &generations,
+                            &h.event_tx,
+                            Arc::clone(&h.client.state),
+                            true,
+                            true,
+                            std::time::Duration::from_secs(5),
+                            &h.proposal_channels,
+                            false,
+                        )
+                    }
+                    LazyReset => {
+                        dispatch_prompt_with_aliases(
+                            prompt,
+                            &h.conn,
+                            &tab_to_session,
+                            &memo,
+                            &in_flight,
+                            &aliases,
+                            &generations,
+                            &h.event_tx,
+                            &h.shell_mgr,
+                            &h.prompt_timing,
+                            &h.client,
+                            &PromptUsageIdentity::default(),
+                            false,
+                            true,
+                            false,
+                            &h.proposal_channels,
+                        )
+                        .unwrap()
+                        .handle
+                    }
+                    _ => dispatch_new_session_with_aliases(
+                        NewSessionForTab {
+                            tab_id: "0".into(),
+                            cwd: None,
+                        },
+                        &h.conn,
+                        &tab_to_session,
+                        &aliases,
+                        &generations,
+                        &memo,
+                        &h.event_tx,
+                        Arc::clone(&h.client.state),
+                        true,
+                        false,
+                        "OriginAppendTest",
+                        &h.proposal_channels,
+                        false,
+                    ),
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+                    .await
+                    .expect("ACP callback did not reach persistence");
+                assert!(tab_to_session.lock().await.is_empty());
+                while let Ok(event) = h.event_rx.try_recv() {
+                    assert!(!matches!(event, AppEvent::SessionAttached { .. }));
+                }
+                if reset {
+                    cancellation.cancel();
+                    dispatch_drop_session_with_aliases(
+                        DropSessionRequest {
+                            tab_id: "0".into(),
+                            notify_master: false,
+                        },
+                        &h.conn,
+                        &tab_to_session,
+                        &aliases,
+                        &generations,
+                        &memo,
+                        &h.client.state,
+                    )
+                    .await;
+                }
+                let reload = if matches!(case, SameIdReload) {
+                    // Master pre-registers the load's route before replying. The
+                    // helper map cannot identify that ownership during this gap.
+                    h.block_load_session.store(true, Ordering::SeqCst);
+                    let reload = dispatch_load_session_with_aliases(
+                        LoadSessionForTab {
+                            tab_id: "0".into(),
+                            session_id: "mock-session-1".into(),
+                            cwd: None,
+                        },
+                        &h.conn,
+                        &tab_to_session,
+                        &aliases,
+                        &generations,
+                        &h.event_tx,
+                        Arc::clone(&h.client.state),
+                        true,
+                        true,
+                        std::time::Duration::from_secs(5),
+                        &h.proposal_channels,
+                        false,
+                    );
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        h.load_session_started.notified(),
+                    )
+                    .await
+                    .unwrap();
+                    Some(reload)
+                } else {
+                    None
+                };
+                // Only the timeout case must finish binding with the file still locked.
+                let held = matches!(case, Timeout).then_some(lock);
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    if held.is_some() {
+                        // This request's budget includes time behind the locked first write.
+                        super::record_agent_pane_origin(&h.client.state, "queued", Some("pane"))
+                            .await;
+                    }
+                    task.await
+                })
+                .await
+                .unwrap()
+                .unwrap();
+                let mut attached = None;
+                while let Ok(event) = h.event_rx.try_recv() {
+                    if held.is_some() {
+                        assert!(!matches!(event, AppEvent::AgentPaneOriginRecorded { .. }));
+                    }
+                    if let AppEvent::SessionAttached { session_id, .. } = event {
+                        assert!(attached.replace(session_id).is_none());
+                    }
+                }
+                if reset {
+                    assert!(attached.is_none());
+                    assert!(!tab_to_session.lock().await.contains_key("0"));
+                    assert!(h.seen_prompts.lock().unwrap().is_empty());
+                    assert!(h.close_tab_requests.lock().unwrap().is_empty());
+                    assert!(load_index_from(&path)
+                        .contains_key(&scope.row_key("mock-session-1").unwrap()));
+                    assert!(h.closed_sessions.lock().unwrap().is_empty());
+                    if let Some(reload) = reload {
+                        h.load_session_release.notify_one();
+                        reload.await.unwrap();
+                        assert_eq!(
+                            tab_to_session.lock().await["0"].0.as_ref(),
+                            "mock-session-1"
+                        );
+                        assert!(h.closed_sessions.lock().unwrap().is_empty());
+                    }
+                } else {
+                    let sid = attached.expect("session should attach even if the lock is held");
+                    assert!(h.closed_sessions.lock().unwrap().is_empty());
+                    assert_eq!(tab_to_session.lock().await["0"].0.as_ref(), sid);
+                    if let Some(lock) = held {
+                        assert_eq!(lock.metadata().unwrap().len(), 0);
+                        drop(lock);
+                        crate::agent_pane_origin::flush_agent_pane_origins().await;
+                        let records: Vec<_> = std::fs::read_to_string(&path)
+                            .unwrap()
+                            .lines()
+                            .map(|line| {
+                                serde_json::from_str::<serde_json::Value>(line).unwrap()
+                                    ["session_id"]
+                                    .as_str()
+                                    .unwrap()
+                                    .to_owned()
+                            })
+                            .collect();
+                        assert_eq!(records, ["mock-session-1", "queued"]);
+                        let mut completions = 0;
+                        while let Ok(event) = h.event_rx.try_recv() {
+                            if let AppEvent::AgentPaneOriginRecorded { pane_id, key } = event {
+                                if key.session_id == "queued" {
+                                    assert_eq!(pane_id, "pane");
+                                    completions += 1;
+                                }
+                            }
+                        }
+                        assert_eq!(completions, 1);
+                    }
+                    assert!(load_index_from(&path).contains_key(&scope.row_key(&sid).unwrap()));
+                }
+                std::fs::remove_file(path).unwrap();
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn tab_reset_invalidates_queued_and_in_progress_session_operations() {
     let local = tokio::task::LocalSet::new();
     local
@@ -3838,6 +4189,7 @@ async fn tab_reset_invalidates_queued_and_in_progress_session_operations() {
 
 #[tokio::test]
 async fn cancelled_queued_prompt_never_reaches_provider_or_creates_session() {
+    crate::telemetry::capture::take();
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -3880,16 +4232,19 @@ async fn cancelled_queued_prompt_never_reaches_provider_or_creates_session() {
             assert!(tab_to_session.lock().await.is_empty());
             assert!(in_flight.lock().unwrap().is_empty());
             task.handle.await.expect("settlement task failed");
+            assert!(crate::telemetry::capture::take().is_empty());
         })
         .await;
 }
 
 #[tokio::test]
 async fn started_prompt_cancels_its_resolved_session_before_app_attaches_it() {
+    use crate::telemetry::capture::{self, Event};
+    capture::take();
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
-            let h = connect_for_dispatch(MockBehavior::DelayedReply);
+            let h = connect_for_dispatch(MockBehavior::ControlledReply);
             h.conn
                 .initialize(acp::schema::v1::InitializeRequest::new(
                     acp::schema::ProtocolVersion::LATEST,
@@ -3926,7 +4281,26 @@ async fn started_prompt_cancels_its_resolved_session_before_app_attaches_it() {
             })
             .await
             .expect("prompt did not start");
+            let identity = h
+                .prompt_timing
+                .telemetry_identity("mock-session-1", false)
+                .expect("sent prompt must retain its tracker");
             cancellation.cancel();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while h.seen_cancels.load(Ordering::SeqCst) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("provider did not receive cancellation");
+            assert!(!task.handle.is_finished());
+            assert_eq!(
+                h.prompt_timing.telemetry_identity("mock-session-1", false),
+                Some(identity),
+                "requesting cancellation must not finish the RPC timing"
+            );
+            assert!(capture::take().is_empty());
+            h.prompt_release.notify_one();
 
             let mut attached_seen = false;
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -3966,6 +4340,14 @@ async fn started_prompt_cancels_its_resolved_session_before_app_attaches_it() {
                 "session attachment remained queued in App events"
             );
             assert_eq!(h.seen_cancels.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                capture::take(),
+                vec![Event::AgentResponseComplete(identity, true)]
+            );
+            assert!(h
+                .prompt_timing
+                .telemetry_identity("mock-session-1", false)
+                .is_none());
         })
         .await;
 }
@@ -4199,6 +4581,21 @@ async fn dispatch_new_session_creates_binds_and_emits_attached() {
             );
 
             match tokio::time::timeout(std::time::Duration::from_secs(5), event_rx.recv()).await {
+                Ok(Some(AppEvent::SessionTelemetryBound {
+                    tab_id,
+                    session_id,
+                    observation_id,
+                })) => {
+                    assert_eq!(tab_id, "t1");
+                    assert_eq!(session_id, "mock-session-1");
+                    assert_eq!(
+                        observation_id,
+                        h.client.state.prompt_timing.observation_id(&session_id)
+                    );
+                }
+                _ => panic!("expected SessionTelemetryBound before SessionAttached"),
+            }
+            match tokio::time::timeout(std::time::Duration::from_secs(5), event_rx.recv()).await {
                 Ok(Some(AppEvent::SessionAttached {
                     tab_id, session_id, ..
                 })) => {
@@ -4300,6 +4697,21 @@ async fn dispatch_new_session_replaces_old_binding() {
             );
 
             match tokio::time::timeout(std::time::Duration::from_secs(5), event_rx.recv()).await {
+                Ok(Some(AppEvent::SessionTelemetryBound {
+                    tab_id,
+                    session_id,
+                    observation_id,
+                })) => {
+                    assert_eq!(tab_id, "t1");
+                    assert_eq!(session_id, "mock-session-1");
+                    assert_eq!(
+                        observation_id,
+                        h.client.state.prompt_timing.observation_id(&session_id)
+                    );
+                }
+                _ => panic!("expected SessionTelemetryBound before SessionAttached"),
+            }
+            match tokio::time::timeout(std::time::Duration::from_secs(5), event_rx.recv()).await {
                 Ok(Some(AppEvent::SessionAttached { session_id, .. })) => {
                     assert_eq!(session_id, "mock-session-1");
                 }
@@ -4343,6 +4755,21 @@ async fn dispatch_load_session_binds_and_emits_attached() {
                 false,
             );
 
+            match tokio::time::timeout(std::time::Duration::from_secs(5), event_rx.recv()).await {
+                Ok(Some(AppEvent::SessionTelemetryBound {
+                    tab_id,
+                    session_id,
+                    observation_id,
+                })) => {
+                    assert_eq!(tab_id, "t1");
+                    assert_eq!(session_id, "hist-sess-7");
+                    assert_eq!(
+                        observation_id,
+                        h.client.state.prompt_timing.observation_id(&session_id)
+                    );
+                }
+                _ => panic!("expected SessionTelemetryBound before SessionAttached"),
+            }
             match tokio::time::timeout(std::time::Duration::from_secs(5), event_rx.recv()).await {
                 Ok(Some(AppEvent::SessionAttached {
                     tab_id, session_id, ..
@@ -4445,20 +4872,93 @@ async fn dispatch_load_session_failure_handler_restores_prior_binding() {
                 false,
             );
 
-            match tokio::time::timeout(std::time::Duration::from_secs(5), event_rx.recv()).await {
-                Ok(Some(AppEvent::TabError { tab_id, message })) => {
-                    assert_eq!(tab_id, "t1");
-                    assert!(
-                        message.contains("Failed to resume session"),
-                        "unexpected error message: {message}"
-                    );
+            let mut saw_resume_failed = false;
+            let mut saw_tab_error = false;
+            for _ in 0..4 {
+                match tokio::time::timeout(std::time::Duration::from_secs(5), event_rx.recv()).await
+                {
+                    Ok(Some(AppEvent::AgentSessionEvent(
+                        crate::agent_sessions::SessionEvent::ResumeFailed { key, reason },
+                    ))) => {
+                        assert_eq!(key, "hist-sess-7");
+                        assert!(reason.contains("Failed to resume session"));
+                        saw_resume_failed = true;
+                    }
+                    Ok(Some(AppEvent::TabError { tab_id, message })) => {
+                        assert_eq!(tab_id, "t1");
+                        assert!(
+                            message.contains("Failed to resume session"),
+                            "unexpected error message: {message}"
+                        );
+                        saw_tab_error = true;
+                    }
+                    Ok(Some(_)) => {}
+                    _ => break,
                 }
-                _ => panic!("expected TabError"),
+                if saw_resume_failed && saw_tab_error {
+                    break;
+                }
             }
+            assert!(saw_resume_failed, "expected ResumeFailed");
+            assert!(saw_tab_error, "expected TabError");
             assert_eq!(
                 tab_to_session.lock().await.get("t1").map(|s| s.to_string()),
                 Some("old-sess".to_string()),
                 "failure handler must restore the prior session binding"
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn stale_load_failure_does_not_rollback_newer_binding_operation() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let h = connect_for_dispatch(MockBehavior::Reply);
+            let tab_to_session = Arc::new(tokio::sync::Mutex::new(HashMap::from([(
+                "t1".to_string(),
+                acp::schema::v1::SessionId::new("newer-session"),
+            )])));
+            let tab_aliases = Arc::new(Mutex::new(HashMap::new()));
+            let tab_binding_generations = Arc::new(Mutex::new(HashMap::new()));
+            let (_, stale_generation) =
+                super::begin_tab_binding_operation(&tab_aliases, &tab_binding_generations, "t1");
+            let _ =
+                super::begin_tab_binding_operation(&tab_aliases, &tab_binding_generations, "t1");
+            let mut event_rx = h.event_rx;
+            let old_session = acp::schema::v1::SessionId::new("old-session");
+
+            super::handle_load_failure(
+                Some(&old_session),
+                "stale-failed-session".to_string(),
+                "t1".to_string(),
+                stale_generation,
+                std::path::PathBuf::from("C:\\repo"),
+                h.conn,
+                Arc::clone(&tab_to_session),
+                Arc::clone(&tab_binding_generations),
+                h.event_tx,
+                "Failed to resume session".to_string(),
+                h.proposal_channels,
+                false,
+                Arc::clone(&h.client.state),
+                tab_aliases,
+            )
+            .await;
+
+            assert_eq!(
+                tab_to_session
+                    .lock()
+                    .await
+                    .get("t1")
+                    .map(|sid| sid.to_string()),
+                Some("newer-session".to_string())
+            );
+            tokio::task::yield_now().await;
+            assert!(
+                event_rx.try_recv().is_err(),
+                "stale failure must not emit ResumeFailed or TabError"
             );
         })
         .await;
@@ -5746,6 +6246,8 @@ fn bare_client() -> (WtaClient, mpsc::UnboundedReceiver<AppEvent>) {
             crate::agent_tools::action_proposal::channel::ProposalChannelManager::new(),
         ),
         hidden_tool_calls: Mutex::new(HashMap::new()),
+        origin_scope: std::sync::OnceLock::new(),
+        origin_store: Default::default(),
     });
     (WtaClient { state }, event_rx)
 }

@@ -7,9 +7,13 @@ setup.title.sign_in: "サインインが必要です"
 # %{agent} は実行時にエージェントの表示名に置換されます。
 setup.subtitle.copilot_missing: "エージェント \"%{agent}\" がインストールされていません。以下の手順に従ってインストールしてください。エージェントを切り替えるにはインテリジェント ターミナル Settings > Agent に移動してください。"
 setup.subtitle.agent_missing: "エージェント \"%{agent}\" がインストールされていません。手動で再インストールしてから再試行してください。エージェントを切り替えるにはインテリジェント ターミナル Settings > Agent に移動してください。"
-setup.subtitle.copilot_auth: "エージェント \"%{agent}\" には認証が必要です。以下の手順に従ってサインインしてください。エージェントを切り替えるにはインテリジェント ターミナル Settings > Agent に移動してください。"
-setup.subtitle.agent_auth: "エージェント \"%{agent}\" には認証が必要です。エージェントからサインインし、下の \"サインイン済み\" を選択してください。エージェントを切り替えるにはインテリジェント ターミナル Settings > Agent に移動してください。"
+setup.subtitle.authentication_required: "エージェント \"%{agent}\" には認証が必要です。"  # Shared AI-agent auth intro; %{agent} is the display name. May stand alone; when available, a space and flow-specific guidance follow.
+setup.auth.sign_in: "以下の手順に従ってサインインしてください。"  # Shared guidance for device login and initial protocol SignIn; follows the auth intro.
+setup.auth.external_sign_in: "エージェントからサインインし、下の \"サインイン済み\" を選択してください。"  # External-agent sign-in, then the setup.option.retry_auth confirmation; follows the auth intro.
+setup.auth.select_method: "ここで続行するには、サインイン方法を選択してください。"  # Shown only inside the actual sign-in method picker; follows the auth intro.
+setup.auth.switch_agent: "エージェントを切り替えるにはインテリジェント ターミナル Settings > Agent に移動してください。"  # Shared auth guidance; "Agent" names the selector on the Settings "Agents" page, not the navigation label. {Locked="Settings","Agent"}
 setup.subtitle.connection_failed: "%{agent} を起動できませんでした。"
+setup.subtitle.acp_missing: "%{agent} の ACP サーバーがインストールされていません。自動的にインストールされます。"  # Shown when the ordinary CLI exists but its separate ACP server is missing. %{agent} is the AI agent display name. {Locked="ACP"}
 
 setup.option.install: "%{agent} をインストール"
 setup.option.install_hint: "（自動的にインストールされます）"
@@ -19,6 +23,7 @@ setup.option.retry_auth: "サインイン済み — 再接続を試行"
 setup.option.retry_connection: "もう一度接続を試す"
 setup.status.installing: "インストール中..."
 setup.status.installing_copilot_cli: "GitHub Copilot CLI をインストールしています"
+setup.status.installing_acp: "%{agent} の ACP をインストールしています"  # Busy status while downloading and preparing the separate ACP server; %{agent} is the AI agent display name. {Locked="ACP"}
 setup.status.connecting_agent: "%{agent} に接続しています"
 setup.status.install_failed: "インストール失敗: "
 setup.status.installing_winget: " winget 経由でインストール中..."
@@ -40,6 +45,11 @@ auth.enterprise_domain_label: "  エンタープライズ ドメイン: "
 auth.enterprise_hint_footer: "  Enter でサインイン · Esc で github.com を使用"  # {Locked="Enter","Esc","github.com"}
 auth.login_failed_help_enterprise: "  Enter を押して再試行するか、Esc で github.com を使用します。一般的な原因: ドメインの入力ミスまたは到達不能、コードの有効期限切れ、またはそのホストでアカウントに Copilot へのアクセス権がないこと。"  # {Locked="Enter","Esc","github.com","Copilot"}
 auth.login_failed_help_default: "  Enter を押して再試行するか、Esc で戻ります。"  # {Locked="Enter","Esc"}
+auth.browser_wait_hint: "ブラウザーでサインインを完了してください。待機をキャンセルするには Esc を押してください。"  # Browser sign-in progress; Esc cancels waiting. {Locked="Esc"}
+auth.browser_link_hint: "ブラウザーが開かない場合は、このサインイン用リンクを使用してください。O: 開く · Y: コピー。"  # Manual fallback for the current sign-in URL; keyboard actions. {Locked="O","Y"}
+auth.browser_open_failed: "ブラウザーを開けませんでした。サインイン用リンクを手動で開いてください。"  # Keep waiting for authorization after the default browser fails.
+auth.browser_copy_failed: "サインイン用リンクをコピーできませんでした。手動で選択してコピーしてください。"  # Clipboard failure; the displayed current sign-in URL remains usable.
+auth.failure_wait_timeout: "サインインが時間内に完了しませんでした。準備ができたら、もう一度お試しください。"  # Sign-in wait timeout; the user can retry later.
 
 # ── チャット ビュー (src/ui/chat.rs) ──────────────────────────────────────────────
 chat.activity_thinking: "考え中…"
@@ -112,19 +122,52 @@ agent.install.launch_failed: "winget を起動できませんでした: %{error}
 agent.install.winget_exited: "winget が予期せず終了しました: %{error}"
 agent.install.winget_failed_code: "winget のインストールに失敗しました (終了コード %{code})"
 agent.install.unsupported: "%{agent} の自動インストールはサポートされていません"
+agent.install.acp_failed: "%{agent} の ACP サーバーをインストールできませんでした: %{error}"  # Installation failure; %{agent} is the AI agent display name and %{error} is a diagnostic description. {Locked="ACP"}
 agent.custom.auth_hint: "%{name} がインストールされ、PATH 上にあることを確認してください。"  # {Locked="PATH"}
 
 # ── エージェント ビュー (src/ui/agents_view.rs) ─────────────────────────────────────
 agents.loading: "読み込み中..."
 # {Locked="Enter","Esc","F5","↑","↓","/"} - キーの組み合わせ、翻訳不要
 agents.footer_hint: "(↑ ↓ 移動 • Enter セッションを起動 • Esc 終了 • F5 更新 • / 検索)"
-agents.status.active: "アクティブ"
+agents.status.active: "作業中"
 agents.status.waiting_for_input: "入力待ち"
 agents.status.error: "エラー"
 agents.status.idle: "アイドル"
+# Program status: a terminal program has completed work. This is not process exit or connection closure.
+agents.status.completed: "完了"
+# Status badge for a session in use outside Intelligent Terminal's live registrations; detailed activity is not shown.
+agents.status.in_use: "使用中"
 
 # ── レイアウト ウェルカム ヒント (src/ui/layout.rs) ──────────────────────────────────────
 layout.welcome_hint: "  (Ctrl+Shift+. エージェント ペインの表示/非表示 • Ctrl+Shift+/ エージェント セッションの表示/非表示)"  # {Locked="Ctrl+Shift+.","Ctrl+Shift+/"}
+
+# ── Prompt queue (agent pane) ───────────────────────────────────────────────
+# Pending input has not been sent to the AI agent.
+queue.header: "キュー内のメッセージ: %{count}"  # Single-line pending count above input; includes user and automatic requests; hidden when empty
+queue.header_one: "キュー内のメッセージ: %{count}"  # Same count indicator when exactly one request is waiting; %{count} is 1
+queue.full: "キューがいっぱいです。入力内容は保持されています。"
+queue.enqueued: "メッセージをキューに追加しました。"  # Info notification when a user message must wait before being sent to the AI agent
+queue.cancelled: "キュー内の %{count} 件のメッセージをキャンセルしました。新しいメッセージを送信できます。"  # Info notification when waiting requests are discarded after cancellation, failure, or session reset
+queue.session_busy: "キュー内のメッセージはこの会話に属しています。セッションや構成を変更する前に、送信するか破棄してください。"
+queue.paused_header: "一時停止中: %{count} 件が送信待ち。自動送信されません"  # Pinned heading: automatic sending is stopped
+queue.recall: "最後の要求を取り戻す"  # Button: restore the newest pending request to the editor
+queue.send_remaining: "残りを送信"  # Button: resume sending pending requests
+queue.discard: "残りを破棄"  # Button: discard pending requests, not the draft or active task
+queue.draft_busy: "キュー内の要求を入力欄に戻す前に、現在の下書きを送信するか消去してください。"
+queue.enqueued_paused: "停止中のキューに追加しました。「残りを送信」を選択すると送信が始まります。"
+queue.resubmit: "再送信が必要"  # Prefix: fix evidence expired; recall and submit again
+queue.resume_blocked: "待機中の要求はまだ送信できません。接続の問題を解決するか、進行中のやり取りを完了してください。期限切れの修正要求は入力欄に戻して再送信してください。"
+queue.stopped: "自動送信を停止しました。送信待ちのユーザー要求は保持されています。"
+queue.capture_failed: "エラーのコンテキストを保持できませんでした: %{error}"
+queue.auto: "自動修正"  # Label for a queued, automatically requested analysis of a failed shell command
+# Auto-fix diagnostic capture errors for the source terminal pane, shown through queue.capture_failed.
+# Capture collects shell context, working directory and output, not a screenshot. %{pane} is a pane ID.
+queue.snapshot_source_required: "自動修正の診断情報を収集するには、ソース ペインを明示的に指定する必要があります。"
+queue.snapshot_source_unavailable: "自動修正のソース ペイン %{pane} は利用できません。"
+queue.snapshot_shell_unavailable: "自動修正のソース ペイン %{pane} にシェル コンテキストがありません。"
+queue.snapshot_cwd_unavailable: "自動修正のソース ペイン %{pane} に作業ディレクトリがありません。"
+queue.snapshot_output_unavailable: "自動修正のソース ペイン %{pane} に読み取り可能な出力がありません。"
+queue.snapshot_context_changed: "エラー コンテキストを保存する前に、ソース ペイン %{pane} のコマンドが変わりました。"
 
 # ── 接続状態 ────────────────────────────────────────────────────────────
 # Preparing the AI agent connection, including preflight and reuse of a cached agent.
@@ -262,3 +305,5 @@ system.config_update_failed: "%{option} の更新に失敗しました: %{error}
 system.yolo_disable_pending: "エージェント プロバイダーは、必要な非特権セッション状態をまだ確認していません"  # Shown after the localized failure prefix while prompts remain blocked until the AI agent provider confirms that its privileged session mode is off. Provider means an AI agent provider, not a network provider.
 system.provider_command_blocked_by_policy: "%{command}: 組織のポリシーにより自動承認が無効になっています。"  # {Locked="%{command}"} Shown when AllowAutomaticApproval blocks a provider-advertised privileged command.
 system.model_unknown: "不明なモデル %{model} — 利用可能な一覧を表示するには /model と入力してください。"  # {Locked="%{model}","/model"}
+
+setup.subtitle.wsl_agent_missing: "%{distro} のログイン環境で \"%{agent}\" が見つかりませんでした。この Linux ユーザーのインストール状態、PATH、シェルプロファイルを確認してから、もう一度お試しください。"  # WSL login-shell detection; %{agent} is the agent display name, %{distro} is the Linux distribution name. {Locked="PATH"}

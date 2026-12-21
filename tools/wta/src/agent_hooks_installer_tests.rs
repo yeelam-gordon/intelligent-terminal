@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-fn unique_dir(label: &str) -> PathBuf {
+pub(super) fn unique_dir(label: &str) -> PathBuf {
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let p = std::env::temp_dir().join(format!("wta-hooks-{}-{}-{}", label, pid, n));
@@ -154,12 +154,763 @@ fn restage_bundle_dir_replaces_stale_contents() {
 }
 
 fn write_opencode_test_bundle(root: &Path, js: &str) {
-    fs::write(root.join(OPENCODE_PLUGIN_JS), js).unwrap();
+    fs::create_dir_all(root.join("v1")).unwrap();
+    fs::create_dir_all(root.join("shared")).unwrap();
+    fs::write(root.join("v1").join(OPENCODE_PLUGIN_JS), js).unwrap();
+    fs::write(
+        root.join("shared").join("bridge.js"),
+        OPENCODE_BRIDGE_JS_CONTENT,
+    )
+    .unwrap();
     fs::write(
         root.join(OPENCODE_MANIFEST),
         r#"{"name":"wt-agent-hooks","version":"0.1.3","managed_by":"Intelligent Terminal: wt-agent-hooks"}"#,
     )
     .unwrap();
+}
+
+fn antigravity_test_home(label: &str) -> PathBuf {
+    let home = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("antigravity-{label}-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&home).unwrap();
+    home
+}
+
+fn write_antigravity_test_install(home: &Path) -> PathBuf {
+    let config = home.join(".gemini").join("config");
+    let plugin = config.join("plugins").join(PLUGIN_NAME);
+    fs::create_dir_all(&plugin).unwrap();
+    fs::write(
+        plugin.join("plugin.json"),
+        r#"{"name":"wt-agent-hooks","description":"Managed by Intelligent Terminal: wt-agent-hooks"}"#,
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("hooks.json"),
+        r#"{"wt-agent-hooks":{"PreInvocation":[{"type":"command","command":"wtcli.exe agent-hook --cli-source antigravity --event agent.prompt.submit"}],"Stop":[{"type":"command","command":"wtcli.exe agent-hook --cli-source antigravity --event agent.stop"}]}}"#,
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("intelligent-terminal.json"),
+        r#"{"name":"wt-agent-hooks","managed_by":"Intelligent Terminal: wt-agent-hooks","version":"0.1.1"}"#,
+    )
+    .unwrap();
+    fs::write(
+        config.join("import_manifest.json"),
+        r#"{"imports":[{"name":"wt-agent-hooks","source":"antigravity","components":["hooks"]},{"name":"user-plugin","source":"antigravity","components":["rules"]}],"userField":"keep"}"#,
+    )
+    .unwrap();
+    fs::write(
+        config.join("config.json"),
+        r#"{"plugins":{"wt-agent-hooks":{"enabled":true},"user-plugin":{"enabled":false}},"unrelated":{"keep":true}}"#,
+    )
+    .unwrap();
+    plugin
+}
+
+#[test]
+fn antigravity_restore_enables_the_managed_user_plugin_and_verifies_readback() {
+    let home = antigravity_test_home("restore-user");
+    let plugin = write_antigravity_test_install(&home);
+    let settings = home.join(".gemini/config/config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    config["plugins"][PLUGIN_NAME]["enabled"] = Value::Bool(false);
+    fs::write(&settings, config.to_string()).unwrap();
+    let mut calls = Vec::new();
+    let mut enabled = false;
+    let outcome = antigravity::restore_with(&home, |args| {
+        calls.push(args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
+        if args == ["plugin", "list", "--json"] {
+            return Some(antigravity_restore_listing(&plugin, enabled));
+        }
+        assert_eq!(args, ["plugin", "enable", PLUGIN_NAME]);
+        enabled = true;
+        config["plugins"][PLUGIN_NAME]["enabled"] = Value::Bool(true);
+        fs::write(&settings, config.to_string()).unwrap();
+        Some(String::new())
+    });
+
+    assert_eq!(outcome, HookRestoreOutcome::ReEnabled);
+    assert_eq!(
+        calls,
+        [
+            ["plugin", "list", "--json"],
+            ["plugin", "enable", PLUGIN_NAME],
+            ["plugin", "list", "--json"],
+        ]
+    );
+    fs::remove_dir_all(home).unwrap();
+}
+
+fn antigravity_restore_listing(path: &Path, enabled: bool) -> String {
+    serde_json::json!([{
+        "name": PLUGIN_NAME,
+        "source": "antigravity",
+        "path": path,
+        "enabled": enabled,
+        "hooks": [PLUGIN_NAME],
+    }])
+    .to_string()
+}
+
+#[test]
+fn antigravity_restore_never_enables_a_different_or_incomplete_install() {
+    let home = antigravity_test_home("restore-blocked");
+    let plugin = write_antigravity_test_install(&home);
+    let settings = home.join(".gemini/config/config.json");
+    assert_eq!(
+        antigravity::restore_with(&home, |_| panic!("no user opt-out")),
+        HookRestoreOutcome::Unchanged
+    );
+    fs::write(
+        &settings,
+        r#"{"plugins":{"wt-agent-hooks":{"enabled":false}}}"#,
+    )
+    .unwrap();
+    let workspace_plugin = home.join("workspace");
+    fs::create_dir(&workspace_plugin).unwrap();
+    assert_eq!(
+        antigravity::restore_with(&home, |args| {
+            assert_eq!(args, ["plugin", "list", "--json"]);
+            Some(antigravity_restore_listing(&workspace_plugin, false))
+        }),
+        HookRestoreOutcome::Blocked
+    );
+    fs::remove_file(plugin.join(antigravity::MANIFEST)).unwrap();
+    assert_eq!(
+        antigravity::restore_with(&home, |_| panic!("incomplete managed install")),
+        HookRestoreOutcome::Blocked
+    );
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn antigravity_restore_does_not_claim_success_on_cli_readback_alone() {
+    let home = antigravity_test_home("restore-readback");
+    let plugin = write_antigravity_test_install(&home);
+    fs::write(
+        home.join(".gemini/config/config.json"),
+        r#"{"plugins":{"wt-agent-hooks":{"enabled":false}}}"#,
+    )
+    .unwrap();
+    let mut enabled = false;
+    assert_eq!(
+        antigravity::restore_with(&home, |args| {
+            if args == ["plugin", "list", "--json"] {
+                return Some(antigravity_restore_listing(&plugin, enabled));
+            }
+            assert_eq!(args, ["plugin", "enable", PLUGIN_NAME]);
+            enabled = true;
+            Some(String::new())
+        }),
+        HookRestoreOutcome::Unverified
+    );
+    assert!(enabled);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn antigravity_install_preflight_rejects_conflicting_ownership_before_native_runner() {
+    for collision in [
+        "descriptor",
+        "marker",
+        "unowned-hooks",
+        "hooks-directory",
+        "malformed-descriptor",
+        "malformed-marker",
+    ] {
+        let home = antigravity_test_home("install-collision");
+        let plugin = write_antigravity_test_install(&home);
+        let source = write_antigravity_test_install(&home.join("source-home"));
+        match collision {
+            "descriptor" => fs::write(
+                plugin.join("plugin.json"),
+                r#"{"name":"wt-agent-hooks","description":"user owned"}"#,
+            )
+            .unwrap(),
+            "marker" => fs::write(
+                plugin.join("intelligent-terminal.json"),
+                r#"{"name":"wt-agent-hooks","managed_by":"user"}"#,
+            )
+            .unwrap(),
+            "unowned-hooks" => {
+                fs::remove_file(plugin.join("plugin.json")).unwrap();
+                fs::remove_file(plugin.join("intelligent-terminal.json")).unwrap();
+            }
+            "hooks-directory" => {
+                fs::remove_file(plugin.join("hooks.json")).unwrap();
+                fs::create_dir(plugin.join("hooks.json")).unwrap();
+            }
+            "malformed-descriptor" => fs::write(plugin.join("plugin.json"), "invalid").unwrap(),
+            "malformed-marker" => {
+                fs::write(plugin.join("intelligent-terminal.json"), "invalid").unwrap()
+            }
+            _ => unreachable!(),
+        }
+        let files = ["plugin.json", "intelligent-terminal.json", "hooks.json"];
+        let before: Vec<_> = files
+            .iter()
+            .map(|name| fs::read(plugin.join(name)).ok())
+            .collect();
+        let mut called = false;
+        let result = antigravity::install_with(&home, &source, &home.join("staging"), |_, _, _| {
+            called = true;
+            Err(std::io::Error::other("stop at native runner"))
+        });
+        let after: Vec<_> = files
+            .iter()
+            .map(|name| fs::read(plugin.join(name)).ok())
+            .collect();
+        fs::remove_dir_all(home).unwrap();
+        assert!(result.is_err(), "{collision}");
+        assert!(!called, "native runner was called for {collision}");
+        assert_eq!(before, after, "{collision}");
+    }
+}
+
+#[test]
+fn antigravity_install_preflight_repairs_missing_managed_files() {
+    for missing in [
+        Some("plugin.json"),
+        Some("intelligent-terminal.json"),
+        Some("hooks.json"),
+        None,
+    ] {
+        let home = antigravity_test_home("install-repair");
+        let plugin = write_antigravity_test_install(&home);
+        let source = write_antigravity_test_install(&home.join("source-home"));
+        if let Some(name) = missing {
+            fs::remove_file(plugin.join(name)).unwrap();
+        } else {
+            fs::remove_dir_all(&plugin).unwrap();
+        }
+        let root = home.join("staging");
+        let mut calls = 0;
+        let result = antigravity::install_with(&home, &source, &root, |exe, args, environment| {
+            calls += 1;
+            assert_eq!(exe, "agy");
+            assert_eq!(&args[..2], &["plugin", "install"]);
+            let home_value = home.to_string_lossy();
+            assert_eq!(
+                environment,
+                [
+                    ("USERPROFILE", home_value.as_ref()),
+                    ("HOME", home_value.as_ref())
+                ]
+            );
+            let staged = Path::new(args[2]);
+            assert!(!staged.join("intelligent-terminal.json").exists());
+            fs::create_dir_all(&plugin).unwrap();
+            for name in ["plugin.json", "hooks.json"] {
+                fs::copy(staged.join(name), plugin.join(name)).unwrap();
+            }
+            Ok(())
+        });
+        let complete = antigravity::installed(&home).unwrap().unwrap();
+        let empty = fs::read_dir(root).unwrap().next().is_none();
+        fs::remove_dir_all(home).unwrap();
+        assert_eq!(result, Ok(()), "{missing:?}");
+        assert_eq!(calls, 1);
+        assert_eq!(complete.version, Some("0.1.1".parse().unwrap()));
+        assert!(complete.enabled && empty);
+    }
+}
+
+#[test]
+fn antigravity_install_repairs_owned_local_install_registration() {
+    let fixture_home = antigravity_test_home("local-install");
+    let plugin = write_antigravity_test_install(&fixture_home);
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("wt-agent-hooks/antigravity");
+    let imports_path = fixture_home.join(".gemini/config/import_manifest.json");
+    let mut imports: Value = serde_json::from_slice(&fs::read(&imports_path).unwrap()).unwrap();
+    imports["imports"][0]["source"] = serde_json::json!("local-install");
+    imports["imports"][0]["components"] = serde_json::json!(["installed"]);
+    // A failed native reinstall can leave both the old and new registrations.
+    imports["imports"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "name": PLUGIN_NAME,
+            "source": "antigravity",
+            "components": ["hooks"]
+        }));
+    fs::write(&imports_path, serde_json::to_vec(&imports).unwrap()).unwrap();
+    fs::remove_file(plugin.join(antigravity::MANIFEST)).unwrap();
+    let config_path = fixture_home.join(".gemini/config/config.json");
+    let config_before = fs::read(&config_path).unwrap();
+
+    let status = status_for(CliKind::Antigravity, Some(&fixture_home));
+    assert!(status.marketplace_registered);
+    assert!(!status.plugin_installed);
+    let mut calls = 0;
+    antigravity::install_with(
+        &fixture_home,
+        &source,
+        &fixture_home.join("staging"),
+        |exe, args, _| {
+            calls += 1;
+            assert_eq!(exe, "agy");
+            if calls == 1 {
+                assert_eq!(args, ["plugin", "uninstall", PLUGIN_NAME]);
+                emulate_antigravity_uninstall(&fixture_home, true, true);
+                imports["imports"].as_array_mut().unwrap().pop();
+                return Ok(());
+            }
+            assert_eq!(&args[..2], &["plugin", "install"]);
+            copy_dir_recursive(Path::new(args[2]), &plugin)?;
+            imports["imports"][0]["source"] = serde_json::json!("antigravity");
+            imports["imports"][0]["components"] = serde_json::json!(["hooks"]);
+            fs::write(&imports_path, serde_json::to_vec(&imports).unwrap())
+        },
+    )
+    .unwrap();
+    let repaired = status_for(CliKind::Antigravity, Some(&fixture_home));
+    assert!(repaired.plugin_installed && repaired.plugin_enabled);
+    assert_eq!(
+        repaired.installed_version,
+        read_version_field(&source.join(antigravity::MANIFEST)).map(|version| version.to_string())
+    );
+    assert_eq!(calls, 2);
+    let config_before: Value = serde_json::from_slice(&config_before).unwrap();
+    let config_after: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        config_after["plugins"]["user-plugin"],
+        config_before["plugins"]["user-plugin"]
+    );
+    assert_eq!(config_after["unrelated"], config_before["unrelated"]);
+    assert_eq!(
+        fs::read(plugin.join("hooks.json")).unwrap(),
+        fs::read(source.join("hooks.json")).unwrap()
+    );
+
+    imports["imports"][0]["source"] = serde_json::json!("local-install");
+    imports["imports"][0]["components"] = serde_json::json!(["installed"]);
+    fs::write(&imports_path, serde_json::to_vec(&imports).unwrap()).unwrap();
+    fs::remove_file(plugin.join(antigravity::MANIFEST)).unwrap();
+    fs::write(
+        plugin.join("plugin.json"),
+        r#"{"name":"wt-agent-hooks","description":"user owned"}"#,
+    )
+    .unwrap();
+    let error = antigravity::install_with(
+        &fixture_home,
+        &source,
+        &fixture_home.join("staging"),
+        |_, _, _| panic!("must not change an unowned local-install plugin"),
+    )
+    .unwrap_err();
+    assert!(error.contains("conflicting Antigravity hook import registration"));
+    fs::remove_dir_all(fixture_home).unwrap();
+}
+
+#[test]
+fn antigravity_legacy_migration_keeps_ownership_when_native_cleanup_fails() {
+    let fixture_home = antigravity_test_home("legacy-migration-failure");
+    let plugin = write_antigravity_test_install(&fixture_home);
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("wt-agent-hooks/antigravity");
+    let imports_path = fixture_home.join(".gemini/config/import_manifest.json");
+    let mut imports: Value = serde_json::from_slice(&fs::read(&imports_path).unwrap()).unwrap();
+    imports["imports"][0]["source"] = serde_json::json!("local-install");
+    imports["imports"][0]["components"] = serde_json::json!(["installed"]);
+    fs::write(&imports_path, serde_json::to_vec(&imports).unwrap()).unwrap();
+    let before: Vec<_> = ["plugin.json", "hooks.json", antigravity::MANIFEST]
+        .map(|name| fs::read(plugin.join(name)).unwrap())
+        .into();
+    let mut calls = 0;
+    let error = antigravity::install_with(
+        &fixture_home,
+        &source,
+        &fixture_home.join("staging"),
+        |_, args, _| {
+            calls += 1;
+            assert_eq!(args, ["plugin", "uninstall", PLUGIN_NAME]);
+            Err(std::io::Error::other("fixture cleanup failure"))
+        },
+    )
+    .unwrap_err();
+    assert!(error.contains("cannot migrate legacy Antigravity hooks"));
+    assert!(error.contains("fixture cleanup failure"));
+    assert_eq!(calls, 1);
+    let after: Vec<_> = ["plugin.json", "hooks.json", antigravity::MANIFEST]
+        .map(|name| fs::read(plugin.join(name)).unwrap())
+        .into();
+    assert_eq!(after, before);
+    fs::remove_dir_all(fixture_home).unwrap();
+}
+
+#[test]
+fn antigravity_staging_cleanup_preserves_install_errors_and_removes_copies() {
+    for phase in ["native install", "verification", "ownership copy"] {
+        let home = antigravity_test_home("staging-failure");
+        let source = write_antigravity_test_install(&home);
+        let root = home.join("staging");
+        let sibling = root.join("unrelated-run");
+        fs::create_dir_all(&sibling).unwrap();
+        fs::write(sibling.join("user.txt"), "preserve").unwrap();
+        let expected = format!("{phase} failed");
+        let result = antigravity::with_staged_bundle(&source, &root, |staging| {
+            assert!(staging.join("hooks.json").is_file());
+            assert!(!staging.join("intelligent-terminal.json").exists());
+            Err(expected.clone())
+        });
+        let remaining = fs::read_dir(&root).unwrap().count();
+        let sibling_untouched = fs::read_to_string(sibling.join("user.txt")).unwrap();
+        let source_untouched = source.join("intelligent-terminal.json").is_file();
+        fs::remove_dir_all(home).unwrap();
+        assert_eq!(result, Err(expected));
+        assert_eq!(remaining, 1, "{phase} left a staging copy");
+        assert_eq!(sibling_untouched, "preserve");
+        assert!(source_untouched);
+    }
+}
+
+#[test]
+fn antigravity_staging_cleanup_removes_successful_and_partial_copies() {
+    for scenario in ["success", "missing-source", "missing-marker"] {
+        let home = antigravity_test_home("staging-setup");
+        let mut source = write_antigravity_test_install(&home);
+        if scenario == "missing-source" {
+            source = home.join("missing");
+        } else if scenario == "missing-marker" {
+            fs::remove_file(source.join("intelligent-terminal.json")).unwrap();
+        }
+        let root = home.join("staging");
+        let mut called = false;
+        let result = antigravity::with_staged_bundle(&source, &root, |staging| {
+            called = true;
+            assert!(staging.join("hooks.json").is_file());
+            assert!(staging.join("plugin.json").is_file());
+            assert!(!staging.join("intelligent-terminal.json").exists());
+            Ok(())
+        });
+        let remaining = fs::read_dir(&root).unwrap().count();
+        fs::remove_dir_all(home).unwrap();
+        assert_eq!(called, scenario == "success", "{scenario}");
+        assert_eq!(
+            result.is_ok(),
+            scenario == "success",
+            "{scenario}: {result:?}"
+        );
+        assert_eq!(remaining, 0, "{scenario} left a staging copy");
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn antigravity_staging_cleanup_reports_errors_without_hiding_install_failure() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    for install_failed in [false, true] {
+        let home = antigravity_test_home("staging-cleanup-error");
+        let source = write_antigravity_test_install(&home);
+        let root = home.join("staging");
+        let mut locked = None;
+        let result = antigravity::with_staged_bundle(&source, &root, |staging| {
+            locked = Some(
+                fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(staging.join("hooks.json"))
+                    .unwrap(),
+            );
+            if install_failed {
+                Err("original native install failure".into())
+            } else {
+                Ok(())
+            }
+        });
+        drop(locked);
+        fs::remove_dir_all(home).unwrap();
+        let error = result.expect_err("cleanup failure must not report installation success");
+        assert!(error.contains("cannot clean Antigravity hook staging"));
+        assert!(error.contains(root.to_string_lossy().as_ref()));
+        assert_eq!(
+            error.contains("original native install failure"),
+            install_failed
+        );
+    }
+}
+
+fn emulate_antigravity_uninstall(home: &Path, registration: bool, assets: bool) {
+    let config = home.join(".gemini").join("config");
+    if registration {
+        let imports = config.join("import_manifest.json");
+        let mut value: Value = serde_json::from_slice(&fs::read(&imports).unwrap()).unwrap();
+        value["imports"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|entry| entry["name"].as_str() != Some(PLUGIN_NAME));
+        fs::write(imports, serde_json::to_vec(&value).unwrap()).unwrap();
+        let settings = config.join("config.json");
+        let mut value: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+        value["plugins"]
+            .as_object_mut()
+            .unwrap()
+            .remove(PLUGIN_NAME);
+        fs::write(settings, serde_json::to_vec(&value).unwrap()).unwrap();
+    }
+    if assets {
+        fs::remove_dir_all(config.join("plugins").join(PLUGIN_NAME)).unwrap();
+    }
+}
+
+#[test]
+fn antigravity_hooks_uninstall_without_agy_preserves_managed_state() {
+    let home = antigravity_test_home("missing-cli");
+    let plugin = write_antigravity_test_install(&home);
+    let files = [
+        plugin.join("plugin.json"),
+        plugin.join("hooks.json"),
+        plugin.join("intelligent-terminal.json"),
+        home.join(".gemini")
+            .join("config")
+            .join("import_manifest.json"),
+        home.join(".gemini").join("config").join("config.json"),
+    ];
+    let before: Vec<_> = files.iter().map(|path| fs::read(path).ok()).collect();
+    let result = antigravity::uninstall_with(Some(&home), false, |_, _, _| {
+        panic!("must not run an unavailable provider")
+    });
+    let after: Vec<_> = files.iter().map(|path| fs::read(path).ok()).collect();
+    fs::remove_dir_all(home).unwrap();
+    assert_eq!(result.plugin_uninstalled, Some(false));
+    assert!(!result.attempted);
+    assert_eq!(before, after);
+    assert!(result.messages.join(" ").contains("agy"));
+}
+
+#[test]
+fn antigravity_hooks_report_native_import_enablement_and_partial_state() {
+    let cli = CliKind::from_name("antigravity").expect("Antigravity hook integration");
+    assert_eq!(CliKind::from_name("ANTIGRAVITY"), Some(cli));
+    assert!(CliKind::ALL.contains(&cli));
+    let home = antigravity_test_home("status");
+    let plugin = write_antigravity_test_install(&home);
+    let status = status_for(cli, Some(&home));
+    assert!(status.marketplace_registered && status.marketplace_path_valid);
+    assert!(status.plugin_installed && status.plugin_enabled);
+    assert_eq!(status.installed_version.as_deref(), Some("0.1.1"));
+    let installed = probe_installed(cli, &home).unwrap().unwrap();
+    assert_eq!(
+        decide_upgrade(cli, Some("0.2.0".parse().unwrap()), Some(&installed), None),
+        UpgradeAction::UpdatePlugin
+    );
+
+    fs::write(
+        home.join(".gemini/config/config.json"),
+        r#"{"plugins":{"wt-agent-hooks":{"enabled":false}}}"#,
+    )
+    .unwrap();
+    assert!(!status_for(cli, Some(&home)).plugin_enabled);
+    fs::remove_file(plugin.join("hooks.json")).unwrap();
+    let mut partial = status_for(cli, Some(&home));
+    assert!(partial.marketplace_registered);
+    assert!(!partial.plugin_installed);
+    partial.binary_on_path = true;
+    assert_eq!(
+        decide_install_action(cli, &partial, None),
+        InstallAction::Install
+    );
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn antigravity_hooks_uninstall_preserves_user_data_and_ownership_on_failure() {
+    let home = antigravity_test_home("uninstall");
+    let plugin = write_antigravity_test_install(&home);
+    let config = home.join(".gemini/config");
+    let imports = fs::read(config.join("import_manifest.json")).unwrap();
+    fs::write(config.join("import_manifest.json"), "not json").unwrap();
+    let failed = antigravity::uninstall_with(Some(&home), true, |_, _, _| {
+        panic!("must not uninstall with malformed metadata")
+    });
+    assert_eq!(failed.plugin_uninstalled, Some(false));
+    assert!(plugin.join("intelligent-terminal.json").is_file());
+    assert!(plugin.join("hooks.json").is_file());
+
+    fs::write(config.join("import_manifest.json"), imports).unwrap();
+    let removed = antigravity::uninstall_with(Some(&home), true, |exe, args, environment| {
+        assert_eq!(exe, "agy");
+        assert_eq!(args, ["plugin", "uninstall", PLUGIN_NAME]);
+        let scoped_home = home.to_string_lossy();
+        assert_eq!(
+            environment,
+            [
+                ("USERPROFILE", scoped_home.as_ref()),
+                ("HOME", scoped_home.as_ref())
+            ]
+        );
+        let settings = config.join("config.json");
+        let mut latest: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+        latest["providerEdit"] = serde_json::json!("preserve");
+        fs::write(&settings, serde_json::to_vec(&latest).unwrap()).unwrap();
+        emulate_antigravity_uninstall(&home, true, true);
+        Ok(())
+    });
+    assert_eq!(removed.plugin_uninstalled, Some(true));
+    assert!(removed.attempted);
+    assert!(!plugin.join("hooks.json").exists());
+    assert!(!plugin.join("intelligent-terminal.json").exists());
+    let imports: Value =
+        serde_json::from_slice(&fs::read(config.join("import_manifest.json")).unwrap()).unwrap();
+    assert_eq!(imports["imports"].as_array().unwrap().len(), 1);
+    assert_eq!(imports["imports"][0]["name"], "user-plugin");
+    assert_eq!(imports["userField"], "keep");
+    let settings: Value =
+        serde_json::from_slice(&fs::read(config.join("config.json")).unwrap()).unwrap();
+    assert!(settings["plugins"].get(PLUGIN_NAME).is_none());
+    assert_eq!(settings["plugins"]["user-plugin"]["enabled"], false);
+    assert_eq!(settings["unrelated"]["keep"], true);
+    assert_eq!(settings["providerEdit"], "preserve");
+
+    fs::create_dir_all(&plugin).unwrap();
+    fs::write(
+        plugin.join("plugin.json"),
+        r#"{"name":"wt-agent-hooks","description":"user owned"}"#,
+    )
+    .unwrap();
+    fs::write(plugin.join("hooks.json"), "user hooks").unwrap();
+    let rejected = antigravity::uninstall_with(Some(&home), true, |_, _, _| {
+        panic!("must not remove unowned hooks")
+    });
+    assert_eq!(rejected.plugin_uninstalled, Some(false));
+    assert_eq!(
+        fs::read_to_string(plugin.join("hooks.json")).unwrap(),
+        "user hooks"
+    );
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn antigravity_hooks_uninstall_rejects_collisions_before_native_runner() {
+    for collision in [
+        "extra-file",
+        "extra-directory",
+        "hooks-directory",
+        "descriptor",
+        "marker",
+    ] {
+        let home = antigravity_test_home(collision);
+        let plugin = write_antigravity_test_install(&home);
+        match collision {
+            "extra-file" => fs::write(plugin.join("user.txt"), "user data").unwrap(),
+            "extra-directory" => fs::create_dir(plugin.join("user-directory")).unwrap(),
+            "hooks-directory" => {
+                fs::remove_file(plugin.join("hooks.json")).unwrap();
+                fs::create_dir(plugin.join("hooks.json")).unwrap();
+            }
+            "descriptor" => fs::write(
+                plugin.join("plugin.json"),
+                r#"{"name":"wt-agent-hooks","description":"user owned"}"#,
+            )
+            .unwrap(),
+            "marker" => fs::write(
+                plugin.join("intelligent-terminal.json"),
+                r#"{"name":"wt-agent-hooks","managed_by":"user"}"#,
+            )
+            .unwrap(),
+            _ => unreachable!(),
+        }
+        let imports = home
+            .join(".gemini")
+            .join("config")
+            .join("import_manifest.json");
+        let original = fs::read(&imports).unwrap();
+        let result = antigravity::uninstall_with(Some(&home), true, |_, _, _| {
+            panic!("must reject {collision} before invoking native recursive uninstall")
+        });
+        assert_eq!(result.plugin_uninstalled, Some(false), "{collision}");
+        assert!(!result.attempted);
+        assert_eq!(fs::read(imports).unwrap(), original);
+        assert!(plugin.join("intelligent-terminal.json").exists());
+        fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[test]
+fn antigravity_hooks_uninstall_verifies_native_result_and_reports_failure() {
+    for (registration, assets) in [(false, false), (false, true), (true, false)] {
+        let home = antigravity_test_home("incomplete-native");
+        write_antigravity_test_install(&home);
+        let result = antigravity::uninstall_with(Some(&home), true, |_, _, _| {
+            emulate_antigravity_uninstall(&home, registration, assets);
+            Ok(())
+        });
+        assert_eq!(result.plugin_uninstalled, Some(false));
+        assert!(result.attempted);
+        assert!(result.messages.join(" ").contains("did not remove"));
+        fs::remove_dir_all(home).unwrap();
+    }
+    let home = antigravity_test_home("native-failure");
+    let plugin = write_antigravity_test_install(&home);
+    let config = home.join(".gemini").join("config").join("config.json");
+    let original = fs::read(&config).unwrap();
+    let failed = antigravity::uninstall_with(Some(&home), true, |_, _, _| {
+        Err(std::io::Error::other("native failure"))
+    });
+    assert_eq!(failed.plugin_uninstalled, Some(false));
+    assert!(failed.attempted);
+    assert!(failed.messages.join(" ").contains("native failure"));
+    assert_eq!(fs::read(config).unwrap(), original);
+    assert!(plugin.join("intelligent-terminal.json").is_file());
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn antigravity_hooks_uninstall_detects_config_only_residue_and_is_idempotent() {
+    let home = antigravity_test_home("residue");
+    write_antigravity_test_install(&home);
+    let config = home.join(".gemini").join("config").join("config.json");
+    let failed = antigravity::uninstall_with(Some(&home), true, |_, _, _| {
+        emulate_antigravity_uninstall(&home, true, true);
+        fs::write(
+            &config,
+            r#"{"plugins":{"wt-agent-hooks":{"enabled":false}}}"#,
+        )
+        .unwrap();
+        Ok(())
+    });
+    assert_eq!(failed.plugin_uninstalled, Some(false));
+    let refused = antigravity::uninstall_with(Some(&home), false, |_, _, _| {
+        panic!("must not invoke a missing provider")
+    });
+    assert_eq!(refused.plugin_uninstalled, Some(false));
+    fs::write(config, r#"{"plugins":{}}"#).unwrap();
+    let absent = antigravity::uninstall_with(Some(&home), false, |_, _, _| {
+        panic!("must not invoke provider for absent hooks")
+    });
+    assert_eq!(absent.plugin_uninstalled, Some(true));
+    assert!(!absent.attempted);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+#[cfg(windows)]
+fn antigravity_hooks_uninstall_rejects_plugin_directory_junction() {
+    let home = antigravity_test_home("junction");
+    let plugin = write_antigravity_test_install(&home);
+    let saved = home.join("user-plugin");
+    fs::rename(&plugin, &saved).unwrap();
+    let output = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(&plugin)
+        .arg(&saved)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result = antigravity::uninstall_with(Some(&home), true, |_, _, _| {
+        panic!("must not invoke native uninstall through a junction")
+    });
+    assert_eq!(result.plugin_uninstalled, Some(false));
+    assert!(!result.attempted);
+    assert!(saved.join("hooks.json").is_file());
+    fs::remove_dir(&plugin).unwrap();
+    fs::remove_dir_all(home).unwrap();
 }
 
 #[test]
@@ -254,7 +1005,8 @@ fn copy_opencode_bundle_preserves_non_managed_support_directory() {
 fn copy_opencode_bundle_rolls_back_partial_first_install() {
     let source = unique_dir("opencode-partial-source");
     let home = unique_dir("opencode-partial-home");
-    fs::write(source.join(OPENCODE_PLUGIN_JS), OPENCODE_PLUGIN_JS_CONTENT).unwrap();
+    write_opencode_test_bundle(&source, OPENCODE_PLUGIN_JS_CONTENT);
+    fs::remove_file(source.join(OPENCODE_MANIFEST)).unwrap();
 
     assert!(copy_opencode_bundle(&source, &home).is_err());
     assert!(!opencode_support_dir(&home).exists());
@@ -556,14 +1308,13 @@ const COPILOT_MARKETPLACE_JSON: &str =
     include_str!("../wt-agent-hooks/copilot/.github/plugin/marketplace.json");
 
 const OPENCODE_PLUGIN_JS_CONTENT: &str =
-    include_str!("../wt-agent-hooks/opencode/wt-agent-hooks.js");
+    include_str!("../wt-agent-hooks/opencode/v1/wt-agent-hooks.js");
+const OPENCODE_BRIDGE_JS_CONTENT: &str =
+    include_str!("../wt-agent-hooks/opencode/shared/bridge.js");
 const OPENCODE_PLUGIN_JSON: &str = include_str!("../wt-agent-hooks/opencode/plugin.json");
 
-/// Every manifest-driven CLI invokes the native wtcli bridge directly; no
-/// PowerShell script and no batch launcher sits in between anymore. Copilot
-/// additionally *names* a shell — its `powershell` / `bash` command fields —
-/// but that is a routing declaration, not a second process: the field value
-/// still runs `wtcli.exe` inside the shell the CLI already started.
+/// Every manifest-driven CLI invokes the native wtcli bridge without an
+/// intermediate script or batch launcher. Copilot also skips the hook shell.
 #[test]
 fn bundle_files_are_well_formed() {
     for hooks in [
@@ -572,7 +1323,10 @@ fn bundle_files_are_well_formed() {
         GEMINI_HOOKS_JSON,
         CODEX_HOOKS_JSON,
     ] {
-        assert!(hooks.contains("wtcli.exe agent-hook"));
+        let doc: Value = serde_json::from_str(hooks).expect("valid hook JSON");
+        assert!(doc["hooks"].is_object());
+        assert!(hooks.contains("wtcli.exe"));
+        assert!(hooks.contains("agent-hook"));
         for banned in [
             "send-event.ps1",
             ".ps1",
@@ -592,7 +1346,6 @@ fn bundle_files_are_well_formed() {
 #[test]
 fn bundle_hooks_thread_cli_source() {
     assert!(CLAUDE_HOOKS_JSON.contains("--cli-source claude"));
-    assert!(COPILOT_HOOKS_JSON.contains("--cli-source copilot"));
     assert!(GEMINI_HOOKS_JSON.contains("--cli-source gemini"));
     assert!(CODEX_HOOKS_JSON.contains("--cli-source codex"));
 
@@ -621,9 +1374,9 @@ fn bundle_hooks_thread_cli_source() {
 /// might dispatch it through, and which shell that is has repeatedly turned out
 /// to be something we guessed wrong:
 ///
-/// * **Copilot** — PowerShell 7+, per GitHub's hooks documentation.
-/// * **Codex** — PowerShell; its sandbox log dispatches every command as
-///   `pwsh.exe -NoProfile -Command`.
+/// * **Copilot** — no shell; its `exec` / `args` contract is checked separately.
+/// * **Codex** — hooks use the session's selected shell, which can be
+///   PowerShell or cmd.exe on Windows. `commandWindows` does not select one.
 /// * **Gemini** — PowerShell; `hookRunner.ts` resolves ComSpec-powershell →
 ///   `pwsh.exe` → `powershell.exe`, with no `cmd.exe` branch at all.
 /// * **Claude** — **bash** (`/usr/bin/bash`), which its own debug log reports.
@@ -635,18 +1388,14 @@ fn bundle_hooks_thread_cli_source() {
 /// bash's MSYS path conversion, which turns `/c` into a Windows path so
 /// `cmd.exe` starts interactively and never runs the bridge.
 ///
-/// This covers the `command` field, which is the spelling every CLI falls back
-/// to. Copilot layers documented `powershell` / `bash` fields on top of it —
-/// those are checked by `copilot_shell_variants_match_their_own_shell`, since
-/// each is dispatched only by the shell it names.
+/// This covers shell-based `command` fields, not Copilot's direct executable.
 /// Bundles whose `command` is deliberately written for one shell only, with the
-/// shell it targets. Claude declares this with a `shell` field; Gemini has no
-/// such field, so its single-shell guarantee is recorded here instead — see
-/// `gemini_hooks_exit_zero_when_the_bridge_is_missing` for the source evidence
-/// that Gemini only ever dispatches through PowerShell on Windows.
+/// shell it targets. Claude declares this with a `shell` field; Codex uses
+/// `commandWindows` for both Windows shells and a POSIX `command` elsewhere. Gemini has no
+/// such field, so its single-shell guarantee is recorded here instead.
 const SINGLE_SHELL_BUNDLES: [(&str, HookShell); 2] = [
     ("gemini", HookShell::PowerShell),
-    ("codex", HookShell::PowerShell),
+    ("codex", HookShell::Bash),
 ];
 
 /// The shell a hook handler is written for, if it is not meant to be portable:
@@ -748,34 +1497,38 @@ fn hook_commands_are_shell_agnostic() {
     }
 }
 
-/// Copilot's `preToolUse` is fail-closed: a hook that exits non-zero denies
-/// every tool call for the rest of the session. A portable `command` cannot be
-/// guarded — no single spelling both runs everywhere and survives a missing
-/// bridge — so shipping one would leave an unguarded path that only has to be
-/// taken once to brick a session.
-///
-/// Measured on Copilot CLI 1.0.81-0: each of `powershell`, `bash` and `command`
-/// delivers events when it is the only field present, and a handler with none
-/// of them is a silent no-op that does NOT deny. So dropping `command` costs
-/// nothing today and degrades fail-open if the per-shell fields ever stop being
-/// honoured.
 #[test]
-fn copilot_ships_no_unguarded_fallback_command() {
+fn copilot_hooks_use_direct_exec_with_matching_event_args() {
     let doc: Value = serde_json::from_str(COPILOT_HOOKS_JSON).unwrap();
-    for matchers in doc["hooks"].as_object().unwrap().values() {
-        for matcher in matchers.as_array().unwrap() {
-            for hook in matcher["hooks"].as_array().unwrap() {
-                assert!(
-                    hook.get("command").is_none(),
-                    "copilot must not ship a bare `command`: {hook}"
+    let events = [
+        ("SessionStart", "agent.session.start"),
+        ("SessionEnd", "agent.session.end"),
+        ("Notification", "agent.notification"),
+        ("UserPromptSubmit", "agent.prompt.submit"),
+        ("PostToolUse", "agent.tool.finished"),
+        ("StopFailure", "agent.error"),
+        ("Stop", "agent.stop"),
+    ];
+    assert_eq!(doc["hooks"].as_object().unwrap().len(), events.len());
+    for (event, topic) in events {
+        let matchers = doc["hooks"][event].as_array().expect("lifecycle event");
+        assert!(!matchers.is_empty(), "{event} needs a hook matcher");
+        for matcher in matchers {
+            let hooks = matcher["hooks"].as_array().unwrap();
+            assert!(!hooks.is_empty(), "{event} needs a hook handler");
+            for hook in hooks {
+                assert_eq!(hook["type"], "command");
+                assert_eq!(hook["exec"], "wtcli.exe");
+                assert_eq!(
+                    hook["args"],
+                    serde_json::json!(["agent-hook", "--cli-source", "copilot", "--event", topic]),
+                    "{event} must preserve the native hook routing"
                 );
-                for field in ["powershell", "bash"] {
-                    let guarded = hook.get(field).and_then(Value::as_str).unwrap_or_else(|| {
-                        panic!("copilot handler is missing its `{field}` command: {hook}")
-                    });
+                assert_eq!(hook["timeoutSec"], 5);
+                for field in ["command", "powershell", "bash", "shell"] {
                     assert!(
-                        guarded.ends_with("exit 0"),
-                        "copilot `{field}` command must force a zero exit: {guarded}"
+                        hook.get(field).is_none(),
+                        "Copilot exec hooks must not also select a shell via {field}: {hook}"
                     );
                 }
             }
@@ -796,14 +1549,13 @@ fn is_shell_agnostic(command: &str) -> bool {
 }
 
 /// A shell an agent CLI might dispatch its `hooks.json` `command` string
-/// through. Claude uses bash; the other three use PowerShell. `cmd.exe` is kept
-/// in the sweep because it costs nothing and stops a future CLI switching to it
-/// from silently breaking hooks.
+/// through. Claude uses bash; Gemini uses PowerShell; Codex uses
+/// the session's shell on Windows.
 #[derive(Clone, Copy, Debug)]
 enum HookShell {
     /// `pwsh` where available, else Windows PowerShell.
     PowerShell,
-    /// `cmd.exe`, wrapped the way Node's `spawn(.., { shell: true })` does.
+    /// `cmd.exe`, with the command line passed through `/c`.
     Cmd,
     /// bash, which is what Claude reports running hooks through. Skipped when
     /// no bash is installed rather than silently narrowing the sweep.
@@ -856,10 +1608,10 @@ fn run_hook_command(shell: HookShell, command: &str) -> Option<std::process::Out
             c
         }
         HookShell::Cmd => {
-            // `raw_arg` bypasses Rust's CRT-style escaping, which `cmd.exe`
-            // does not honor.
+            // Match Codex's Windows hook runner: /C and a raw quoted command.
             let mut c = std::process::Command::new("cmd");
-            c.raw_arg(format!("/d /s /c \"{command}\""));
+            c.arg("/C");
+            c.raw_arg(format!("\"{command}\""));
             c
         }
         HookShell::Bash => {
@@ -877,23 +1629,198 @@ fn run_hook_command(shell: HookShell, command: &str) -> Option<std::process::Out
     )
 }
 
-/// Every shipped hook command must reach `wtcli` — not some other program — in
-/// every candidate shell. Running it with `WT_COM_CLSID` / `WT_SESSION` cleared
-/// makes `wtcli agent-hook` stop at its own env gate, so the observable contract
-/// is "exit 0, print nothing" without needing a live Terminal.
-///
-/// This is the check that would have caught the `cmd /c "…"` spelling: under
-/// bash, MSYS path conversion mangled `/c`, so `cmd.exe` started interactively
-/// and echoed the hook payload instead of running the bridge.
-///
-/// Requires `wtcli.exe` on `PATH`, and skips when it is absent — CI runs
-/// `cargo test` without building the C++ `wtcli`, and an uninstalled machine
-/// has no app-execution alias either. Skipping loses nothing this test can
-/// actually assert: with no bridge to reach, a guarded command passes
-/// vacuously because its own guard absorbs the miss, and a bare one fails for a
-/// reason that has nothing to do with its spelling. Behaviour without the
-/// bridge is the subject of the `*_exit_zero_when_the_bridge_is_missing` tests,
-/// which substitute [`MISSING_BRIDGE`] so they hold either way.
+fn antigravity_windows_hook_process(command: &str) -> std::process::Command {
+    // Antigravity's Windows executor keeps literal quotes in whitespace-split argv.
+    let mut argv = command.split_whitespace();
+    let mut process = std::process::Command::new(argv.next().expect("hook executable"));
+    process
+        .args(argv)
+        .env_remove("WT_COM_CLSID")
+        .env_remove("WT_SESSION");
+    process
+}
+
+fn antigravity_hook_commands(manifest: &Value) -> Vec<(&str, &str)> {
+    let hooks = manifest["wt-agent-hooks"]
+        .as_object()
+        .expect("Antigravity hooks must be an object");
+    assert!(
+        !hooks.contains_key("PreToolUse"),
+        "Antigravity PreToolUse changes the provider's native permission flow"
+    );
+    ["PreInvocation", "Stop"]
+        .into_iter()
+        .map(|event| {
+            let handler = &manifest["wt-agent-hooks"][event][0];
+            let topic = match event {
+                "PreInvocation" => "agent.prompt.submit",
+                "Stop" => "agent.stop",
+                _ => unreachable!(),
+            };
+            (topic, handler["command"].as_str().unwrap())
+        })
+        .collect()
+}
+
+fn assert_antigravity_hook_response(output: &std::process::Output, command: &str, event: &str) {
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{command}\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "{command}: {error}\nstdout: {}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    assert_eq!(response, serde_json::json!({}), "{command}: {event}");
+}
+
+#[test]
+fn antigravity_hooks_do_not_intercept_permissions_in_native_windows_dispatch() {
+    let manifest: Value =
+        serde_json::from_str(include_str!("../wt-agent-hooks/antigravity/hooks.json")).unwrap();
+    for (event, command) in antigravity_hook_commands(&manifest) {
+        for candidate in [
+            command.to_string(),
+            command.replace("wtcli.exe", MISSING_BRIDGE),
+        ] {
+            let output = antigravity_windows_hook_process(&candidate)
+                .output()
+                .expect("Windows PowerShell should start");
+            assert_antigravity_hook_response(&output, &candidate, event);
+        }
+    }
+}
+
+#[test]
+fn antigravity_hooks_do_not_intercept_permissions_in_cmd_shell_dispatch() {
+    let manifest: Value =
+        serde_json::from_str(include_str!("../wt-agent-hooks/antigravity/hooks.json")).unwrap();
+    for (event, command) in antigravity_hook_commands(&manifest) {
+        for candidate in [
+            command.to_string(),
+            command.replace("wtcli.exe", MISSING_BRIDGE),
+        ] {
+            let output = std::process::Command::new("cmd.exe")
+                .args(["/d", "/s", "/c", &candidate])
+                .env_remove("WT_COM_CLSID")
+                .env_remove("WT_SESSION")
+                .output()
+                .expect("cmd.exe should start");
+            assert_antigravity_hook_response(&output, &candidate, event);
+        }
+    }
+}
+
+#[test]
+fn antigravity_wsl_hooks_preserve_permissions_when_tracking_is_unavailable() {
+    let manifest: Value =
+        serde_json::from_str(include_str!("../wt-agent-hooks/antigravity-wsl/hooks.json")).unwrap();
+    for (event, command) in antigravity_hook_commands(&manifest) {
+        assert!(command.contains(&format!("--event {event}")));
+        assert!(command.contains("WSL_DISTRO_NAME/w"));
+        assert!(command.contains("WTA_HOOK_CWD=\"$PWD\""));
+        assert!(command.contains("WTA_HOOK_CWD/w"));
+        for candidate in [
+            command.to_string(),
+            command.replace("powershell.exe", MISSING_BRIDGE),
+        ] {
+            if let Some(output) = run_hook_command(HookShell::Bash, &candidate) {
+                assert_antigravity_hook_response(&output, &candidate, event);
+            }
+        }
+        if let Some(bash) = bash_exe() {
+            for candidate in [
+                command.to_string(),
+                command.replace("wtcli.exe", MISSING_BRIDGE),
+                command.replace("powershell.exe", MISSING_BRIDGE),
+            ] {
+                let output = std::process::Command::new(bash)
+                    .args(["-c", &candidate])
+                    .env("WT_SESSION", "")
+                    .env("WT_COM_CLSID", "fixture-server")
+                    .output()
+                    .expect("Bash should start");
+                assert_antigravity_hook_response(&output, &candidate, event);
+                let output = std::process::Command::new(bash)
+                    .args(["-c", &candidate])
+                    .env("WT_SESSION", "fixture-pane")
+                    .env("WT_COM_CLSID", "fixture-server")
+                    .output()
+                    .expect("Bash should start");
+                assert_antigravity_hook_response(&output, &candidate, event);
+            }
+        }
+    }
+    for (native, linux) in [
+        (
+            include_str!("../wt-agent-hooks/antigravity/plugin.json"),
+            include_str!("../wt-agent-hooks/antigravity-wsl/plugin.json"),
+        ),
+        (
+            include_str!("../wt-agent-hooks/antigravity/intelligent-terminal.json"),
+            include_str!("../wt-agent-hooks/antigravity-wsl/intelligent-terminal.json"),
+        ),
+    ] {
+        assert_eq!(
+            serde_json::from_str::<Value>(native).unwrap(),
+            serde_json::from_str::<Value>(linux).unwrap()
+        );
+    }
+}
+
+#[test]
+fn antigravity_hooks_forward_stdin_and_event_arguments() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let fixture_home = antigravity_test_home("hook-input");
+    let record_path = fixture_home.join("bridge input 'quoted'.json");
+    let path = record_path.to_string_lossy().replace('\'', "''");
+    let manifest: Value =
+        serde_json::from_str(include_str!("../wt-agent-hooks/antigravity/hooks.json")).unwrap();
+    let payload = r#"{"conversationId":"fixture-session","workspacePaths":["C:\\a workspace"],"toolCall":{"name":"AskQuestion","args":{"question":"A quoted \"question\""}}}"#;
+    for (event, command) in antigravity_hook_commands(&manifest) {
+        let bridge = format!(
+            "function wtcli.exe {{ \
+             $record = @{{ arguments = @($args); input = [Console]::In.ReadToEnd() }}; \
+             [System.IO.File]::WriteAllText('{path}', ($record | ConvertTo-Json -Compress)) \
+             }}; "
+        );
+        let candidate = command.replacen("-Command ", &format!("-Command {bridge}"), 1);
+        let mut child = antigravity_windows_hook_process(&candidate)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_antigravity_hook_response(&output, &candidate, event);
+        let record: Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+        assert_eq!(record["input"], payload);
+        assert_eq!(
+            record["arguments"],
+            serde_json::json!([
+                "agent-hook",
+                "--cli-source",
+                "antigravity",
+                "--event",
+                event
+            ])
+        );
+        fs::remove_file(&record_path).unwrap();
+    }
+    fs::remove_dir_all(fixture_home).unwrap();
+}
+
 #[test]
 fn bundled_hook_commands_run_in_every_shell() {
     if !hook_bridge_on_path() {
@@ -955,16 +1882,14 @@ fn bundled_hook_commands_run_in_every_shell() {
 /// that exit 1 denies every tool call ("Denied by preToolUse hook … (hook
 /// errored)") until the user finds and removes the stale plugin themselves.
 ///
-/// Copilot's schema fixes that without going back to guessing which shell runs
-/// the command: explicit `powershell` / `bash` fields take precedence over
-/// `command` on their own platform, so each variant can absorb a missing bridge
-/// in that shell's own syntax and still exit 0. Substituting a name that cannot
-/// resolve keeps the check deterministic on machines where Terminal *is*
-/// installed.
+/// Copilot no longer subscribes to per-tool hooks and invokes the bridge
+/// without a shell. For the remaining shell-based providers, substituting a
+/// name that cannot resolve keeps the check deterministic on machines where
+/// Terminal *is* installed.
 /// Claude has no `powershell` / `bash` field pair, but it does document a
-/// `shell` field — so it pins bash and guards inside `command` instead. Same
-/// contract as Copilot's variants: an uninstalled Terminal must not turn every
-/// hook into a failure the user has to diagnose.
+/// `shell` field — so it pins bash and guards inside `command` instead.
+/// An uninstalled Terminal must not turn every hook into a failure the user
+/// has to diagnose.
 ///
 /// Pinning matters. Claude defaults to bash but falls back to PowerShell when
 /// Git Bash is absent, and a guard written for the wrong shell is noisy even on
@@ -1023,26 +1948,24 @@ fn gemini_hooks_exit_zero_when_the_bridge_is_missing() {
 ///   error: hook exited with code 1
 /// ```
 ///
-/// That exit code also settles which shell Codex dispatches through, which the
-/// README had recorded two contradictory answers for. A command that cannot be
-/// resolved exits 1 under PowerShell, 9009 under `cmd.exe`, and 127 under bash
-/// — so PowerShell it is, and the Gemini-shaped guard is the right one.
+/// Codex's hook runner inherits the session's selected shell. Windows
+/// `commandWindows` chooses the command text but does not choose its shell.
+/// A cmd-only `exit /b 0` fails under PowerShell; a PowerShell `try` guard
+/// fails under cmd.exe.
 #[test]
 fn codex_hooks_exit_zero_when_the_bridge_is_missing() {
     let pinned = pinned_shell_commands("codex", CODEX_HOOKS_JSON);
+    let windows = hook_shell_variants(CODEX_HOOKS_JSON);
     assert!(
-        !pinned.is_empty(),
-        "codex must pin its hook shell so its guard cannot run under the wrong one"
+        pinned.len() == 4 && windows.len() == 4,
+        "codex must ship both POSIX and Windows commands for all four events"
     );
     for (shell, command) in pinned {
+        assert!(matches!(shell, HookShell::Bash));
         assert!(
-            matches!(shell, HookShell::PowerShell),
-            "codex hooks are dispatched through PowerShell: {command}"
-        );
-        assert!(
-            command.starts_with("try { wtcli.exe agent-hook ")
-                && command.ends_with("} catch { }; exit 0"),
-            "codex hook must wrap the bridge in a PowerShell guard: {command}"
+            command.starts_with("command -v wtcli.exe >/dev/null 2>&1 && wtcli.exe agent-hook ")
+                && command.ends_with("; exit 0"),
+            "codex POSIX hook must guard the bridge: {command}"
         );
         let uninstalled = command.replace("wtcli.exe", MISSING_BRIDGE);
         let Some(out) = run_hook_command(shell, &uninstalled) else {
@@ -1059,6 +1982,30 @@ fn codex_hooks_exit_zero_when_the_bridge_is_missing() {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+    for (_, command) in windows {
+        assert!(
+            command.starts_with("cmd.exe /d /s /c \"wtcli.exe agent-hook ")
+                && command.ends_with(" >nul 2>&1 & exit /b 0\""),
+            "codex Windows hook must guard the bridge in either shell: {command}"
+        );
+        let probe = command
+            .replacen("wtcli.exe agent-hook", "echo HOOK_INVOKED", 1)
+            .replace(" >nul 2>&1", "");
+        let uninstalled = command.replace("wtcli.exe", MISSING_BRIDGE);
+        for shell in [HookShell::Cmd, HookShell::PowerShell] {
+            let out = run_hook_command(shell, &probe).unwrap();
+            assert!(
+                out.status.success()
+                    && String::from_utf8_lossy(&out.stdout).contains("HOOK_INVOKED"),
+                "codex Windows hook must reach its command under {shell:?}: {probe}"
+            );
+            let out = run_hook_command(shell, &uninstalled).unwrap();
+            assert!(
+                out.status.success() && out.stdout.is_empty() && out.stderr.is_empty(),
+                "codex Windows hook must fail open under {shell:?}: {uninstalled}"
+            );
+        }
     }
 }
 
@@ -1089,35 +2036,40 @@ fn claude_hooks_exit_zero_when_the_bridge_is_missing() {
 }
 
 #[test]
-fn copilot_hook_variants_exit_zero_when_the_bridge_is_missing() {
-    let variants = hook_shell_variants(COPILOT_HOOKS_JSON);
-    assert!(
-        !variants.is_empty(),
-        "copilot must ship per-shell hook commands so a missing bridge cannot deny tool calls"
-    );
-    for (shell, command) in variants {
-        let uninstalled = command.replace("wtcli.exe", MISSING_BRIDGE);
-        let Some(out) = run_hook_command(shell, &uninstalled) else {
-            continue;
-        };
-        assert!(
-            out.status.success(),
-            "copilot {shell:?} hook must exit 0 with no bridge installed: {uninstalled}\nstderr: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(
-            out.stdout.is_empty() && out.stderr.is_empty(),
-            "copilot {shell:?} hook must stay silent with no bridge installed: {uninstalled}\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+fn copilot_native_hooks_exit_zero_without_terminal_identity() {
+    if !hook_bridge_on_path() {
+        return;
+    }
+    let doc: Value = serde_json::from_str(COPILOT_HOOKS_JSON).unwrap();
+    for matchers in doc["hooks"].as_object().unwrap().values() {
+        for matcher in matchers.as_array().unwrap() {
+            for hook in matcher["hooks"].as_array().unwrap() {
+                let args: Vec<_> = hook["args"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|arg| arg.as_str().unwrap())
+                    .collect();
+                let out = std::process::Command::new(hook["exec"].as_str().unwrap())
+                    .args(args)
+                    .env_remove("WT_COM_CLSID")
+                    .env_remove("WT_SESSION")
+                    .output()
+                    .expect("native hook bridge should start without a shell");
+                assert!(
+                    out.status.success() && out.stdout.is_empty() && out.stderr.is_empty(),
+                    "native hook must silently skip a session without Terminal identity: {hook}\n\
+                     stdout: {}\nstderr: {}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
     }
 }
 
-/// Negative control for the test above, and the reason Copilot ships no bare
-/// `command` at all: the unguarded spelling is exactly what fails once the
-/// bridge is gone. Pinning that documented failure proves the guards are what
-/// prevents the denial, not some property the bare spelling already had.
+/// Negative control for the shell guards: an unguarded command fails once
+/// the bridge is gone.
 ///
 /// The string is built here rather than read from the bundle. Reading it back
 /// would tie this control to a field Copilot no longer ships, and a control
@@ -1132,41 +2084,6 @@ fn bare_hook_command_still_fails_when_the_bridge_is_missing() {
         !out.status.success(),
         "the bare command spelling is expected to fail without a bridge: {command}"
     );
-}
-
-/// Each per-shell variant must be written in the syntax of the shell it is
-/// dispatched through, still reach the same bridge invocation as `command`, and
-/// end by forcing a successful exit — that final `exit 0` is what stops a
-/// fail-closed `preToolUse` hook from denying tool calls.
-#[test]
-fn copilot_shell_variants_match_their_own_shell() {
-    for (shell, command) in hook_shell_variants(COPILOT_HOOKS_JSON) {
-        assert!(
-            command.contains("wtcli.exe agent-hook --cli-source copilot --event "),
-            "{shell:?} variant must invoke the same bridge as `command`: {command}"
-        );
-        assert!(
-            command.ends_with("; exit 0"),
-            "{shell:?} variant must end by forcing exit 0: {command}"
-        );
-        match shell {
-            HookShell::PowerShell => {
-                assert!(
-                    command.starts_with("try { wtcli.exe "),
-                    "the PowerShell variant must swallow CommandNotFoundException: {command}"
-                );
-                assert!(
-                    powershell_parses(&command),
-                    "the PowerShell variant must parse under PowerShell: {command}"
-                );
-            }
-            HookShell::Bash => assert!(
-                command.starts_with("command -v wtcli.exe >/dev/null 2>&1 && "),
-                "the bash variant must probe for the bridge before running it: {command}"
-            ),
-            HookShell::Cmd => panic!("no hook field is dispatched through cmd.exe"),
-        }
-    }
 }
 
 /// `pwsh` where available, else Windows PowerShell — both parse the constructs
@@ -1225,9 +2142,7 @@ fn hook_command_strings(hooks_json: &str) -> Vec<String> {
 /// config stays registered with the CLI.
 const MISSING_BRIDGE: &str = "wtcli-not-installed-probe.exe";
 
-/// Copilot's documented per-shell command fields, paired with the shell each
-/// one is dispatched through. Bundles that ship only the cross-platform
-/// `command` spelling contribute nothing here.
+/// Per-shell command overrides, paired with the shell each one targets.
 fn hook_shell_variants(hooks_json: &str) -> Vec<(HookShell, String)> {
     let doc: Value = serde_json::from_str(hooks_json).unwrap();
     let mut variants = Vec::new();
@@ -1237,6 +2152,7 @@ fn hook_shell_variants(hooks_json: &str) -> Vec<(HookShell, String)> {
                 for (field, shell) in [
                     ("powershell", HookShell::PowerShell),
                     ("bash", HookShell::Bash),
+                    ("commandWindows", HookShell::Cmd),
                 ] {
                     if let Some(command) = hook.get(field).and_then(Value::as_str) {
                         variants.push((shell, command.to_string()));
@@ -1295,9 +2211,8 @@ fn previous_hook_command_spellings_are_rejected() {
     }
 }
 
-/// Both CLIs must carry the common event set, and neither may subscribe a
-/// per-tool-call hook. `ErrorOccurred` must NOT appear (undocumented legacy
-/// name; the documented equivalent is `StopFailure`).
+/// Both CLIs carry the common event set. Only Copilot subscribes tool returns;
+/// PreToolUse remains absent and ErrorOccurred is not a supported event name.
 #[test]
 fn claude_and_copilot_carry_full_event_catalog() {
     const COMMON_EVENTS: &[&str] = &[
@@ -1308,22 +2223,8 @@ fn claude_and_copilot_carry_full_event_catalog() {
         "StopFailure",
         "Stop",
     ];
-    // Copilot's `PreToolUse` was the last per-tool-call subscription, kept for
-    // the Attention path that `app.rs` synthesizes when `tool_name` is a
-    // user-input tool. Copilot 1.0.81-2 fires `Notification` for the same
-    // question — both carrying the question text, ~0.9s apart — so the tool
-    // hook only bought a duplicate. It cost a PowerShell start per tool call
-    // (~536 ms measured, ~388 ms of it `pwsh` startup) on the fail-closed path,
-    // where the CLI blocks until the hook returns. The completion events went
-    // earlier for the same reason: `app.rs` discards them because `agent.stop`
-    // owns the turn-end.
-    //
-    // Turn-level Working is unaffected: `UserPromptSubmit` already maps to
-    // `ToolStarting`. What is given up is per-tool granularity in the session
-    // row — the tool's name, not its status.
-    const NO_PER_TOOL_EVENTS: &[&str] = &[
+    const UNSUBSCRIBED_EVENTS: &[&str] = &[
         "PreToolUse",
-        "PostToolUse",
         "PostToolUseFailure",
         "BeforeTool",
         "AfterTool",
@@ -1342,21 +2243,38 @@ fn claude_and_copilot_carry_full_event_catalog() {
             !hooks.contains("\"ErrorOccurred\":"),
             "{label} hooks.json still references undocumented ErrorOccurred"
         );
-        for event in NO_PER_TOOL_EVENTS {
+        for event in UNSUBSCRIBED_EVENTS {
             assert!(
                 !hooks.contains(&format!("\"{event}\":")),
-                "{label} hooks.json subscribes {event}, which fires once per tool \
-                 call and costs a shell start each time; the Attention path it \
-                 used to serve is covered by Notification"
+                "{label} hooks.json must not subscribe {event}"
             );
+        }
+        let doc: Value = serde_json::from_str(hooks).unwrap();
+        if label == "copilot" {
+            let handlers = doc["hooks"]["PostToolUse"][0]["hooks"].as_array().unwrap();
+            assert!(!handlers.is_empty());
+            for handler in handlers {
+                assert_eq!(
+                    handler["args"],
+                    serde_json::json!([
+                        "agent-hook",
+                        "--cli-source",
+                        "copilot",
+                        "--event",
+                        "agent.tool.finished"
+                    ])
+                );
+            }
+        } else {
+            assert!(doc["hooks"].get("PostToolUse").is_none());
         }
     }
 }
 
-/// Drops the fields that carry each CLI's own uninstall-resilience layer, so
+/// Drops the fields that carry each CLI's own execution mechanism, so
 /// the parity check below compares the shared event structure rather than
-/// failing on plumbing that is necessarily per-CLI: Copilot expresses it with
-/// `powershell` / `bash` / `timeoutSec` and ships no portable `command` at all,
+/// failing on plumbing that is necessarily per-CLI: Copilot uses
+/// `exec` / `args` / `timeoutSec` without a shell,
 /// Claude by pinning `shell` and guarding inside `command`.
 fn strip_per_cli_hook_fields(value: &mut Value) {
     match value {
@@ -1366,7 +2284,15 @@ fn strip_per_cli_hook_fields(value: &mut Value) {
             }
         }
         Value::Object(values) => {
-            for field in ["command", "powershell", "bash", "timeoutSec", "shell"] {
+            for field in [
+                "command",
+                "powershell",
+                "bash",
+                "timeoutSec",
+                "shell",
+                "exec",
+                "args",
+            ] {
                 values.remove(field);
             }
             for value in values.values_mut() {
@@ -1377,13 +2303,25 @@ fn strip_per_cli_hook_fields(value: &mut Value) {
     }
 }
 
-/// Claude and Copilot now share the same hook-event set exactly, differing
-/// only in the per-CLI fields that carry their uninstall-resilience layer.
-/// Copilot's tool-use hooks were the last divergence.
+/// CLI-specific hooks are excluded; all shared hooks retain parity.
 #[test]
 fn claude_and_copilot_hooks_json_are_parity_identical() {
     let mut normalized_claude: Value = serde_json::from_str(CLAUDE_HOOKS_JSON).unwrap();
     let mut normalized_copilot: Value = serde_json::from_str(COPILOT_HOOKS_JSON).unwrap();
+    assert!(
+        normalized_claude["hooks"]["CwdChanged"][0]["hooks"][0]["command"]
+            .as_str()
+            .is_some_and(|command| command.contains("--event agent.cwd.changed"))
+    );
+    normalized_claude["hooks"]
+        .as_object_mut()
+        .unwrap()
+        .remove("CwdChanged");
+    assert!(normalized_copilot["hooks"]
+        .as_object_mut()
+        .unwrap()
+        .remove("PostToolUse")
+        .is_some());
     strip_per_cli_hook_fields(&mut normalized_claude);
     strip_per_cli_hook_fields(&mut normalized_copilot);
 
@@ -1397,55 +2335,83 @@ fn claude_and_copilot_hooks_json_are_parity_identical() {
 /// metadata and declaring the hook file explicitly.
 #[test]
 fn copilot_uses_native_plugin_layout() {
-    let claude: Value = serde_json::from_str(CLAUDE_PLUGIN_JSON).unwrap();
+    let mut claude: Value = serde_json::from_str(CLAUDE_PLUGIN_JSON).unwrap();
     let mut copilot: Value = serde_json::from_str(COPILOT_PLUGIN_JSON).unwrap();
     assert_eq!(
         copilot.get("hooks").and_then(Value::as_str),
         Some("hooks/hooks.json")
     );
     copilot.as_object_mut().unwrap().remove("hooks");
-    assert_eq!(claude, copilot, "shared plugin metadata must stay aligned");
-
+    for manifest in [&mut claude, &mut copilot] {
+        manifest.as_object_mut().unwrap().remove("version");
+    }
     assert_eq!(
-        CLAUDE_MARKETPLACE_JSON, COPILOT_MARKETPLACE_JSON,
-        "claude/ and copilot/ marketplace.json must match byte-for-byte"
+        claude, copilot,
+        "shared non-version metadata must stay aligned"
+    );
+
+    let mut marketplaces: [Value; 2] = [
+        serde_json::from_str(CLAUDE_MARKETPLACE_JSON).unwrap(),
+        serde_json::from_str(COPILOT_MARKETPLACE_JSON).unwrap(),
+    ];
+    for marketplace in &mut marketplaces {
+        marketplace["plugins"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("version");
+    }
+    assert_eq!(
+        marketplaces[0], marketplaces[1],
+        "claude/ and copilot/ marketplace metadata must match except for version"
     );
 }
 
-/// The five bundles ship as one unit, so the installer's
-/// `bundled_version > installed_version` check only pushes a change to every
-/// CLI when they move together. `copilot_uses_native_plugin_layout` separately
-/// requires claude's and copilot's marketplace files to be byte-identical, and
-/// the version lives in those too — so a single-CLI bump is not expressible
-/// here even when only one bundle's content changed.
+/// Providers upgrade independently. A marketplace must advertise the version
+/// of its own plugin, not the version of an unrelated provider's bundle.
+/// Each expected release version moves with that provider alone; equality
+/// ensures a bump also advances its recorded rollback guard.
 #[test]
-fn native_hook_bundle_versions_stay_in_sync() {
-    const BUNDLE_VERSION: &str = "0.1.6";
+fn native_hook_bundle_versions_match_their_marketplaces() {
     let manifests = [
-        CLAUDE_PLUGIN_JSON,
-        COPILOT_PLUGIN_JSON,
-        GEMINI_EXTENSION_JSON,
-        CODEX_PLUGIN_JSON,
-        OPENCODE_PLUGIN_JSON,
+        ("claude", CLAUDE_PLUGIN_JSON, "0.1.9"),
+        ("copilot", COPILOT_PLUGIN_JSON, "0.1.9"),
+        ("gemini", GEMINI_EXTENSION_JSON, "0.1.7"),
+        ("codex", CODEX_PLUGIN_JSON, "0.1.9"),
+        ("opencode", OPENCODE_PLUGIN_JSON, "0.1.17"),
+        (
+            "antigravity",
+            include_str!("../wt-agent-hooks/antigravity/intelligent-terminal.json"),
+            "0.1.4",
+        ),
+        (
+            "antigravity-wsl",
+            include_str!("../wt-agent-hooks/antigravity-wsl/intelligent-terminal.json"),
+            "0.1.4",
+        ),
     ];
-    for manifest in manifests {
+    for (provider, manifest, expected_release) in manifests {
         let value: Value = serde_json::from_str(manifest).unwrap();
+        let version = value["version"]
+            .as_str()
+            .unwrap()
+            .parse::<Version>()
+            .expect("each provider needs a valid upgrade version");
+        let expected = expected_release.parse::<Version>().unwrap();
         assert_eq!(
-            value.get("version").and_then(Value::as_str),
-            Some(BUNDLE_VERSION)
+            version, expected,
+            "{provider} must update its own expected release version with its manifest"
         );
     }
 
-    for marketplace in [CLAUDE_MARKETPLACE_JSON, COPILOT_MARKETPLACE_JSON] {
-        let value: Value = serde_json::from_str(marketplace).unwrap();
+    for (manifest, marketplace) in [
+        (CLAUDE_PLUGIN_JSON, CLAUDE_MARKETPLACE_JSON),
+        (COPILOT_PLUGIN_JSON, COPILOT_MARKETPLACE_JSON),
+    ] {
+        let plugin: Value = serde_json::from_str(manifest).unwrap();
+        let registration: Value = serde_json::from_str(marketplace).unwrap();
         assert_eq!(
-            value
-                .get("plugins")
-                .and_then(Value::as_array)
-                .and_then(|plugins| plugins.first())
-                .and_then(|plugin| plugin.get("version"))
-                .and_then(Value::as_str),
-            Some(BUNDLE_VERSION)
+            registration["plugins"][0]["version"], plugin["version"],
+            "a provider's marketplace and plugin versions must agree"
         );
     }
 }
@@ -1453,20 +2419,20 @@ fn native_hook_bundle_versions_stay_in_sync() {
 #[test]
 fn opencode_plugin_has_runtime_guards_and_source_tag() {
     assert!(OPENCODE_PLUGIN_JS_CONTENT.contains(OPENCODE_MANAGED_MARKER));
-    assert!(OPENCODE_PLUGIN_JS_CONTENT.contains("process.env.WT_COM_CLSID"));
-    assert!(OPENCODE_PLUGIN_JS_CONTENT.contains("process.env.WT_SESSION"));
-    assert!(OPENCODE_PLUGIN_JS_CONTENT.contains("process.env.OPENCODE_CLIENT"));
-    assert!(OPENCODE_PLUGIN_JS_CONTENT.contains("\"acp\""));
-    assert!(OPENCODE_PLUGIN_JS_CONTENT.contains("\"wtcli.exe\""));
-    assert!(OPENCODE_PLUGIN_JS_CONTENT.contains("\"agent-hook\""));
-    assert!(!OPENCODE_PLUGIN_JS_CONTENT.contains("powershell"));
-    assert!(OPENCODE_PLUGIN_JS_CONTENT.contains("new TextEncoder().encode"));
-    assert!(OPENCODE_PLUGIN_JS_CONTENT.contains("\"opencode\""));
+    assert!(OPENCODE_BRIDGE_JS_CONTENT.contains("process.env.WT_COM_CLSID"));
+    assert!(OPENCODE_BRIDGE_JS_CONTENT.contains("process.env.WT_SESSION"));
+    assert!(OPENCODE_BRIDGE_JS_CONTENT.contains("process.env.OPENCODE_CLIENT"));
+    assert!(OPENCODE_BRIDGE_JS_CONTENT.contains("\"acp\""));
+    assert!(OPENCODE_BRIDGE_JS_CONTENT.contains("\"wtcli.exe\""));
+    assert!(OPENCODE_BRIDGE_JS_CONTENT.contains("\"agent-hook\""));
+    assert!(!OPENCODE_BRIDGE_JS_CONTENT.contains("powershell"));
+    assert!(OPENCODE_BRIDGE_JS_CONTENT.contains("new TextEncoder().encode"));
+    assert!(OPENCODE_BRIDGE_JS_CONTENT.contains("\"opencode\""));
     assert!(OPENCODE_PLUGIN_JS_CONTENT.contains("agent.session.start"));
-    assert!(OPENCODE_PLUGIN_JS_CONTENT.contains("value.data?.message"));
-    assert!(OPENCODE_PLUGIN_JS_CONTENT.contains("if (!sessionID) return"));
+    assert!(OPENCODE_BRIDGE_JS_CONTENT.contains("value.data?.message"));
+    assert!(OPENCODE_PLUGIN_JS_CONTENT.contains("!sessionID"));
     assert!(OPENCODE_PLUGIN_JS_CONTENT.contains("info.title !== previous.title"));
-    assert!(OPENCODE_PLUGIN_JS_CONTENT.contains("rootSessions.get(sessionID).cwd"));
+    assert!(OPENCODE_PLUGIN_JS_CONTENT.contains("roots.get(id)?.cwd"));
 }
 
 #[test]
@@ -2112,13 +3078,27 @@ fn copilot_config_lookup_handles_disabled_plugin() {
 /// disk and the env override is unset.
 #[test]
 fn bundle_resolve_source_returns_none_when_nothing_resolves() {
+    let _env = crate::test_support::lock_env();
     // Save & clear WTA_HOOKS_BUNDLE_DIR so the test doesn't pick up
     // the dev tree's bundle via a leftover env var.
     let saved = std::env::var_os("WTA_HOOKS_BUNDLE_DIR");
-    // SAFETY: tests run with --test-threads=1 in CI, but even without
-    // serialization, every other test that touches this env var
-    // restores it; collisions would manifest as flakes here, not data
-    // corruption. We accept the small risk.
+    struct RestoreBundleDir(Option<std::ffi::OsString>);
+    impl Drop for RestoreBundleDir {
+        fn drop(&mut self) {
+            // SAFETY: this test holds the shared environment lock until after
+            // this guard is dropped, serializing process-wide env mutation.
+            unsafe {
+                match self.0.take() {
+                    Some(value) => std::env::set_var("WTA_HOOKS_BUNDLE_DIR", value),
+                    None => std::env::remove_var("WTA_HOOKS_BUNDLE_DIR"),
+                }
+            }
+        }
+    }
+    let _restore = RestoreBundleDir(saved);
+
+    // SAFETY: this test holds the shared environment lock while changing the
+    // process-wide environment variable.
     unsafe {
         std::env::set_var(
             "WTA_HOOKS_BUNDLE_DIR",
@@ -2135,14 +3115,6 @@ fn bundle_resolve_source_returns_none_when_nothing_resolves() {
     // env path didn't trip the false-positive).
     let info = bundle::resolve_source();
     assert_ne!(info.kind, "env", "nonexistent env path must not match");
-
-    // Restore.
-    unsafe {
-        match saved {
-            Some(v) => std::env::set_var("WTA_HOOKS_BUNDLE_DIR", v),
-            None => std::env::remove_var("WTA_HOOKS_BUNDLE_DIR"),
-        }
-    }
 }
 
 /// Schema versions are stable contracts with the Settings UI and
@@ -2151,7 +3123,7 @@ fn bundle_resolve_source_returns_none_when_nothing_resolves() {
 /// as a test failure.
 #[test]
 fn schema_versions_are_pinned() {
-    assert_eq!(STATUS_SCHEMA_VERSION, 4);
+    assert_eq!(STATUS_SCHEMA_VERSION, 5);
     assert_eq!(UNINSTALL_SCHEMA_VERSION, 2);
 }
 
@@ -2285,6 +3257,32 @@ fn install_action_upgrades_a_complete_but_outdated_bridge() {
         }),
         InstallAction::Upgrade
     );
+}
+
+#[test]
+fn install_action_upgrades_only_the_provider_with_a_newer_bundle() {
+    for &cli in CliKind::ALL {
+        let bundled = if cli == CliKind::OpenCode {
+            "0.1.8"
+        } else {
+            "0.1.7"
+        };
+        let status = CliStatus {
+            installed_version: Some("0.1.7".into()),
+            bundle_version: Some(bundled.into()),
+            ..installed_status(cli.name())
+        };
+        let expected = if cli == CliKind::OpenCode {
+            InstallAction::Upgrade
+        } else {
+            InstallAction::Skip
+        };
+        assert_eq!(
+            decide_install_action(cli, &status, None),
+            expected,
+            "{cli:?}"
+        );
+    }
 }
 
 /// An unreadable version on either side is not proof of staleness. `install`
@@ -2512,6 +3510,612 @@ fn reconciliation_plan_installs_missing_and_upgrades_stale_hooks() {
     assert!(plan.contains(&(CliKind::Copilot, InstallAction::Install)));
     assert!(plan.contains(&(CliKind::Claude, InstallAction::Upgrade)));
     assert!(!plan.iter().any(|(cli, _)| *cli == CliKind::Gemini));
+}
+
+#[test]
+fn reconciliation_preserves_explicit_disables_even_with_partial_installs() {
+    let home = unique_dir("disabled-hooks");
+    for (path, contents) in [
+        (
+            ".claude/settings.json",
+            r#"{"enabledPlugins":{"wt-agent-hooks@wt-local":false}}"#,
+        ),
+        (
+            ".copilot/config.json",
+            r#"{"installedPlugins":[{"name":"wt-agent-hooks","marketplace":"wt-local","enabled":false}]}"#,
+        ),
+        (
+            ".gemini/config/config.json",
+            r#"{"plugins":{"wt-agent-hooks":{"enabled":false}}}"#,
+        ),
+    ] {
+        let path = home.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    let report = StatusReport {
+        schema_version: STATUS_SCHEMA_VERSION,
+        clis: ["claude", "copilot", "antigravity", "gemini"]
+            .into_iter()
+            .map(|name| CliStatus {
+                plugin_installed: false,
+                detection_fallback: Some("fs"),
+                ..installed_status(name)
+            })
+            .collect(),
+        bundle_source: BundleSourceInfo {
+            kind: "none",
+            path: None,
+        },
+    };
+
+    assert_eq!(
+        build_reconciliation_plan_for_home(CliScope::All, &report, Some(&home)),
+        vec![(CliKind::Gemini, InstallAction::Install)]
+    );
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn reconciliation_prefers_an_explicitly_enabled_live_copilot_over_a_disabled_copy() {
+    let home = unique_dir("copilot-combined-registration");
+    let config_dir = home.join(".copilot");
+    let marketplace = home.join("marketplace");
+    let plugin_dir = marketplace.join(PLUGIN_NAME);
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::create_dir_all(&plugin_dir).unwrap();
+    let manifest = plugin_dir.join("plugin.json");
+    let copy = config_dir.join("config.json");
+    let copied_opt_out = r#"{"installedPlugins":[{"name":"wt-agent-hooks","marketplace":"wt-local","enabled":false}]}"#;
+    fs::write(&copy, copied_opt_out).unwrap();
+    fs::write(&manifest, r#"{"name":"wt-agent-hooks","version":"0.1.5"}"#).unwrap();
+    let report = StatusReport {
+        schema_version: STATUS_SCHEMA_VERSION,
+        clis: vec![CliStatus {
+            installed_version: Some("0.1.5".into()),
+            marketplace_path: Some(marketplace.to_string_lossy().into_owned()),
+            ..installed_status("copilot")
+        }],
+        bundle_source: BundleSourceInfo {
+            kind: "none",
+            path: None,
+        },
+    };
+    let scope = CliScope::One(CliKind::Copilot);
+    let force = [(CliKind::Copilot, InstallAction::Install)];
+    let mut observed = Vec::new();
+    for (enabled, readable) in [
+        (Some(true), true),
+        (Some(false), true),
+        (None, true),
+        (Some(true), false),
+    ] {
+        write_copilot_settings(&config_dir, &marketplace, enabled);
+        if !readable {
+            fs::remove_file(&manifest).unwrap();
+        }
+        let plan = build_reconciliation_plan_for_home(scope, &report, Some(&home));
+        let mut attempted = Vec::new();
+        let failures = apply_install_plan_locked_with(&force, &home, |kind, action| {
+            attempted.push((kind, action));
+            None
+        });
+        assert!(failures.is_empty());
+        observed.push((plan, attempted));
+    }
+    let retained = fs::read_to_string(&copy).unwrap();
+    fs::remove_dir_all(home).unwrap();
+    assert_eq!(
+        observed,
+        [
+            (
+                vec![(CliKind::Copilot, InstallAction::Upgrade)],
+                force.to_vec(),
+            ),
+            (vec![], vec![]),
+            (vec![], vec![]),
+            (vec![], vec![]),
+        ]
+    );
+    assert_eq!(retained, copied_opt_out);
+}
+
+#[test]
+fn reconciliation_does_not_mistake_another_plugin_or_missing_entry_for_opt_out() {
+    let home = unique_dir("unrelated-disable");
+    let dir = home.join(".claude");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("settings.json"),
+        r#"{"enabledPlugins":{"wt-agent-hooks@elsewhere":false}}"#,
+    )
+    .unwrap();
+    let report = StatusReport {
+        schema_version: STATUS_SCHEMA_VERSION,
+        clis: vec![CliStatus {
+            plugin_enabled: false,
+            ..installed_status("claude")
+        }],
+        bundle_source: BundleSourceInfo {
+            kind: "none",
+            path: None,
+        },
+    };
+
+    assert_eq!(
+        build_reconciliation_plan_for_home(CliScope::All, &report, Some(&home)),
+        vec![(CliKind::Claude, InstallAction::Install)]
+    );
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn reconciliation_checks_opt_out_again_before_applying_a_repair() {
+    let home = unique_dir("disabled-before-repair");
+    let dir = home.join(".claude");
+    fs::create_dir_all(&dir).unwrap();
+    let settings = dir.join("settings.json");
+    fs::write(
+        &settings,
+        r#"{"enabledPlugins":{"wt-agent-hooks@wt-local":false}}"#,
+    )
+    .unwrap();
+    let plan = [
+        (CliKind::Claude, InstallAction::Upgrade),
+        (CliKind::Gemini, InstallAction::Install),
+    ];
+    let mut attempted = Vec::new();
+    let failures = apply_install_plan_locked_with(&plan, &home, |kind, _| {
+        attempted.push(kind);
+        None
+    });
+
+    assert!(failures.is_empty());
+    assert_eq!(attempted, vec![CliKind::Gemini]);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn restore_claude_confirms_user_scope_and_reads_back_the_new_state() {
+    let dir = unique_dir("restore-claude-user");
+    let settings = dir.join("settings.json");
+    fs::write(
+        &settings,
+        r#"{"enabledPlugins":{"wt-agent-hooks@wt-local":false}}"#,
+    )
+    .unwrap();
+    let mut listing = 0;
+    let mut enables = 0;
+    let outcome = restore_claude_user_hook(&dir, |args| {
+        if args == ["plugin", "list", "--json"] {
+            listing += 1;
+            return Some(if listing == 1 {
+                r#"[{"id":"wt-agent-hooks@wt-local","scope":"local","enabled":false},{"id":"wt-agent-hooks@wt-local","scope":"user","enabled":false}]"#.into()
+            } else {
+                r#"[{"id":"wt-agent-hooks@wt-local","scope":"local","enabled":false},{"id":"wt-agent-hooks@wt-local","scope":"user","enabled":true}]"#.into()
+            });
+        }
+        assert_eq!(
+            args,
+            [
+                "plugin",
+                "enable",
+                "wt-agent-hooks@wt-local",
+                "--scope",
+                "user"
+            ]
+        );
+        enables += 1;
+        fs::write(
+            &settings,
+            r#"{"enabledPlugins":{"wt-agent-hooks@wt-local":true}}"#,
+        )
+        .unwrap();
+        Some(String::new())
+    });
+
+    assert_eq!(outcome, HookRestoreOutcome::ReEnabled);
+    assert_eq!(enables, 1);
+    assert_eq!(listing, 2);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn restore_claude_does_not_enable_a_project_only_install() {
+    let dir = unique_dir("restore-claude-project");
+    fs::write(
+        dir.join("settings.json"),
+        r#"{"enabledPlugins":{"wt-agent-hooks@wt-local":false}}"#,
+    )
+    .unwrap();
+    let outcome = restore_claude_user_hook(&dir, |args| {
+        assert_eq!(args, ["plugin", "list", "--json"]);
+        Some(r#"[{"id":"wt-agent-hooks@wt-local","scope":"project","enabled":false}]"#.into())
+    });
+    assert_eq!(outcome, HookRestoreOutcome::Blocked);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn restore_claude_does_not_report_success_when_the_disable_is_still_present() {
+    let dir = unique_dir("restore-claude-noop");
+    fs::write(
+        dir.join("settings.json"),
+        r#"{"enabledPlugins":{"wt-agent-hooks@wt-local":false}}"#,
+    )
+    .unwrap();
+    let mut enables = 0;
+    let outcome = restore_claude_user_hook(&dir, |args| {
+        if args == ["plugin", "list", "--json"] {
+            return Some(
+                r#"[{"id":"wt-agent-hooks@wt-local","scope":"user","enabled":false}]"#.into(),
+            );
+        }
+        enables += 1;
+        Some(String::new())
+    });
+    assert_eq!(outcome, HookRestoreOutcome::Unverified);
+    assert_eq!(enables, 1);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+const COPILOT_LIVE_HOOK_DISABLED: &str =
+    r#"[{"name":"wt-agent-hooks","marketplace":"wt-local","source":"live","enabled":false}]"#;
+const COPILOT_LIVE_HOOK_ENABLED: &str =
+    r#"[{"name":"wt-agent-hooks","marketplace":"wt-local","source":"live","enabled":true}]"#;
+
+#[test]
+fn restore_copilot_enables_only_the_exact_live_user_hook() {
+    let dir = unique_dir("restore-copilot-user");
+    let settings = dir.join("settings.json");
+    fs::write(
+        &settings,
+        r#"{"enabledPlugins":{"wt-agent-hooks@wt-local":false}}"#,
+    )
+    .unwrap();
+    let mut listings = 0;
+    let outcome = restore_copilot_user_hook(&dir, |args| {
+        if args == ["plugin", "list", "--json"] {
+            listings += 1;
+            return Some(
+                if listings == 1 {
+                    COPILOT_LIVE_HOOK_DISABLED
+                } else {
+                    COPILOT_LIVE_HOOK_ENABLED
+                }
+                .into(),
+            );
+        }
+        assert_eq!(args, ["plugin", "enable", "wt-agent-hooks@wt-local"]);
+        fs::write(
+            &settings,
+            r#"{"enabledPlugins":{"wt-agent-hooks@wt-local":true}}"#,
+        )
+        .unwrap();
+        Some(String::new())
+    });
+
+    assert_eq!(outcome, HookRestoreOutcome::ReEnabled);
+    assert_eq!(listings, 2);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn restore_copilot_does_not_mutate_without_matching_user_and_cli_evidence() {
+    let dir = unique_dir("restore-copilot-blocked");
+    let settings = dir.join("settings.json");
+    fs::write(
+        &settings,
+        r#"{"enabledPlugins":{"wt-agent-hooks@another":false}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        restore_copilot_user_hook(&dir, |_| panic!("no explicit user opt-out")),
+        HookRestoreOutcome::Unchanged
+    );
+    fs::write(
+        &settings,
+        r#"{"enabledPlugins":{"wt-agent-hooks@wt-local":false}}"#,
+    )
+    .unwrap();
+    for (listing, expected) in [
+        (
+            r#"[{"name":"wt-agent-hooks","marketplace":"wt-local","source":"external","enabled":false}]"#,
+            HookRestoreOutcome::Blocked,
+        ),
+        (
+            r#"[{"name":"wt-agent-hooks","marketplace":"other","source":"live","enabled":false}]"#,
+            HookRestoreOutcome::Blocked,
+        ),
+        (
+            r#"[{"name":"wt-agent-hooks","marketplace":"wt-local","source":"live","enabled":false},{"name":"wt-agent-hooks","marketplace":"wt-local","source":"live","enabled":false}]"#,
+            HookRestoreOutcome::Unverified,
+        ),
+        ("not JSON", HookRestoreOutcome::Unverified),
+    ] {
+        assert_eq!(
+            restore_copilot_user_hook(&dir, |args| {
+                assert_eq!(args, ["plugin", "list", "--json"]);
+                Some(listing.into())
+            }),
+            expected
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn restore_copilot_requires_both_config_and_cli_readback() {
+    let dir = unique_dir("restore-copilot-readback");
+    let settings = dir.join("settings.json");
+    for config_changed in [false, true] {
+        fs::write(
+            &settings,
+            r#"{"enabledPlugins":{"wt-agent-hooks@wt-local":false}}"#,
+        )
+        .unwrap();
+        let mut enabled = false;
+        assert_eq!(
+            restore_copilot_user_hook(&dir, |args| {
+                if args == ["plugin", "list", "--json"] {
+                    return Some(
+                        if enabled && !config_changed {
+                            COPILOT_LIVE_HOOK_ENABLED
+                        } else {
+                            COPILOT_LIVE_HOOK_DISABLED
+                        }
+                        .into(),
+                    );
+                }
+                assert_eq!(args, ["plugin", "enable", "wt-agent-hooks@wt-local"]);
+                enabled = true;
+                if config_changed {
+                    fs::write(
+                        &settings,
+                        r#"{"enabledPlugins":{"wt-agent-hooks@wt-local":true}}"#,
+                    )
+                    .unwrap();
+                }
+                Some(String::new())
+            }),
+            HookRestoreOutcome::Unverified
+        );
+        assert!(enabled);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn gemini_restore_preserves_workspace_rules_and_requires_native_readback() {
+    let home = unique_dir("gemini-restore");
+    let extensions = gemini_extension_dir(&home).parent().unwrap().to_path_buf();
+    let plugin = extensions.join(GEMINI_EXTENSION_DIR_NAME);
+    fs::create_dir_all(&plugin).unwrap();
+    let prefs = extensions.join("extension-enablement.json");
+    let home_rule = format!("/{}/{}", home.to_str().unwrap().replace('\\', "/"), "*");
+    let workspace_rule = format!("!{}project/*", home_rule.trim_end_matches('*'));
+    let write = |rules: &[String]| {
+        fs::write(
+            &prefs,
+            serde_json::json!({"wt-agent-hooks":{"overrides":rules}}).to_string(),
+        )
+        .unwrap();
+    };
+    for rules in [
+        vec![workspace_rule.clone()],
+        vec![format!("!{home_rule}"), workspace_rule],
+    ] {
+        write(&rules);
+        assert!(gemini_restore::protects(&home));
+        assert_eq!(
+            gemini_restore::restore_with(&home, |_| panic!("workspace rules must be preserved")),
+            HookRestoreOutcome::Blocked
+        );
+    }
+
+    for effective_readback in [false, true] {
+        write(&[format!("!{home_rule}")]);
+        let mut enabled = false;
+        let outcome = gemini_restore::restore_with(&home, |args| {
+            if args == ["extensions", "list", "-o", "json"] {
+                return Some(serde_json::json!([{
+                    "name":"wt-agent-hooks", "path":plugin, "isActive":enabled && effective_readback,
+                    "installMetadata":{"type":"local"}, "hooks":{"SessionStart":[]}
+                }]).to_string());
+            }
+            assert_eq!(
+                args,
+                ["extensions", "enable", "wt-agent-hooks", "--scope", "user"]
+            );
+            enabled = true;
+            write(std::slice::from_ref(&home_rule));
+            Some(String::new())
+        });
+        assert_eq!(
+            outcome,
+            if effective_readback {
+                HookRestoreOutcome::ReEnabled
+            } else {
+                HookRestoreOutcome::Unverified
+            }
+        );
+    }
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn codex_restore_requires_matching_user_opt_out_and_both_readbacks() {
+    let home = unique_dir("codex-restore");
+    let config = home.join("config.toml");
+    let write = |enabled| {
+        fs::write(
+            &config,
+            format!(
+                r#"[plugins."wt-agent-hooks@wt-local"]
+enabled = {enabled}
+"#
+            ),
+        )
+        .unwrap();
+    };
+    for effective_readback in [false, true] {
+        write(false);
+        assert_eq!(codex_restore::user_enabled(&config), Ok(Some(false)));
+        let reads = std::cell::Cell::new(0);
+        let outcome = codex_restore::restore_with(
+            &config,
+            || {
+                reads.set(reads.get() + 1);
+                Some(
+                    serde_json::json!({"installed":[{
+                        "pluginId":"wt-agent-hooks@wt-local","installed":true,
+                        "enabled":reads.get() == 2 && effective_readback,
+                        "source":{"source":"local"}, "installPolicy":"AVAILABLE"
+                    }]})
+                    .to_string(),
+                )
+            },
+            || {
+                write(true);
+                HookRestoreOutcome::ReEnabled
+            },
+        );
+        assert_eq!(
+            outcome,
+            if effective_readback {
+                HookRestoreOutcome::ReEnabled
+            } else {
+                HookRestoreOutcome::Unverified
+            }
+        );
+    }
+    write(true);
+    assert_eq!(
+        codex_restore::restore_with(&config, || panic!("no user opt-out"), || panic!("no write")),
+        HookRestoreOutcome::Unchanged
+    );
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn codex_restore_rejects_non_user_overrides_and_uses_the_user_file_version() {
+    let config = Path::new(r"C:\codex-test\config.toml");
+    let mut response = serde_json::json!({"layers":[
+        {"name":{"type":"user","file":config,"profile":null},"version":"sha256:user","config":{
+            "plugins":{"wt-agent-hooks@wt-local":{"enabled":false}}
+        }},
+        {"name":{"type":"system"},"version":"sha256:system","config":{}}
+    ]});
+    assert_eq!(
+        codex_restore::user_version(&response, config),
+        Some("sha256:user")
+    );
+    response["layers"][1]["config"] = serde_json::json!({
+        "plugins":{"wt-agent-hooks@wt-local":{"enabled":false}}
+    });
+    assert_eq!(codex_restore::user_version(&response, config), None);
+    assert_eq!(
+        codex_restore::user_version(&response, Path::new(r"C:\other\config.toml")),
+        None
+    );
+}
+
+#[test]
+fn opencode_protects_user_selectors_in_jsonc() {
+    let text = concat!(
+        "{\r\n",
+        "  // Preserve the entry and its neighbors verbatim.\r\n",
+        "  \"plugins\": [\"some-other-plugin\", \"-wt-agent-hooks\",],\r\n",
+        "  \"description\": \"-wt-agent-hooks\",\r\n",
+        "}\r\n",
+    );
+    assert!(opencode_restore::protects_text(text));
+    for protected in [
+        r#"{"plugins":["-*"]}"#,
+        r#"{"plugins":["*","-wt-agent-hooks"]}"#,
+        r#"{"plugins":["-wt-agent-hooks","wt-agent-hooks"]}"#,
+        r#"{"plugins":["-wt-agent-hooks"],"plugins":[]}"#,
+        r#"{"plugins":["-wt-agent-hooks""#,
+    ] {
+        assert!(opencode_restore::protects_text(protected));
+    }
+    assert!(!opencode_restore::protects_text(
+        r#"{"plugins":["-another-plugin"],"description":"-wt-agent-hooks"}"#
+    ));
+}
+
+#[test]
+fn restore_copilot_reports_a_copied_opt_out_without_running_the_cli() {
+    let dir = unique_dir("restore-copilot-copied");
+    let config = dir.join("config.json");
+    for (marketplace, outcome) in [
+        ("wt-local", HookRestoreOutcome::Blocked),
+        ("unrelated", HookRestoreOutcome::Unchanged),
+    ] {
+        let text = serde_json::json!({"installedPlugins":[
+            {"name":"wt-agent-hooks","marketplace":marketplace,"enabled":false}
+        ]})
+        .to_string();
+        fs::write(&config, &text).unwrap();
+        assert_eq!(
+            restore_copilot_user_hook(&dir, |_| panic!("no native write")),
+            outcome
+        );
+        assert_eq!(fs::read_to_string(&config).unwrap(), text);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn restore_checks_committed_sessions_again_before_dispatch() {
+    let dir = unique_dir("restore-session-commit");
+    let settings = dir.join("settings.json");
+    fs::write(
+        &settings,
+        "{ // comment\n \"agentSessionManagementEnabled\": true,\n}",
+    )
+    .unwrap();
+    assert!(restore_process::sessions_enabled(&settings));
+    fs::write(&settings, r#"{"agentSessionManagementEnabled":false}"#).unwrap();
+    assert!(!restore_process::sessions_enabled(&settings));
+    fs::write(&settings, "{}").unwrap();
+    assert!(!restore_process::sessions_enabled(&settings));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn restore_capture_cancels_a_shim_and_its_inherited_pipe() {
+    use std::{
+        process::Command,
+        time::{Duration, Instant},
+    };
+    let mut cmd = Command::new(std::env::var_os("ComSpec").unwrap());
+    cmd.args(["/d", "/c", "ping -n 60 127.0.0.1"]);
+    let started = Instant::now();
+    let active = || started.elapsed() < Duration::from_millis(300);
+    let authorize = || active().then_some(Box::new(()) as Box<dyn std::any::Any>);
+    assert!(restore_process::capture(cmd, &active, &authorize).is_none());
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn restore_capture_keeps_authorization_until_the_command_completes() {
+    use std::{cell::Cell, process::Command};
+
+    struct Authorization<'a>(&'a Cell<bool>);
+    impl Drop for Authorization<'_> {
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
+    }
+
+    let active = Cell::new(true);
+    let mut cmd = Command::new(std::env::var_os("ComSpec").unwrap());
+    cmd.args(["/d", "/c", "echo enabled"]);
+    let result = restore_process::capture(cmd, &|| active.get(), &|| Some(Authorization(&active)));
+    assert!(result.is_some_and(|result| result.success && result.stdout.trim() == "enabled"));
+    assert!(!active.get());
 }
 
 // ---- run_plugin_cli idempotency (#17) -------------------------------
@@ -3099,30 +4703,6 @@ fn read_version_field_parses_plugin_json() {
     )
     .unwrap();
     assert_eq!(read_version_field(&path), Some("0.1.1".parse().unwrap()));
-}
-
-#[test]
-fn install_for_codex_skips_when_home_absent() {
-    let tmp = unique_dir("codex-home-absent");
-    // Smoke test: passing a nonexistent HOME-like dir shouldn't panic.
-    // After the binary-only detection change, the function skips when
-    // `codex` is not on PATH (the common case on CI). On a dev machine
-    // with `codex` installed and a bundle resolvable next to `wta.exe`
-    // the call may proceed further; the contract this test enforces is
-    // "no panic regardless".
-    install_for_codex(&tmp);
-    let _ = fs::remove_dir_all(tmp);
-}
-
-#[test]
-fn install_dispatches_codex() {
-    // Smoke: dispatching to all per-CLI installers against an empty
-    // HOME shouldn't panic. Each installer gates on its CLI being on
-    // PATH, so on CI (where none of these CLIs are installed) every
-    // one short-circuits cleanly.
-    let tmp = unique_dir("codex-dispatch");
-    ensure_installed_in(&tmp);
-    let _ = fs::remove_dir_all(tmp);
 }
 
 #[test]
@@ -3978,14 +5558,11 @@ fn decide_skip_disabled_takes_precedence_over_live() {
 /// pre-1.0.81-8 CLI still has.
 #[test]
 fn decide_upgrades_copied_copilot_install() {
-    let info = installed("0.1.0", true);
+    let manifest: Value = serde_json::from_str(COPILOT_PLUGIN_JSON).unwrap();
+    let bundled_version = manifest["version"].as_str().unwrap().parse().unwrap();
+    let info = installed("0.1.8", true);
     assert!(!info.loads_live);
-    let a = decide_upgrade(
-        CliKind::Copilot,
-        Some("0.1.6".parse().unwrap()),
-        Some(&info),
-        None,
-    );
+    let a = decide_upgrade(CliKind::Copilot, Some(bundled_version), Some(&info), None);
     assert_eq!(a, UpgradeAction::UpdatePlugin);
 }
 
@@ -4043,6 +5620,18 @@ fn decide_copilot_and_claude_upgrade_via_update_plugin() {
         let a = decide_upgrade(cli, Some("0.1.1".parse().unwrap()), Some(&info), None);
         assert_eq!(a, UpgradeAction::UpdatePlugin, "cli={cli:?}");
     }
+}
+
+#[test]
+fn decide_antigravity_013_upgrade_via_update_plugin() {
+    let info = installed("0.1.3", true);
+    let action = decide_upgrade(
+        CliKind::Antigravity,
+        Some("0.1.4".parse().unwrap()),
+        Some(&info),
+        None,
+    );
+    assert_eq!(action, UpgradeAction::UpdatePlugin);
 }
 
 #[test]

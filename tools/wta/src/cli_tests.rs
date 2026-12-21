@@ -117,7 +117,7 @@ fn cli_parses_owner_tab_and_window_identity() {
 }
 
 #[test]
-fn sessions_list_cli_parses_json_and_master_override() {
+fn sessions_list_cli_parses_json_and_owning_master() {
     let cli = Cli::try_parse_from([
         "wta",
         "sessions",
@@ -131,24 +131,125 @@ fn sessions_list_cli_parses_json_and_master_override() {
     assert!(cli.json);
     match cli.command {
         Some(Command::Sessions {
-            action: SessionsAction::List { master, origin },
+            action:
+                SessionsAction::List {
+                    master,
+                    origin,
+                    include_status,
+                },
         }) => {
-            assert_eq!(master.as_deref(), Some(r"\\.\pipe\wta-master-test"));
+            assert_eq!(master, r"\\.\pipe\wta-master-test");
             // Default keeps the historical debug behavior — show
             // every origin. MVP sessions picker has its own default in
             // `app::resolve_sessions_origin_filter`; this CLI default is
             // intentionally divergent so `wta sessions list` is
             // the "see everything" debug tool.
             assert_eq!(origin, SessionsOriginArg::All);
+            assert!(!include_status, "plain JSON listing must remain JSONL");
         }
         other => panic!("expected sessions list command, got {other:?}"),
     }
 }
 
 #[test]
+fn sessions_list_cli_preserves_status_snapshot_without_discovery() {
+    let cli = Cli::try_parse_from([
+        "wta",
+        "sessions",
+        "list",
+        "--master",
+        r"\\.\pipe\wta-master-test",
+        "--origin",
+        "shell",
+        "--json",
+        "--include-status",
+    ])
+    .expect("sidebar history invocation parses");
+    assert!(cli.json);
+    match cli.command {
+        Some(Command::Sessions {
+            action:
+                SessionsAction::List {
+                    origin,
+                    include_status,
+                    ..
+                },
+        }) => {
+            assert!(include_status);
+            assert_eq!(origin, SessionsOriginArg::Shell);
+        }
+        other => panic!("expected sessions list command, got {other:?}"),
+    }
+}
+
+#[test]
+fn sessions_refresh_is_explicit_and_removed_discovery_flag_is_rejected() {
+    assert!(Cli::try_parse_from([
+        "wta",
+        "sessions",
+        "list",
+        "--master",
+        "pipe",
+        "--all-agents"
+    ])
+    .is_err());
+    let cli =
+        Cli::try_parse_from(["wta", "sessions", "refresh", "--master", "pipe", "--json"]).unwrap();
+    assert!(cli.json);
+    assert!(matches!(
+        cli.command,
+        Some(Command::Sessions {
+            action: SessionsAction::Refresh { master, retry_history: false }
+        }) if master == "pipe"
+    ));
+    let retry = Cli::try_parse_from([
+        "wta",
+        "sessions",
+        "refresh",
+        "--master",
+        "pipe",
+        "--retry-history",
+    ])
+    .unwrap();
+    assert!(matches!(
+        retry.command,
+        Some(Command::Sessions {
+            action: SessionsAction::Refresh {
+                retry_history: true,
+                ..
+            }
+        })
+    ));
+    assert!(Cli::try_parse_from([
+        "wta",
+        "sessions",
+        "list",
+        "--master",
+        "pipe",
+        "--retry-history",
+    ])
+    .is_err());
+}
+
+#[test]
+fn sessions_list_status_requires_json() {
+    assert!(Cli::try_parse_from([
+        "wta",
+        "sessions",
+        "list",
+        "--master",
+        "pipe",
+        "--include-status"
+    ])
+    .is_err());
+}
+
+#[test]
 fn sessions_list_cli_parses_origin_shell() {
-    let cli = Cli::try_parse_from(["wta", "sessions", "list", "--origin", "shell"])
-        .expect("sessions list --origin shell parses");
+    let cli = Cli::try_parse_from([
+        "wta", "sessions", "list", "--master", "pipe", "--origin", "shell",
+    ])
+    .expect("sessions list --origin shell parses");
     match cli.command {
         Some(Command::Sessions {
             action: SessionsAction::List { origin, .. },
@@ -162,8 +263,16 @@ fn sessions_list_cli_parses_origin_shell() {
 
 #[test]
 fn sessions_list_cli_parses_origin_agent_pane() {
-    let cli = Cli::try_parse_from(["wta", "sessions", "list", "--origin", "agent-pane"])
-        .expect("sessions list --origin agent-pane parses");
+    let cli = Cli::try_parse_from([
+        "wta",
+        "sessions",
+        "list",
+        "--master",
+        "pipe",
+        "--origin",
+        "agent-pane",
+    ])
+    .expect("sessions list --origin agent-pane parses");
     match cli.command {
         Some(Command::Sessions {
             action: SessionsAction::List { origin, .. },
@@ -174,7 +283,122 @@ fn sessions_list_cli_parses_origin_agent_pane() {
                 agent_sessions::OriginFilter::AgentPaneOnly,
             );
         }
+
         other => panic!("expected sessions list command, got {other:?}"),
+    }
+}
+
+#[test]
+fn sessions_activate_cli_parses_qualified_identity_and_target_window() {
+    let cli = Cli::try_parse_from([
+        "wta",
+        "sessions",
+        "activate",
+        "--master",
+        r"\\.\pipe\wta-master-normal",
+        "--session-id",
+        "same-raw-id",
+        "--provider",
+        "copilot",
+        "--location",
+        "wsl",
+        "--wsl-distro",
+        "Ubuntu",
+        "--universe",
+        "tenant-a",
+        "--window-id",
+        "42",
+        "--activation-id",
+        "activation-1",
+        "--json",
+    ])
+    .expect("sessions activate parses");
+
+    assert!(cli.json);
+    match cli.command {
+        Some(Command::Sessions {
+            action:
+                SessionsAction::Activate {
+                    master,
+                    session_id,
+                    provider,
+                    location,
+                    wsl_distro,
+                    universe,
+                    window_id,
+                    activation_id,
+                    status_only,
+                },
+        }) => {
+            assert_eq!(master, r"\\.\pipe\wta-master-normal");
+            assert_eq!(session_id, "same-raw-id");
+            assert_eq!(provider, "copilot");
+            assert_eq!(location, "wsl");
+            assert_eq!(wsl_distro.as_deref(), Some("Ubuntu"));
+            assert_eq!(universe.as_deref(), Some("tenant-a"));
+            assert_eq!(window_id, 42);
+            assert_eq!(activation_id, "activation-1");
+            assert!(!status_only);
+        }
+        other => panic!("expected sessions activate command, got {other:?}"),
+    }
+}
+
+#[test]
+fn sessions_activate_status_only_never_selects_a_new_operation() {
+    let cli = Cli::try_parse_from([
+        "wta",
+        "sessions",
+        "activate",
+        "--master",
+        r"\\.\pipe\wta-master-normal",
+        "--session-id",
+        "session",
+        "--provider",
+        "copilot",
+        "--location",
+        "host",
+        "--window-id",
+        "42",
+        "--activation-id",
+        "original-activation",
+        "--status-only",
+        "--json",
+    ])
+    .unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(Command::Sessions {
+            action: SessionsAction::Activate { master, status_only: true, activation_id, .. }
+        }) if activation_id == "original-activation" && master == r"\\.\pipe\wta-master-normal"
+    ));
+}
+
+#[test]
+fn sessions_activate_requires_an_owner_even_for_status_only() {
+    for action in ["list", "refresh"] {
+        assert!(Cli::try_parse_from(["wta", "sessions", action, "--json"]).is_err());
+    }
+    for status_only in [false, true] {
+        let mut args = vec![
+            "wta",
+            "sessions",
+            "activate",
+            "--session-id",
+            "session",
+            "--provider",
+            "copilot",
+            "--location",
+            "host",
+            "--window-id",
+            "42",
+            "--activation-id",
+            "original-activation",
+        ];
+        if status_only {
+            args.push("--status-only");
+        }
+        assert!(Cli::try_parse_from(args).is_err());
     }
 }
 
@@ -283,7 +507,7 @@ fn process_label_subcommands() {
     assert_eq!(process_label(&probe_host), "probe");
 
     // Any other subcommand is a short-lived wtcli-style client.
-    let sessions = Cli::try_parse_from(["wta", "sessions", "list"]).unwrap();
+    let sessions = Cli::try_parse_from(["wta", "sessions", "list", "--master", "pipe"]).unwrap();
     assert_eq!(process_label(&sessions), "cli");
 }
 
@@ -294,6 +518,8 @@ fn delegate_command_parses_explicit_source_and_distro() {
     let cli = Cli::try_parse_from([
         "wta",
         "delegate",
+        "--master",
+        r"\\.\pipe\wta-master-normal",
         "--delegate-agent",
         "codex",
         "--delegate-source",
@@ -305,10 +531,12 @@ fn delegate_command_parses_explicit_source_and_distro() {
     .expect("flags must parse");
     match cli.command {
         Some(Command::Delegate {
+            master,
             delegate_source,
             delegate_wsl_distro,
             ..
         }) => {
+            assert_eq!(master.as_deref(), Some(r"\\.\pipe\wta-master-normal"));
             assert_eq!(delegate_source.as_deref(), Some("wsl"));
             assert_eq!(delegate_wsl_distro.as_deref(), Some("Ubuntu"));
         }
@@ -329,6 +557,57 @@ fn delegate_command_source_and_distro_default_to_none() {
             assert!(delegate_wsl_distro.is_none());
         }
         other => panic!("expected Command::Delegate, got {other:?}"),
+    }
+}
+
+#[test]
+fn delegate_command_preserves_sidebar_only_when_requested() {
+    for preserve in [false, true] {
+        let mut args = vec!["wta", "delegate", "--delegate-agent", "copilot"];
+        if preserve {
+            args.push("--preserve-sidebar-view");
+        }
+        match Cli::try_parse_from(args).expect("flags must parse").command {
+            Some(Command::Delegate {
+                prompt,
+                preserve_sidebar_view,
+                ..
+            }) => {
+                assert!(prompt.is_none());
+                assert_eq!(preserve_sidebar_view, preserve);
+            }
+            other => panic!("expected Command::Delegate, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn delegate_split_requires_paired_target_and_session_flags() {
+    assert!(Cli::try_parse_from(["wta", "delegate", "--split-pane", "pane"]).is_err());
+    assert!(Cli::try_parse_from(["wta", "delegate", "--split-session", "sid"]).is_err());
+    let cli = Cli::try_parse_from([
+        "wta",
+        "delegate",
+        "--delegate-agent",
+        "copilot",
+        "--split-pane",
+        "pane",
+        "--split-session",
+        "sid",
+    ])
+    .unwrap();
+    match cli.command {
+        Some(Command::Delegate {
+            prompt,
+            split_pane,
+            split_session,
+            ..
+        }) => {
+            assert!(prompt.is_none());
+            assert_eq!(split_pane.as_deref(), Some("pane"));
+            assert_eq!(split_session.as_deref(), Some("sid"));
+        }
+        other => panic!("expected delegate, got {other:?}"),
     }
 }
 
@@ -397,7 +676,6 @@ fn master_session_management_reconciliation_defaults_on_and_can_be_disabled() {
 }
 
 // ── json_str_or_num: tolerant scalar extraction for human table rows ─────────
-
 #[test]
 fn json_str_or_num_reads_strings_and_numbers_else_dash() {
     let v = serde_json::json!({ "s": "hi", "n": 42, "b": true, "nl": null });

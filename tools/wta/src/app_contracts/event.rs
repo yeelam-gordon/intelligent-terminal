@@ -6,13 +6,52 @@ use super::{
 };
 
 pub enum AppEvent {
+    AgentPaneOriginLookupCompleted {
+        found: bool,
+    },
+    AgentPaneOriginRecorded {
+        pane_id: String,
+        key: crate::session_registry::HistoryRowKey,
+    },
     Key(KeyEvent),
     Mouse(MouseEvent),
     Tick,
+    AutofixSnapshotReady {
+        request_id: u64,
+        result: Result<crate::protocol::acp::client::AutofixSnapshot, String>,
+    },
+    RecommendationExecutionSettled {
+        tab_id: String,
+        prompt_id: u64,
+        success: bool,
+    },
     RevealTick,
     Resize(u16, u16),
     FocusChanged(bool),
     ConnectionStage(String),
+    AcpAuthenticationMethods {
+        agent_id: String,
+        source: crate::agent_source::AgentSource,
+        methods: Vec<agent_client_protocol::schema::v1::AuthMethod>,
+    },
+    AcpAuthenticationBrowser {
+        attempt_id: uuid::Uuid,
+        url: String,
+    },
+    SourceLoginProgress {
+        agent_id: String,
+        source: crate::agent_source::AgentSource,
+        generation: u64,
+        device_code: String,
+        verify_url: String,
+    },
+    SourceLoginComplete {
+        agent_id: String,
+        source: crate::agent_source::AgentSource,
+        generation: u64,
+        success: bool,
+        error: Option<String>,
+    },
     /// Native cloud catalog carried over the private helper↔master channel.
     /// Kept separate from the current session's ACP-advertised models so a
     /// BYOK session that reports no selector cannot erase clean-probed models.
@@ -34,6 +73,11 @@ pub enum AppEvent {
     AgentReconnectReady(crate::protocol::acp::client::AgentReconnectRequest),
     /// The ACP task exited before it could consume a queued reconnect request.
     AgentClientFailed,
+    SessionTelemetryBound {
+        tab_id: String,
+        session_id: String,
+        observation_id: uuid::Uuid,
+    },
     SessionAttached {
         tab_id: String,
         session_id: String,
@@ -111,12 +155,12 @@ pub enum AppEvent {
         tab_id: String,
         message: String,
     },
-    AgentPasteTextReady {
+    AgentPasteReady {
         tab_id: String,
         generation: u64,
-        text: String,
+        content: crate::win32::ClipboardPaste,
     },
-    AgentPasteTextFailed {
+    AgentPasteFailed {
         tab_id: String,
         generation: u64,
         error: String,
@@ -311,9 +355,10 @@ pub enum AppEvent {
     AgentSessionEvent(crate::agent_sessions::SessionEvent),
     AliveSnapshotLoaded(Vec<crate::session_registry::SessionInfo>),
     AliveSessionAdded(crate::session_registry::SessionInfo),
-    AliveSessionRemoved(agent_client_protocol::schema::v1::SessionId),
+    AliveSessionRemoved(crate::session_registry::SessionRemovedParams),
     AliveJoinUpgrade(Vec<(String, Option<String>)>),
     SessionsChanged,
+    SessionsFallbackTick,
     DirectTerminalActionProposal {
         context: crate::agent_tools::action_proposal::channel::ValidationContext,
         payload: String,

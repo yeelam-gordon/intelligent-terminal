@@ -19,11 +19,13 @@
 
 use async_trait::async_trait;
 
+use super::client::AutofixTextKind;
 use crate::coordinator::default_supported_delegate_agents;
 use crate::pane_context::PaneContext;
 use crate::shell::ShellManager;
 
 const ACTIVE_PANE_CONTEXT_MAX_CHARS: usize = 4000;
+const SOURCE_PANE_SESSION_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn truncate_for_prompt(text: &str, max_chars: usize) -> String {
     let mut chars = text.chars();
@@ -308,6 +310,9 @@ async fn resolve_pane_by_session_id(
 struct CapturedPaneContext {
     pane: serde_json::Value,
     output: Option<String>,
+    // A successful consolidated response may have no output. Legacy read
+    // failures must remain distinguishable from that valid empty capture.
+    output_available: bool,
 }
 
 fn validate_pane_context(value: &serde_json::Value) -> Result<&serde_json::Value, &'static str> {
@@ -428,7 +433,7 @@ async fn capture_pane_context(
         return None;
     }
 
-    let output = if let Some(value) = response {
+    let (output, output_available) = if let Some(value) = response {
         let protocol_truncated = value
             .get("truncated")
             .and_then(serde_json::Value::as_bool)
@@ -451,15 +456,102 @@ async fn capture_pane_context(
             truncated = value.get("truncated").and_then(serde_json::Value::as_bool),
             "pane_context_request_complete"
         );
-        output
+        (output, true)
     } else {
         let pane_id = json_str_or_num(pane.get("session_id")).or_else(|| {
             warn_unavailable("legacy_source_unresolved");
             None
         })?;
-        read_pane_last_message_legacy(shell_mgr, &pane_id, max_lines, max_chars).await
+        let output = read_pane_last_message_legacy(shell_mgr, &pane_id, max_lines, max_chars).await;
+        let output_available = output.is_some();
+        (output, output_available)
     };
-    Some(CapturedPaneContext { pane, output })
+    Some(CapturedPaneContext {
+        pane,
+        output,
+        output_available,
+    })
+}
+
+#[async_trait]
+pub(super) trait SourcePaneSessionLookup: Send + Sync {
+    async fn lookup_source_pane_session(
+        &self,
+        pane_session_id: &str,
+    ) -> anyhow::Result<Option<String>>;
+}
+
+pub(super) struct MasterSourcePaneSessionLookup<'a> {
+    conn: &'a super::conn::ClientLink,
+}
+
+impl<'a> MasterSourcePaneSessionLookup<'a> {
+    pub(super) fn new(conn: &'a super::conn::ClientLink) -> Self {
+        Self { conn }
+    }
+}
+
+#[async_trait]
+impl SourcePaneSessionLookup for MasterSourcePaneSessionLookup<'_> {
+    async fn lookup_source_pane_session(
+        &self,
+        pane_session_id: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let request =
+            crate::session_registry::build_source_pane_session_by_pane_request(pane_session_id);
+        let response = self.conn.ext_method(request).await?;
+        let parsed =
+            crate::session_registry::parse_source_pane_session_by_pane_response(&response.0)?;
+        Ok(parsed.session_id.map(|sid| sid.0.to_string()))
+    }
+}
+
+pub(super) async fn lookup_source_pane_agent_session_id(
+    lookup: Option<&dyn SourcePaneSessionLookup>,
+    pane_session_id: &str,
+) -> Option<String> {
+    lookup_source_pane_agent_session_id_with_timeout(
+        lookup,
+        pane_session_id,
+        SOURCE_PANE_SESSION_LOOKUP_TIMEOUT,
+    )
+    .await
+}
+
+async fn lookup_source_pane_agent_session_id_with_timeout(
+    lookup: Option<&dyn SourcePaneSessionLookup>,
+    pane_session_id: &str,
+    timeout: std::time::Duration,
+) -> Option<String> {
+    let Some(lookup) = lookup else {
+        tracing::debug!(
+            target: "acp.terminal_context",
+            pane_session_id,
+            "source_pane_session_lookup_unsupported"
+        );
+        return None;
+    };
+    match tokio::time::timeout(timeout, lookup.lookup_source_pane_session(pane_session_id)).await {
+        Ok(Ok(session_id)) => session_id,
+        Ok(Err(error)) => {
+            tracing::warn!(
+                target: "acp.terminal_context",
+                pane_session_id,
+                error = %error,
+                "source_pane_session_lookup_failed"
+            );
+            None
+        }
+        Err(_) => {
+            tracing::warn!(
+                target: "acp.terminal_context",
+                pane_session_id,
+                timeout_ms = timeout.as_millis() as u64,
+                "source_pane_session_lookup_timed_out"
+            );
+            None
+        }
+    }
 }
 
 struct PlannerTerminalContext {
@@ -471,6 +563,7 @@ struct PlannerTerminalContext {
 async fn build_terminal_context(
     shell_mgr: &ShellManager,
     pane_context: Option<&PaneContext>,
+    source_pane_session_lookup: Option<&dyn SourcePaneSessionLookup>,
 ) -> Option<PlannerTerminalContext> {
     let captured = capture_pane_context(
         shell_mgr,
@@ -479,9 +572,15 @@ async fn build_terminal_context(
         ACTIVE_PANE_CONTEXT_MAX_CHARS,
     )
     .await?;
-    let active = captured.pane;
+    let CapturedPaneContext {
+        pane: active,
+        output,
+        ..
+    } = captured;
 
     let target_pane_id = json_str_or_num(active.get("session_id"))?;
+    let agent_session_id =
+        lookup_source_pane_agent_session_id(source_pane_session_lookup, &target_pane_id).await;
     let target_window_title = active
         .get("title")
         .and_then(|v| v.as_str())
@@ -506,15 +605,18 @@ async fn build_terminal_context(
         "terminal_context_target_resolved"
     );
 
-    let json = serde_json::to_string(&serde_json::json!({
+    let mut terminal_context = serde_json::json!({
         "activeTarget": target_pane_id,
         "window_title": target_window_title,
         "cwd": target_cwd,
         "shell": target_shell,
         "locale": user_locale_tag(),
-        "buffer": captured.output,
-    }))
-    .ok()?;
+        "buffer": output,
+    });
+    if let Some(agent_session_id) = agent_session_id {
+        terminal_context["agent_session_id"] = serde_json::Value::String(agent_session_id);
+    }
+    let json = serde_json::to_string(&terminal_context).ok()?;
 
     Some(PlannerTerminalContext {
         json,
@@ -535,6 +637,137 @@ fn user_locale_tag() -> String {
     rust_i18n::locale().to_string()
 }
 
+/// Immutable source context captured when an autofix request is accepted.
+/// Provider policy and permission state deliberately are not part of this value.
+#[derive(Debug, Clone)]
+pub(crate) struct AutofixSnapshot {
+    source_pane_id: String,
+    context_pane: serde_json::Value,
+    shell_exe: String,
+    terminal_output: Option<String>,
+    command_resolver_invocation:
+        Option<crate::agent_tools::command_resolution::CommandResolverInvocation>,
+}
+
+impl AutofixSnapshot {
+    pub(crate) fn source_pane_id(&self) -> &str {
+        &self.source_pane_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(source_pane_id: &str) -> Self {
+        Self {
+            source_pane_id: source_pane_id.to_string(),
+            context_pane: serde_json::json!({
+                "session_id": source_pane_id,
+                "shell": "cmd.exe",
+                "cwd": "C:\\test",
+                "is_agent_pane": false,
+            }),
+            shell_exe: "cmd.exe".to_string(),
+            terminal_output: Some("failing-command\r\nCommand failed with exit code 1".to_string()),
+            command_resolver_invocation: command_resolver_invocation(
+                Some("cmd.exe"),
+                Some(&serde_json::json!({ "cwd": "C:\\test" })),
+            ),
+        }
+    }
+
+    /// UTF-8 payload size for queue budgets, excluding allocator/struct overhead.
+    pub(crate) fn payload_bytes(&self) -> usize {
+        self.source_pane_id.len()
+            + self.shell_exe.len()
+            + self.terminal_output.as_ref().map_or(0, String::len)
+            + self.context_pane.to_string().len()
+            + self
+                .command_resolver_invocation
+                .as_ref()
+                .map_or(0, |invocation| invocation.payload_bytes())
+    }
+
+    pub(super) fn resolved_context(&self) -> ResolvedProviderContext {
+        ResolvedProviderContext {
+            context_pane: Some(self.context_pane.clone()),
+            shell_exe: Some(self.shell_exe.clone()),
+            terminal_output: self.terminal_output.clone(),
+            resolved_fix_pane: Some(self.source_pane_id.clone()),
+            planner_terminal_context: None,
+            resolved_planner_pane: None,
+            agent_session_id: None,
+            command_resolver_invocation: self.command_resolver_invocation.clone(),
+        }
+    }
+}
+
+pub(crate) async fn capture_autofix_snapshot(
+    shell_mgr: &ShellManager,
+    pane_context: &PaneContext,
+    text_kind: AutofixTextKind,
+) -> Result<AutofixSnapshot, String> {
+    let explicit_source = pane_context.source_pane_id.as_deref();
+    if explicit_source.is_some_and(|source| source.trim().is_empty())
+        || (text_kind == AutofixTextKind::FailureSummary && explicit_source.is_none())
+    {
+        return Err(rust_i18n::t!("queue.snapshot_source_required").to_string());
+    }
+    let captured = capture_pane_context(
+        shell_mgr,
+        explicit_source,
+        30,
+        ACTIVE_PANE_CONTEXT_MAX_CHARS,
+    )
+    .await
+    .ok_or_else(|| match explicit_source {
+        Some(source) => {
+            rust_i18n::t!("queue.snapshot_source_unavailable", pane = source).to_string()
+        }
+        None => rust_i18n::t!("queue.snapshot_source_required").to_string(),
+    })?;
+    let context_pane = captured.pane;
+    let source_pane_id = json_str_or_num(context_pane.get("session_id"))
+        .filter(|source| !source.trim().is_empty())
+        .ok_or_else(|| rust_i18n::t!("queue.snapshot_source_required").to_string())?;
+    if let Some(source) = explicit_source {
+        if source != source_pane_id {
+            return Err(
+                rust_i18n::t!("queue.snapshot_source_unavailable", pane = source).to_string(),
+            );
+        }
+    }
+    let shell_exe = shell_from_active(&context_pane).ok_or_else(|| {
+        rust_i18n::t!("queue.snapshot_shell_unavailable", pane = source_pane_id).to_string()
+    })?;
+    if context_pane
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .is_none_or(|cwd| cwd.trim().is_empty())
+    {
+        return Err(
+            rust_i18n::t!("queue.snapshot_cwd_unavailable", pane = source_pane_id).to_string(),
+        );
+    }
+    // An empty successful read is valid for user intent on a fresh/cleared
+    // pane. Freeze that absence; a failed read must never become empty evidence.
+    let terminal_output = captured.output.filter(|output| !output.trim().is_empty());
+    if !captured.output_available
+        || (text_kind == AutofixTextKind::FailureSummary && terminal_output.is_none())
+    {
+        return Err(
+            rust_i18n::t!("queue.snapshot_output_unavailable", pane = source_pane_id).to_string(),
+        );
+    }
+    Ok(AutofixSnapshot {
+        source_pane_id: source_pane_id.to_string(),
+        command_resolver_invocation: command_resolver_invocation(
+            Some(&shell_exe),
+            Some(&context_pane),
+        ),
+        context_pane,
+        shell_exe,
+        terminal_output,
+    })
+}
+
 pub(super) struct ResolvedProviderContext {
     pub(super) context_pane: Option<serde_json::Value>,
     pub(super) shell_exe: Option<String>,
@@ -542,6 +775,7 @@ pub(super) struct ResolvedProviderContext {
     pub(super) resolved_fix_pane: Option<String>,
     pub(super) planner_terminal_context: Option<String>,
     pub(super) resolved_planner_pane: Option<String>,
+    pub(super) agent_session_id: Option<String>,
     pub(super) command_resolver_invocation:
         Option<crate::agent_tools::command_resolution::CommandResolverInvocation>,
 }
@@ -551,6 +785,7 @@ pub(super) async fn resolve_provider_context(
     wt_connected: bool,
     shell_mgr: &ShellManager,
     pane_context: Option<&PaneContext>,
+    source_pane_session_lookup: Option<&dyn SourcePaneSessionLookup>,
 ) -> ResolvedProviderContext {
     let mut resolved = ResolvedProviderContext {
         context_pane: None,
@@ -559,6 +794,7 @@ pub(super) async fn resolve_provider_context(
         resolved_fix_pane: None,
         planner_terminal_context: None,
         resolved_planner_pane: None,
+        agent_session_id: None,
         command_resolver_invocation: if is_autofix {
             None
         } else {
@@ -569,7 +805,9 @@ pub(super) async fn resolve_provider_context(
         return resolved;
     }
     if !is_autofix {
-        if let Some(context) = build_terminal_context(shell_mgr, pane_context).await {
+        if let Some(context) =
+            build_terminal_context(shell_mgr, pane_context, source_pane_session_lookup).await
+        {
             resolved.planner_terminal_context = Some(context.json);
             resolved.resolved_planner_pane = Some(context.target_pane_id);
             resolved.command_resolver_invocation = context.resolver_invocation;
@@ -590,6 +828,12 @@ pub(super) async fn resolve_provider_context(
     };
 
     let source_pane_id = json_str_or_num(captured.pane.get("session_id"));
+    resolved.agent_session_id = match source_pane_id.as_deref() {
+        Some(pane_id) => {
+            lookup_source_pane_agent_session_id(source_pane_session_lookup, pane_id).await
+        }
+        None => None,
+    };
     if explicit_source.is_none() {
         resolved.resolved_fix_pane = source_pane_id.clone();
     }
@@ -635,6 +879,8 @@ pub(super) struct ContextRequest<'a> {
     pub(super) terminal_output: Option<&'a str>,
     /// Planner only: terminal context assembled with its authoritative target.
     pub(super) planner_terminal_context: Option<&'a str>,
+    /// Autofix only: resumable agent session currently bound to the failing pane.
+    pub(super) agent_session_id: Option<&'a str>,
     /// Resolver contract derived from the same authoritative pane.
     pub(super) command_resolver_invocation:
         Option<&'a crate::agent_tools::command_resolution::CommandResolverInvocation>,
@@ -851,12 +1097,16 @@ impl ContextProvider for ShellContextProvider {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let json = serde_json::to_string(&serde_json::json!({
+        let mut shell_context = serde_json::json!({
             "shell": req.shell_exe,
             "cwd": cwd,
             "locale": user_locale_tag(),
-        }))
-        .unwrap_or_else(|_| "{}".to_string());
+        });
+        if let Some(agent_session_id) = req.agent_session_id {
+            shell_context["agent_session_id"] =
+                serde_json::Value::String(agent_session_id.to_string());
+        }
+        let json = serde_json::to_string(&shell_context).unwrap_or_else(|_| "{}".to_string());
         Some(ContextSection {
             heading: "Shell Context",
             body: format!("```json\n{}\n```", json),
@@ -1011,6 +1261,7 @@ pub(super) mod tests {
                 "session_id": "pane-explicit",
                 "is_agent_pane": false,
             },
+            "agent_session_id": "agent-session-resumed",
             "content": "command output",
             "output_source": "last_command",
             "fallback_reason": "",
@@ -1053,6 +1304,29 @@ pub(super) mod tests {
 
         fn is_available(&self) -> bool {
             true
+        }
+    }
+
+    enum MockSourcePaneSessionLookup {
+        Found(&'static str),
+        Missing,
+        Error,
+        Pending,
+    }
+
+    #[async_trait::async_trait]
+    impl SourcePaneSessionLookup for MockSourcePaneSessionLookup {
+        async fn lookup_source_pane_session(
+            &self,
+            pane_session_id: &str,
+        ) -> anyhow::Result<Option<String>> {
+            assert_eq!(pane_session_id, "pane-explicit");
+            match self {
+                Self::Found(id) => Ok(Some((*id).to_string())),
+                Self::Missing => Ok(None),
+                Self::Error => anyhow::bail!("lookup failed"),
+                Self::Pending => std::future::pending().await,
+            }
         }
     }
 
@@ -1103,6 +1377,220 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn autofix_snapshot_preserves_supported_resolver_without_context_rereads() {
+        for shell in ["pwsh.exe", "cmd.exe", "wsl:Ubuntu"] {
+            let mut response = pane_context_response();
+            response["pane"]["shell"] = serde_json::json!(shell);
+            response["pane"]["cwd"] = serde_json::json!("C:\\frozen");
+            let channel = Arc::new(RecordingPaneContextChannel {
+                requests: AtomicUsize::new(0),
+                params: Mutex::new(None),
+                error: None,
+                response: Some(response),
+            });
+            let mgr = ShellManager::new().with_wt_channel(channel.clone());
+            let context = PaneContext {
+                source_pane_id: Some("pane-explicit".into()),
+                ..Default::default()
+            };
+            let snapshot =
+                capture_autofix_snapshot(&mgr, &context, AutofixTextKind::FailureSummary)
+                    .await
+                    .unwrap();
+            let resolved = snapshot.resolved_context();
+            if shell == "wsl:Ubuntu" {
+                assert!(resolved.command_resolver_invocation.is_none());
+            } else {
+                let invocation = resolved.command_resolver_invocation.unwrap();
+                assert_eq!(invocation.shell(), shell);
+                assert_eq!(invocation.cwd(), Some("C:\\frozen"));
+            }
+            assert_eq!(resolved.resolved_fix_pane.as_deref(), Some("pane-explicit"));
+            assert_eq!(channel.requests.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn autofix_snapshot_preserves_consolidated_bounds_and_protocol_truncation() {
+        for (content, protocol_truncated, expected) in [
+            (
+                "界".repeat(ACTIVE_PANE_CONTEXT_MAX_CHARS + 1),
+                false,
+                format!(
+                    "{}\n...<truncated>",
+                    "界".repeat(ACTIVE_PANE_CONTEXT_MAX_CHARS)
+                ),
+            ),
+            (
+                "bounded command output".to_string(),
+                true,
+                "bounded command output\n...<truncated>".to_string(),
+            ),
+        ] {
+            let mut response = pane_context_response();
+            response["pane"]["shell"] = serde_json::json!("bash");
+            response["pane"]["cwd"] = serde_json::json!("C:\\frozen");
+            response["content"] = serde_json::json!(content);
+            response["truncated"] = serde_json::json!(protocol_truncated);
+            let channel = Arc::new(RecordingPaneContextChannel {
+                requests: AtomicUsize::new(0),
+                params: Mutex::new(None),
+                error: None,
+                response: Some(response),
+            });
+            let mgr = ShellManager::new().with_wt_channel(channel.clone());
+            let context = PaneContext {
+                source_pane_id: Some("pane-explicit".to_string()),
+                ..Default::default()
+            };
+            let snapshot =
+                capture_autofix_snapshot(&mgr, &context, AutofixTextKind::FailureSummary)
+                    .await
+                    .expect("snapshot must retain the bounded consolidated capture");
+
+            assert_eq!(snapshot.source_pane_id(), "pane-explicit");
+            assert_eq!(snapshot.terminal_output.as_deref(), Some(expected.as_str()));
+            assert_eq!(channel.requests.load(Ordering::Relaxed), 1);
+            let params = channel.params.lock().unwrap().clone().unwrap();
+            assert_eq!(params["session_id"], "pane-explicit");
+            assert_eq!(params["max_lines"], 30);
+            assert_eq!(params["max_chars"], ACTIVE_PANE_CONTEXT_MAX_CHARS);
+        }
+    }
+
+    #[tokio::test]
+    async fn autofix_snapshot_rejects_failed_malformed_or_mismatched_capture_without_retry() {
+        let _locale = crate::test_support::lock_locale();
+        let mut mismatched = pane_context_response();
+        mismatched["pane"]["session_id"] = serde_json::json!("wrong-pane");
+        let mut malformed = pane_context_response();
+        malformed["content"] = serde_json::Value::Null;
+        for text_kind in [
+            AutofixTextKind::UserRequest,
+            AutofixTextKind::FailureSummary,
+        ] {
+            for (error, response) in [
+                (Some("GetPaneContext failed: 0x80070490"), None),
+                (None, Some(malformed.clone())),
+                (None, Some(mismatched.clone())),
+            ] {
+                let channel = Arc::new(RecordingPaneContextChannel {
+                    requests: AtomicUsize::new(0),
+                    params: Mutex::new(None),
+                    error,
+                    response,
+                });
+                let mgr = ShellManager::new().with_wt_channel(channel.clone());
+                let context = PaneContext {
+                    source_pane_id: Some("pane-explicit".to_string()),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    capture_autofix_snapshot(&mgr, &context, text_kind)
+                        .await
+                        .unwrap_err(),
+                    rust_i18n::t!("queue.snapshot_source_unavailable", pane = "pane-explicit"),
+                );
+                assert_eq!(channel.requests.load(Ordering::Relaxed), 1);
+                let params = channel.params.lock().unwrap().clone().unwrap();
+                assert_eq!(params["session_id"], "pane-explicit");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_autofix_snapshot_accepts_empty_consolidated_context() {
+        for explicit_source in [None, Some("pane-explicit")] {
+            for output_source in ["metadata_only", "buffer_tail"] {
+                let mut response = pane_context_response();
+                response["pane"]["shell"] = serde_json::json!("bash");
+                response["pane"]["cwd"] = serde_json::json!("C:\\frozen");
+                response["content"] = serde_json::json!("");
+                response["output_source"] = serde_json::json!(output_source);
+                response["line_count"] = serde_json::json!(0);
+                response["has_marks"] = serde_json::json!(false);
+                let channel = Arc::new(RecordingPaneContextChannel {
+                    requests: AtomicUsize::new(0),
+                    params: Mutex::new(None),
+                    error: None,
+                    response: Some(response),
+                });
+                let mgr = ShellManager::new().with_wt_channel(channel.clone());
+                let context = PaneContext {
+                    source_pane_id: explicit_source.map(str::to_string),
+                    ..Default::default()
+                };
+                let snapshot =
+                    capture_autofix_snapshot(&mgr, &context, AutofixTextKind::UserRequest)
+                        .await
+                        .expect("successful empty capture is valid for manual /fix");
+                assert_eq!(snapshot.source_pane_id(), "pane-explicit");
+                assert!(snapshot.terminal_output.is_none());
+                assert_eq!(channel.requests.load(Ordering::Relaxed), 1);
+                let params = channel.params.lock().unwrap().clone().unwrap();
+                assert_eq!(
+                    params.get("session_id").and_then(serde_json::Value::as_str),
+                    explicit_source,
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pane_context_ignores_legacy_terminal_agent_session_id() {
+        let mut response = pane_context_response();
+        response["agent_session_id"] = serde_json::json!("terminal-cache-session");
+        let channel = Arc::new(RecordingPaneContextChannel {
+            requests: AtomicUsize::new(0),
+            params: Mutex::new(None),
+            error: None,
+            response: Some(response),
+        });
+        let mgr = ShellManager::new().with_wt_channel(channel);
+
+        let context =
+            build_terminal_context(&mgr, None, Some(&MockSourcePaneSessionLookup::Missing))
+                .await
+                .expect("pane context remains valid without a registry match");
+        let parsed: serde_json::Value = serde_json::from_str(&context.json).unwrap();
+        assert!(parsed.get("agent_session_id").is_none());
+    }
+
+    #[tokio::test]
+    async fn source_pane_session_lookup_omits_field_when_missing_error_or_timeout() {
+        assert_eq!(
+            lookup_source_pane_agent_session_id_with_timeout(
+                Some(&MockSourcePaneSessionLookup::Found("agent-session-resumed")),
+                "pane-explicit",
+                std::time::Duration::from_millis(1),
+            )
+            .await
+            .as_deref(),
+            Some("agent-session-resumed")
+        );
+        for lookup in [
+            MockSourcePaneSessionLookup::Missing,
+            MockSourcePaneSessionLookup::Error,
+            MockSourcePaneSessionLookup::Pending,
+        ] {
+            assert!(lookup_source_pane_agent_session_id_with_timeout(
+                Some(&lookup),
+                "pane-explicit",
+                std::time::Duration::from_millis(1),
+            )
+            .await
+            .is_none());
+        }
+        assert!(lookup_source_pane_agent_session_id_with_timeout(
+            None,
+            "pane-explicit",
+            std::time::Duration::from_millis(1),
+        )
+        .await
+        .is_none());
+    }
+
+    #[tokio::test]
     async fn planner_and_autofix_resolve_context_with_one_request() {
         for is_autofix in [false, true] {
             for explicit_source in [None, Some("pane-explicit")] {
@@ -1118,8 +1606,15 @@ pub(super) mod tests {
                     ..Default::default()
                 };
 
-                let resolved =
-                    resolve_provider_context(is_autofix, true, &mgr, Some(&pane_context)).await;
+                let lookup = MockSourcePaneSessionLookup::Found("agent-session-resumed");
+                let resolved = resolve_provider_context(
+                    is_autofix,
+                    true,
+                    &mgr,
+                    Some(&pane_context),
+                    Some(&lookup),
+                )
+                .await;
 
                 assert_eq!(channel.requests.load(Ordering::Relaxed), 1);
                 let params = channel.params.lock().unwrap().clone().unwrap();
@@ -1136,6 +1631,10 @@ pub(super) mod tests {
                     );
                     assert_eq!(resolved.terminal_output.as_deref(), Some("command output"));
                     assert_eq!(
+                        resolved.agent_session_id.as_deref(),
+                        Some("agent-session-resumed")
+                    );
+                    assert_eq!(
                         resolved.resolved_fix_pane.as_deref(),
                         explicit_source.is_none().then_some("pane-explicit")
                     );
@@ -1147,6 +1646,7 @@ pub(super) mod tests {
                     let context: serde_json::Value =
                         serde_json::from_str(&resolved.planner_terminal_context.unwrap()).unwrap();
                     assert_eq!(context["activeTarget"], "pane-explicit");
+                    assert_eq!(context["agent_session_id"], "agent-session-resumed");
                     assert_eq!(context["buffer"], "command output");
                 }
             }
@@ -1170,7 +1670,8 @@ pub(super) mod tests {
                 };
 
                 let resolved =
-                    resolve_provider_context(is_autofix, true, &mgr, Some(&pane_context)).await;
+                    resolve_provider_context(is_autofix, true, &mgr, Some(&pane_context), None)
+                        .await;
 
                 assert_eq!(channel.requests.load(Ordering::Relaxed), 1);
                 assert!(resolved.context_pane.is_none());
@@ -1476,7 +1977,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn build_terminal_context_none_without_wt_channel() {
         let mgr = ShellManager::new();
-        assert!(build_terminal_context(&mgr, None).await.is_none());
+        assert!(build_terminal_context(&mgr, None, None).await.is_none());
     }
 
     #[tokio::test]
@@ -1486,7 +1987,7 @@ pub(super) mod tests {
             "is_agent_pane": true,
         }));
         assert!(
-            build_terminal_context(&mgr, None).await.is_none(),
+            build_terminal_context(&mgr, None, None).await.is_none(),
             "an active agent pane has no terminal output to ship"
         );
     }
@@ -1500,7 +2001,7 @@ pub(super) mod tests {
             "pid": std::process::id(),
             "is_agent_pane": false,
         }));
-        let context = build_terminal_context(&mgr, None)
+        let context = build_terminal_context(&mgr, None, None)
             .await
             .expect("a non-agent active pane must yield context json");
         let v: serde_json::Value = serde_json::from_str(&context.json).unwrap();
@@ -1510,6 +2011,7 @@ pub(super) mod tests {
         assert_eq!(v["cwd"], "C:\\workspace");
         // The mock returns metadata-only context, so `buffer` is null.
         assert!(v["buffer"].is_null());
+        assert!(v.get("agent_session_id").is_none());
         // pid is our own test process → shell resolves to the test binary exe.
         if cfg!(windows) {
             assert!(
@@ -1578,6 +2080,7 @@ pub(super) mod tests {
             shell_exe: None,
             terminal_output: None,
             planner_terminal_context: None,
+            agent_session_id: None,
             command_resolver_invocation: None,
         }
     }
@@ -1725,6 +2228,7 @@ pub(super) mod tests {
                 context_pane: Some(&pane),
                 shell_exe: Some("pwsh.exe"),
                 terminal_output: Some(output),
+                agent_session_id: Some("agent-session-resumed"),
                 command_resolver_invocation: Some(&invocation),
                 ..req_planner(&mgr, true)
             };
@@ -1762,6 +2266,9 @@ pub(super) mod tests {
                 assert!(sections[0].body.contains("indeterminate"));
                 assert!(sections[0].body.contains("unsupported"));
                 assert!(sections[0].body.contains(r"C:\\failing-pane"));
+                assert!(sections[1]
+                    .body
+                    .contains(r#""agent_session_id":"agent-session-resumed""#));
                 assert_eq!(sections[2].body, format!("```\n{output}\n```"));
                 assert!(
                     probes.attempts().is_empty(),

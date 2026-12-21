@@ -8,9 +8,13 @@ setup.title.sign_in: "Reikia prisijungti"
 # %{agent} is replaced with the agent display name at runtime.
 setup.subtitle.copilot_missing: "Jūsų agentas \"%{agent}\" neįdiegtas. Norėdami jį įdiegti, atlikite toliau nurodytus veiksmus. Norėdami pakeisti agentą, eikite į Išmanusis Terminalas Settings > Agent."
 setup.subtitle.agent_missing: "Jūsų agentas \"%{agent}\" neįdiegtas. Įdiekite jį iš naujo rankiniu būdu, tada bandykite dar kartą. Norėdami pakeisti agentą, eikite į Išmanusis Terminalas Settings > Agent."
-setup.subtitle.copilot_auth: "Jūsų agentas \"%{agent}\" reikalauja autentifikavimo. Norėdami prisijungti, atlikite toliau nurodytus veiksmus. Norėdami pakeisti agentą, eikite į Išmanusis Terminalas Settings > Agent."
-setup.subtitle.agent_auth: "Jūsų agentas \"%{agent}\" reikalauja autentifikavimo. Prisijunkite per agentą, tada pasirinkite \"Prisijungiau\" žemiau. Norėdami pakeisti agentą, eikite į Išmanusis Terminalas Settings > Agent."
+setup.subtitle.authentication_required: "Jūsų agentas \"%{agent}\" reikalauja autentifikavimo."  # Shared AI-agent auth intro; %{agent} is the display name. May stand alone; when available, a space and flow-specific guidance follow.
+setup.auth.sign_in: "Norėdami prisijungti, atlikite toliau nurodytus veiksmus."  # Shared guidance for device login and initial protocol SignIn; follows the auth intro.
+setup.auth.external_sign_in: "Prisijunkite per agentą, tada pasirinkite \"Prisijungiau\" žemiau."  # External-agent sign-in, then the setup.option.retry_auth confirmation; follows the auth intro.
+setup.auth.select_method: "Pasirinkite prisijungimo būdą, kad tęstumėte čia."  # Shown only inside the actual sign-in method picker; follows the auth intro.
+setup.auth.switch_agent: "Norėdami pakeisti agentą, eikite į Išmanusis Terminalas Settings > Agent."  # Shared auth guidance; "Agent" names the selector on the Settings "Agents" page, not the navigation label. {Locked="Settings","Agent"}
 setup.subtitle.connection_failed: "Nepavyko paleisti %{agent}."
+setup.subtitle.acp_missing: "Agento %{agent} ACP serveris neįdiegtas. Jis bus įdiegtas automatiškai."  # Shown when the ordinary CLI exists but its separate ACP server is missing. %{agent} is the AI agent display name. {Locked="ACP"}
 
 # {Locked=qps-ploc,qps-ploca,qps-plocm}
 
@@ -22,6 +26,7 @@ setup.option.retry_auth: "Prisijungiau — bandyti prisijungti dar kartą"
 setup.option.retry_connection: "Bandyti prisijungti dar kartą"
 setup.status.installing: "Diegiama..."
 setup.status.installing_copilot_cli: "Diegiamas GitHub Copilot CLI"
+setup.status.installing_acp: "Diegiamas agento %{agent} ACP serveris"  # Busy status while downloading and preparing the separate ACP server; %{agent} is the AI agent display name. {Locked="ACP"}
 setup.status.connecting_agent: "Jungiamasi prie %{agent}"
 setup.status.install_failed: "Diegimas nepavyko: "
 setup.status.installing_winget: " Diegiama per winget..."
@@ -43,6 +48,11 @@ auth.enterprise_domain_label: "  Enterprise domenas: "
 auth.enterprise_hint_footer: "  Enter = prisijungti · Esc = github.com"  # {Locked="Enter","Esc","github.com"}
 auth.login_failed_help_enterprise: "  Paspauskite Enter, kad bandytumėte dar kartą, arba Esc, kad naudotumėte github.com. Dažnos priežastys: neteisingai įvestas arba nepasiekiamas domenas, nebegaliojantis kodas arba nėra Copilot prieigos tame pagrindiniame kompiuteryje."  # {Locked="Enter","Esc","github.com","Copilot"}
 auth.login_failed_help_default: "  Paspauskite Enter, kad bandytumėte dar kartą, arba Esc, kad grįžtumėte."  # {Locked="Enter","Esc"}
+auth.browser_wait_hint: "Užbaikite prisijungimą naršyklėje. Paspauskite Esc, kad atšauktumėte laukimą."  # Browser sign-in progress; Esc cancels waiting. {Locked="Esc"}
+auth.browser_link_hint: "Naršyklė neatsidarė? Naudokite šią prisijungimo nuorodą. O: atidaryti · Y: kopijuoti."  # Manual fallback for the current sign-in URL; keyboard actions. {Locked="O","Y"}
+auth.browser_open_failed: "Nepavyko atidaryti naršyklės. Atidarykite prisijungimo nuorodą rankiniu būdu."  # Keep waiting for authorization after the default browser fails.
+auth.browser_copy_failed: "Nepavyko nukopijuoti prisijungimo nuorodos. Pažymėkite ją ir nukopijuokite rankiniu būdu."  # Clipboard failure; the displayed current sign-in URL remains usable.
+auth.failure_wait_timeout: "Prisijungimas nebuvo užbaigtas laiku. Bandykite dar kartą, kai būsite pasiruošę."  # Sign-in wait timeout; the user can retry later.
 
 # ── Chat view (src/ui/chat.rs) ──────────────────────────────────────────────
 chat.activity_thinking: "Mąsto..."
@@ -116,19 +126,52 @@ agent.install.launch_failed: "Failed to launch winget: %{error}"
 agent.install.winget_exited: "winget exited unexpectedly: %{error}"
 agent.install.winget_failed_code: "winget install failed (exit code %{code})"
 agent.install.unsupported: "Automatic install not supported for %{agent}"
+agent.install.acp_failed: "Nepavyko įdiegti agento %{agent} ACP serverio: %{error}"  # Installation failure; %{agent} is the AI agent display name and %{error} is a diagnostic description. {Locked="ACP"}
 agent.custom.auth_hint: "Įsitikinkite, kad %{name} yra įdiegtas ir yra jūsų PATH."  # {Locked="PATH"}
 
 # ── Agents view (src/ui/agents_view.rs) ─────────────────────────────────────
 agents.loading: "Įkeliama..."
 # {Locked="Enter","Esc","F5","↑","↓","/"} - key combinations, do not translate
 agents.footer_hint: "(↑ ↓ naršyti • Enter pradėti seansą • Esc išeiti • F5 atnaujinti • / ieškoti)"
-agents.status.active: "Aktyvus"
+agents.status.active: "Dirba"
 agents.status.waiting_for_input: "Laukia įvesties"
 agents.status.error: "Klaida"
 agents.status.idle: "Laukimo būsena"
+# Program status: a terminal program has completed work. This is not process exit or connection closure.
+agents.status.completed: "Baigta"
+# Status badge for a session in use outside Intelligent Terminal's live registrations; detailed activity is not shown.
+agents.status.in_use: "Naudojamas"
 
 # ── Layout welcome hint (src/ui/layout.rs) ──────────────────────────────────
 layout.welcome_hint: "  (Ctrl+Shift+. rodyti / slėpti agento skydelį • Ctrl+Shift+/ rodyti / slėpti agento seansą)"  # {Locked="Ctrl+Shift+.","Ctrl+Shift+/"}
+
+# ── Prompt queue (agent pane) ───────────────────────────────────────────────
+# Pending input has not been sent to the AI agent.
+queue.header: "Pranešimai eilėje: %{count}"  # Single-line pending count above input; includes user and automatic requests; hidden when empty
+queue.header_one: "Pranešimai eilėje: %{count}"  # Same count indicator when exactly one request is waiting; %{count} is 1
+queue.full: "Eilė pilna. Jūsų įvestis išsaugota."
+queue.enqueued: "Pranešimas įtrauktas į eilę."  # Info notification when a user message must wait before being sent to the AI agent
+queue.cancelled: "Atšaukti eilėje esantys pranešimai: %{count}. Galite siųsti naują pranešimą."  # Info notification when waiting requests are discarded after cancellation, failure, or session reset
+queue.session_busy: "Eilėje esantys pranešimai priklauso šiam pokalbiui. Prieš keisdami seansą ar konfigūraciją juos išsiųskite arba atmeskite."
+queue.paused_header: "Pristabdyta: %{count} laukia; automatiškai nesiunčiama"  # Pinned heading: automatic sending is stopped
+queue.recall: "Grąžinti paskutinę"  # Button: restore the newest pending request to the editor
+queue.send_remaining: "Siųsti likusias"  # Button: resume sending pending requests
+queue.discard: "Atmesti likusias"  # Button: discard pending requests, not the draft or active task
+queue.draft_busy: "Prieš grąžindami užklausą iš eilės pateikite arba išvalykite dabartinį juodraštį."
+queue.enqueued_paused: "Įtraukta į sustabdytą eilę. Norėdami ją paleisti, pasirinkite Siųsti likusias."
+queue.resubmit: "Reikia pateikti iš naujo"  # Prefix: fix evidence expired; recall and submit again
+queue.resume_blocked: "Laukiančių užklausų dar negalima siųsti. Išspręskite ryšio problemą arba užbaikite aktyvią sąveiką; grąžinkite nebegaliojančias taisymo užklausas ir pateikite jas iš naujo."
+queue.stopped: "Automatinis siuntimas sustabdytas. Laukiančios naudotojo užklausos išsaugotos."
+queue.capture_failed: "Nepavyko išsaugoti klaidos konteksto: %{error}"
+queue.auto: "Automatinis taisymas"  # Label for a queued, automatically requested analysis of a failed shell command
+# Auto-fix diagnostic capture errors for the source terminal pane, shown through queue.capture_failed.
+# Capture collects shell context, working directory and output, not a screenshot. %{pane} is a pane ID.
+queue.snapshot_source_required: "Norint surinkti duomenis automatiniam taisymui, reikia aiškiai nurodyti šaltinio skydelį."
+queue.snapshot_source_unavailable: "Automatinio taisymo šaltinio skydelis %{pane} nepasiekiamas."
+queue.snapshot_shell_unavailable: "Automatinio taisymo šaltinio skydelyje %{pane} nėra apvalkalo konteksto."
+queue.snapshot_cwd_unavailable: "Automatinio taisymo šaltinio skydelyje %{pane} nėra darbinio katalogo."
+queue.snapshot_output_unavailable: "Automatinio taisymo šaltinio skydelyje %{pane} nėra skaitomos išvesties."
+queue.snapshot_context_changed: "Komanda šaltinio skydelyje %{pane} pasikeitė, nespėjus išsaugoti jos klaidos konteksto."
 
 # ── Connection state ────────────────────────────────────────────────────────
 # Preparing the AI agent connection, including preflight and reuse of a cached agent.
@@ -267,3 +310,5 @@ system.config_update_failed: "Nepavyko atnaujinti %{option}: %{error}"
 system.yolo_disable_pending: "AI agento teikėjas nepatvirtino, kad seansas yra reikiamos neprivilegijuotos būsenos"  # Shown after the localized failure prefix while prompts remain blocked until the AI agent provider confirms that its privileged session mode is off. Provider means an AI agent provider, not a network provider.
 system.provider_command_blocked_by_policy: "%{command}: Automatinis patvirtinimas išjungtas pagal jūsų organizacijos politiką."  # {Locked="%{command}"} Shown when AllowAutomaticApproval blocks a provider-advertised privileged command.
 system.model_unknown: "Nežinomas modelis %{model} — įveskite /model, kad pamatytumėte galimų sąrašą."  # {Locked="%{model}","/model"}
+
+setup.subtitle.wsl_agent_missing: "Nepavyko rasti \"%{agent}\" distribucijos %{distro} prisijungimo aplinkoje. Patikrinkite šio Linux naudotojo diegimą, PATH ir komandų interpretatoriaus profilį, tada bandykite dar kartą."  # WSL login-shell detection; %{agent} is the agent display name, %{distro} is the Linux distribution name. {Locked="PATH"}

@@ -8,9 +8,13 @@ setup.title.sign_in: "ຕ້ອງການເຂົ້າສູ່ລະບົ�
 # %{agent} is replaced with the agent display name at runtime.
 setup.subtitle.copilot_missing: "Agent ຂອງທ່ານ \"%{agent}\" ບໍ່ໄດ້ຕິດຕັ້ງຢູ່། ໃຫ້ເຮັດຕາມຂັ້ນຕອນຂ້າງລຸ່ມເພື່ອຕິດຕັ້ງ། ເພື່ອປ່ຽນ agent, ໄປທີ່ ເທອຮ໌ມິນັລອັດຊະລິຍະ Settings > Agent།"
 setup.subtitle.agent_missing: "Agent ຂອງທ່ານ \"%{agent}\" ບໍ່ໄດ້ຕິດຕັ້ງຢູ່། ກະລຸນາຕິດຕັ້ງໃໝ່ດ້ວຍມື ແລ້ວລອງໃໝ່། ເພື່ອປ່ຽນ agent, ໄປທີ່ ເທອຮ໌ມິນັລອັດຊະລິຍະ Settings > Agent།"
-setup.subtitle.copilot_auth: "Agent ຂອງທ່ານ \"%{agent}\" ຕ້ອງການການຢືນຢັນຕົວຕົນ། ໃຫ້ເຮັດຕາມຂັ້ນຕອນຂ້າງລຸ່ມເພື່ອເຂົ້າສູ່ລະບົບ། ເພື່ອປ່ຽນ agent, ໄປທີ່ ເທອຮ໌ມິນັລອັດຊະລິຍະ Settings > Agent།"
-setup.subtitle.agent_auth: "Agent ຂອງທ່ານ \"%{agent}\" ຕ້ອງການການຢືນຢັນຕົວຕົນ། ກະລຸນາເຂົ້າສູ່ລະບົບຜ່ານ agent, ຈາກນັ້ນເລືອກ \"ຂ້ອຍໄດ້ເຂົ້າສູ່ລະບົບແລ້ວ\" ຂ້າງລຸ່ມ། ເພື່ອປ່ຽນ agent, ໄປທີ່ ເທອຮ໌ມິນັລອັດຊະລິຍະ Settings > Agent།"
+setup.subtitle.authentication_required: "Agent ຂອງທ່ານ \"%{agent}\" ຕ້ອງການການຢືນຢັນຕົວຕົນ."  # Shared AI-agent auth intro; %{agent} is the display name. May stand alone; when available, a space and flow-specific guidance follow.
+setup.auth.sign_in: "ໃຫ້ເຮັດຕາມຂັ້ນຕອນຂ້າງລຸ່ມເພື່ອເຂົ້າສູ່ລະບົບ."  # Shared guidance for device login and initial protocol SignIn; follows the auth intro.
+setup.auth.external_sign_in: "ກະລຸນາເຂົ້າສູ່ລະບົບຜ່ານ agent, ຈາກນັ້ນເລືອກ \"ຂ້ອຍໄດ້ເຂົ້າສູ່ລະບົບແລ້ວ\" ຂ້າງລຸ່ມ."  # External-agent sign-in, then the setup.option.retry_auth confirmation; follows the auth intro.
+setup.auth.select_method: "ເລືອກວິທີເຂົ້າສູ່ລະບົບເພື່ອສືບຕໍ່ຢູ່ທີ່ນີ້."  # Shown only inside the actual sign-in method picker; follows the auth intro.
+setup.auth.switch_agent: "ເພື່ອປ່ຽນ agent, ໄປທີ່ ເທອຮ໌ມິນັລອັດຊະລິຍະ Settings > Agent."  # Shared auth guidance; "Agent" names the selector on the Settings "Agents" page, not the navigation label. {Locked="Settings","Agent"}
 setup.subtitle.connection_failed: "ພວກເຮົາບໍ່ສາມາດເລີ່ມ %{agent} ໄດ້."
+setup.subtitle.acp_missing: "ເຊີບເວີ ACP ສຳລັບ %{agent} ຍັງບໍ່ໄດ້ຕິດຕັ້ງ. ລະບົບຈະຕິດຕັ້ງໃຫ້ໂດຍອັດຕະໂນມັດ."  # Shown when the ordinary CLI exists but its separate ACP server is missing. %{agent} is the AI agent display name. {Locked="ACP"}
 
 # {Locked=qps-ploc,qps-ploca,qps-plocm}
 
@@ -22,6 +26,7 @@ setup.option.retry_auth: "ຂ້ອຍໄດ້ເຂົ້າສູ່ລະບ
 setup.option.retry_connection: "ລອງເຊື່ອມຕໍ່ອີກຄັ້ງ"
 setup.status.installing: "ກຳລັງຕິດຕັ້ງ..."
 setup.status.installing_copilot_cli: "ກຳລັງຕິດຕັ້ງ GitHub Copilot CLI"
+setup.status.installing_acp: "ກຳລັງຕິດຕັ້ງ ACP ສຳລັບ %{agent}"  # Busy status while downloading and preparing the separate ACP server; %{agent} is the AI agent display name. {Locked="ACP"}
 setup.status.connecting_agent: "ກຳລັງເຊື່ອມຕໍ່ຫາ %{agent}"
 setup.status.install_failed: "ການຕິດຕັ້ງລົ້ມເຫລວ: "
 setup.status.installing_winget: " ກຳລັງຕິດຕັ້ງຜ່ານ winget..."
@@ -43,6 +48,11 @@ auth.enterprise_domain_label: "  ໂດເມນອົງກອນ: "
 auth.enterprise_hint_footer: "  Enter ເພື່ອເຂົ້າສູ່ລະບົບ · Esc ເພື່ອໃຊ້ github.com"  # {Locked="Enter","Esc","github.com"}
 auth.login_failed_help_enterprise: "  ກົດ Enter ເພື່ອລອງໃໝ່ ຫຼື Esc ເພື່ອໃຊ້ github.com. ສາເຫດທົ່ວໄປ: ພິມໂດເມນຜິດ ຫຼືໂດເມນເຂົ້າບໍ່ໄດ້, ລະຫັດໝົດອາຍຸ, ຫຼືບັນຊີຂອງທ່ານບໍ່ມີສິດເຂົ້າເຖິງ Copilot ໃນໂຮສນັ້ນ."  # {Locked="Enter","Esc","github.com","Copilot"}
 auth.login_failed_help_default: "  ກົດ Enter ເພື່ອລອງໃໝ່ ຫຼື Esc ເພື່ອກັບຄືນ."  # {Locked="Enter","Esc"}
+auth.browser_wait_hint: "ດຳເນີນການເຂົ້າສູ່ລະບົບໃຫ້ສຳເລັດໃນຕົວທ່ອງເວັບຂອງທ່ານ. ກົດ Esc ເພື່ອຍົກເລີກການລໍຖ້າ."  # Browser sign-in progress; Esc cancels waiting. {Locked="Esc"}
+auth.browser_link_hint: "ຕົວທ່ອງເວັບບໍ່ໄດ້ເປີດບໍ? ໃຊ້ລິ້ງເຂົ້າສູ່ລະບົບນີ້. O: ເປີດ · Y: ຄັດລອກ."  # Manual fallback for the current sign-in URL; keyboard actions. {Locked="O","Y"}
+auth.browser_open_failed: "ບໍ່ສາມາດເປີດຕົວທ່ອງເວັບໄດ້. ກະລຸນາເປີດລິ້ງເຂົ້າສູ່ລະບົບດ້ວຍຕົນເອງ."  # Keep waiting for authorization after the default browser fails.
+auth.browser_copy_failed: "ບໍ່ສາມາດຄັດລອກລິ້ງເຂົ້າສູ່ລະບົບໄດ້. ກະລຸນາເລືອກ ແລະ ຄັດລອກດ້ວຍຕົນເອງ."  # Clipboard failure; the displayed current sign-in URL remains usable.
+auth.failure_wait_timeout: "ການເຂົ້າສູ່ລະບົບບໍ່ສຳເລັດພາຍໃນເວລາທີ່ກຳນົດ. ລອງອີກຄັ້ງເມື່ອທ່ານພ້ອມ."  # Sign-in wait timeout; the user can retry later.
 
 # ── Chat view (src/ui/chat.rs) ──────────────────────────────────────────────
 chat.activity_thinking: "ກຳລັງຄິດ…"
@@ -116,19 +126,52 @@ agent.install.launch_failed: "Failed to launch winget: %{error}"
 agent.install.winget_exited: "winget exited unexpectedly: %{error}"
 agent.install.winget_failed_code: "winget install failed (exit code %{code})"
 agent.install.unsupported: "Automatic install not supported for %{agent}"
+agent.install.acp_failed: "ບໍ່ສາມາດຕິດຕັ້ງເຊີບເວີ ACP ສຳລັບ %{agent} ໄດ້: %{error}"  # Installation failure; %{agent} is the AI agent display name and %{error} is a diagnostic description. {Locked="ACP"}
 agent.custom.auth_hint: "Make sure %{name} is installed and on your PATH."  # {Locked="PATH"}
 
 # ── Agents view (src/ui/agents_view.rs) ─────────────────────────────────────
 agents.loading: "Loading..."
 # {Locked="Enter","Esc","F5","↑","↓","/"} - key combinations, do not translate
 agents.footer_hint: "(↑ ↓ to navigate • Enter to launch session • Esc to exit • F5 to refresh • / to search)"
-agents.status.active: "Active"
+agents.status.active: "ກຳລັງເຮັດວຽກ"
 agents.status.waiting_for_input: "Waiting for input"
 agents.status.error: "Error"
 agents.status.idle: "Idle"
+# Program status: a terminal program has completed work. This is not process exit or connection closure.
+agents.status.completed: "ສຳເລັດແລ້ວ"
+# Status badge for a session in use outside Intelligent Terminal's live registrations; detailed activity is not shown.
+agents.status.in_use: "ກຳລັງໃຊ້ງານ"
 
 # ── Layout welcome hint (src/ui/layout.rs) ──────────────────────────────────
 layout.welcome_hint: "(Ctrl+Shift+. ສະແດງ/ເຊື່ອງແຜງ agent • Ctrl+Shift+/ ສະແດງ/ເຊື່ອງພາກສ່ວນ agent)"  # {Locked="Ctrl+Shift+.","Ctrl+Shift+/"}
+
+# ── Prompt queue (agent pane) ───────────────────────────────────────────────
+# Pending input has not been sent to the AI agent.
+queue.header: "ຂໍ້ຄວາມໃນຄິວ: %{count}"  # Single-line pending count above input; includes user and automatic requests; hidden when empty
+queue.header_one: "ຂໍ້ຄວາມໃນຄິວ: %{count}"  # Same count indicator when exactly one request is waiting; %{count} is 1
+queue.full: "ຄິວເຕັມແລ້ວ. ຂໍ້ຄວາມທີ່ທ່ານປ້ອນໄດ້ຖືກເກັບໄວ້."
+queue.enqueued: "ເພີ່ມຂໍ້ຄວາມເຂົ້າຄິວແລ້ວ."  # Info notification when a user message must wait before being sent to the AI agent
+queue.cancelled: "ຍົກເລີກ %{count} ຂໍ້ຄວາມໃນຄິວແລ້ວ. ທ່ານສາມາດສົ່ງຂໍ້ຄວາມໃໝ່ໄດ້."  # Info notification when waiting requests are discarded after cancellation, failure, or session reset
+queue.session_busy: "ຂໍ້ຄວາມໃນຄິວເປັນຂອງການສົນທະນານີ້. ສົ່ງ ຫຼື ລຶບຂໍ້ຄວາມເຫຼົ່ານັ້ນກ່ອນປ່ຽນເຊດຊັນ ຫຼື ການຕັ້ງຄ່າ."
+queue.paused_header: "ຢຸດຊົ່ວຄາວ: %{count} ລໍຖ້າ; ຈະບໍ່ສົ່ງອັດຕະໂນມັດ"  # Pinned heading: automatic sending is stopped
+queue.recall: "ນຳຄຳຮ້ອງຂໍສຸດທ້າຍກັບຄືນ"  # Button: restore the newest pending request to the editor
+queue.send_remaining: "ສົ່ງທີ່ເຫຼືອ"  # Button: resume sending pending requests
+queue.discard: "ລຶບທີ່ເຫຼືອ"  # Button: discard pending requests, not the draft or active task
+queue.draft_busy: "ສົ່ງ ຫຼື ລ້າງສະບັບຮ່າງປັດຈຸບັນກ່ອນນຳຄຳຮ້ອງຂໍໃນຄິວກັບຄືນ."
+queue.enqueued_paused: "ເພີ່ມໃສ່ຄິວທີ່ຢຸດແລ້ວ. ເລືອກ ສົ່ງທີ່ເຫຼືອ ເພື່ອເລີ່ມ."
+queue.resubmit: "ຕ້ອງສົ່ງໃໝ່"  # Prefix: fix evidence expired; recall and submit again
+queue.resume_blocked: "ຍັງສົ່ງຄຳຮ້ອງຂໍທີ່ລໍຖ້າບໍ່ໄດ້. ແກ້ໄຂບັນຫາການເຊື່ອມຕໍ່ ຫຼື ດຳເນີນການໂຕ້ຕອບທີ່ໃຊ້ງານຢູ່ໃຫ້ສຳເລັດ; ນຳຄຳຮ້ອງຂໍແກ້ໄຂທີ່ໝົດອາຍຸກັບຄືນແລ້ວສົ່ງໃໝ່."
+queue.stopped: "ຢຸດການສົ່ງອັດຕະໂນມັດແລ້ວ. ຄຳຮ້ອງຂໍຂອງຜູ້ໃຊ້ທີ່ລໍຖ້າໄດ້ຖືກເກັບໄວ້."
+queue.capture_failed: "ບໍ່ສາມາດເກັບຂໍ້ມູນປະກອບຂໍ້ຜິດພາດໄວ້ໄດ້: %{error}"
+queue.auto: "ແກ້ໄຂອັດຕະໂນມັດ"  # Label for a queued, automatically requested analysis of a failed shell command
+# Auto-fix diagnostic capture errors for the source terminal pane, shown through queue.capture_failed.
+# Capture collects shell context, working directory and output, not a screenshot. %{pane} is a pane ID.
+queue.snapshot_source_required: "ການເກັບຂໍ້ມູນເພື່ອແກ້ໄຂອັດຕະໂນມັດຕ້ອງລະບຸແຜງຕົ້ນທາງຢ່າງຊັດເຈນ."
+queue.snapshot_source_unavailable: "ແຜງຕົ້ນທາງ %{pane} ສຳລັບການແກ້ໄຂອັດຕະໂນມັດບໍ່ພ້ອມໃຊ້ງານ."
+queue.snapshot_shell_unavailable: "ແຜງຕົ້ນທາງ %{pane} ສຳລັບການແກ້ໄຂອັດຕະໂນມັດບໍ່ມີຂໍ້ມູນບໍລິບົດ shell."
+queue.snapshot_cwd_unavailable: "ແຜງຕົ້ນທາງ %{pane} ສຳລັບການແກ້ໄຂອັດຕະໂນມັດບໍ່ມີໄດເລັກທໍຣີເຮັດວຽກ."
+queue.snapshot_output_unavailable: "ແຜງຕົ້ນທາງ %{pane} ສຳລັບການແກ້ໄຂອັດຕະໂນມັດບໍ່ມີຜົນລັບທີ່ອ່ານໄດ້."
+queue.snapshot_context_changed: "ຄຳສັ່ງໃນແຜງຕົ້ນທາງ %{pane} ໄດ້ປ່ຽນໄປກ່ອນທີ່ຈະສາມາດບັນທຶກຂໍ້ມູນບໍລິບົດຂໍ້ຜິດພາດຂອງມັນໄດ້."
 
 # ── Connection state ────────────────────────────────────────────────────────
 # Preparing the AI agent connection, including preflight and reuse of a cached agent.
@@ -267,3 +310,5 @@ system.config_update_failed: "ອັບເດດ %{option} ລົ້ມເຫຼ
 system.yolo_disable_pending: "ຜູ້ໃຫ້ບໍລິການ AI agent ຍັງບໍ່ໄດ້ຢືນຢັນວ່າເຊດຊັນຢູ່ໃນສະຖານະທີ່ບໍ່ມີສິດພິເສດຕາມທີ່ກຳນົດ"  # Shown after the localized failure prefix while prompts remain blocked until the AI agent provider confirms that its privileged session mode is off. Provider means an AI agent provider, not a network provider.
 system.provider_command_blocked_by_policy: "%{command}: ການອະນຸມັດອັດຕະໂນມັດຖືກປິດໃຊ້ງານໂດຍນະໂຍບາຍຂອງອົງກອນຂອງທ່ານ."  # {Locked="%{command}"} Shown when AllowAutomaticApproval blocks a provider-advertised privileged command.
 system.model_unknown: "ບໍ່ຮູ້ຈັກແບບຈຳລອງ %{model} — ພິມ /model ເພື່ອເບິ່ງລາຍການທີ່ມີ."  # {Locked="%{model}","/model"}
+
+setup.subtitle.wsl_agent_missing: "ພວກເຮົາບໍ່ພົບ \"%{agent}\" ໃນສະພາບແວດລ້ອມການເຂົ້າສູ່ລະບົບຂອງ %{distro}. ກວດສອບການຕິດຕັ້ງ, PATH ແລະ ໂປຣໄຟລ໌ shell ຂອງຜູ້ໃຊ້ Linux ຄົນນີ້, ແລ້ວລອງອີກຄັ້ງ."  # WSL login-shell detection; %{agent} is the agent display name, %{distro} is the Linux distribution name. {Locked="PATH"}

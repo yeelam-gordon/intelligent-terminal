@@ -5,10 +5,119 @@
 //! this was an inline `mod tests { ... }` block.
 
 use super::*;
+use crate::agent_sessions::SessionLocation;
 use crate::app::tab_state::{collapsed_prompt_preview, PendingTerminalActionProposal};
 use crate::app_contracts::{PermOption, PlanEntry};
 use serde_json::json;
 use std::sync::Mutex;
+use std::time::Duration;
+
+mod five_file_dispatch_comparison {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn keyboard_insert_probe(actions: serde_json::Value, expected_insert: bool) {
+        let _locale = crate::test_support::lock_locale();
+        rust_i18n::set_locale("en-US");
+        let mut app = test_app();
+        app.state = ConnectionState::Connected;
+        stage_proposal_session(&mut app, DEFAULT_TAB_ID);
+        app.current_tab_mut().pane_open = true;
+        app.current_tab_mut()
+            .replace_input("keep this draft".into());
+        let choice: crate::coordinator::RecommendationChoice = serde_json::from_value(json!({
+            "choice": 1, "title": "Mixed actions", "rationale": "", "actions": actions,
+        }))
+        .unwrap();
+        let expected_actions = choice.actions.clone();
+        stage_surfaced_recommendation(&mut app, vec![choice], 0, Some("pane-9"));
+        let before = render_to_text(&mut app, 100, 40);
+        app.handle_event(AppEvent::Key(KeyEvent::new(
+            KeyCode::Right,
+            KeyModifiers::NONE,
+        )));
+        let focused_button = app.current_tab().selected_button;
+        let focused_frame = render_to_text(&mut app, 100, 40);
+        app.handle_event(AppEvent::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        let execution = app
+            .test_recommendation_rx
+            .as_mut()
+            .unwrap()
+            .try_recv()
+            .expect("Enter must hand off the visible recommendation");
+        eprintln!(
+            "focused_button={focused_button}; expected_insert={expected_insert}; dispatch={execution:?}; input={:?}\nBEFORE:\n{before}\nFOCUSED:\n{focused_frame}",
+            app.current_tab().input,
+        );
+        assert_eq!(execution.choice.actions, expected_actions);
+        assert_eq!(execution.context.target_pane_id(), Some("pane-9"));
+        assert_eq!(app.current_tab().input, "keep this draft");
+        assert_eq!(
+            execution.insert_only, expected_insert,
+            "Insert must not dispatch actions that still execute OpenAndSend",
+        );
+        assert_eq!(focused_button, usize::from(expected_insert));
+        assert!(app
+            .test_recommendation_rx
+            .as_mut()
+            .unwrap()
+            .try_recv()
+            .is_err());
+    }
+
+    #[test]
+    fn open_then_send_retains_keyboard_insert_compatibility() {
+        keyboard_insert_probe(
+            json!([
+                {"type":"open","target":"tab"},
+                {"type":"send","parent":"pane-9","input":"echo second"}
+            ]),
+            true,
+        );
+    }
+
+    #[test]
+    fn multiple_send_retains_keyboard_insert_compatibility() {
+        keyboard_insert_probe(
+            json!([
+                {"type":"send","parent":"pane-9","input":"echo first"},
+                {"type":"send","parent":"pane-9","input":"echo second"}
+            ]),
+            true,
+        );
+    }
+}
+
+#[test]
+fn qualified_session_removal_only_demotes_matching_helper_scope() {
+    let params = crate::session_registry::SessionRemovedParams {
+        session_id: agent_client_protocol::schema::v1::SessionId::new("same-id"),
+        history_key: crate::session_registry::HistoryRowKey::new(
+            "claude",
+            SessionLocation::Wsl {
+                distro: "Ubuntu".to_string(),
+            },
+            "same-id",
+            None,
+        ),
+    };
+
+    assert!(session_removed_matches_scope(
+        &params,
+        "claude",
+        &SessionLocation::Wsl {
+            distro: "Ubuntu".to_string(),
+        }
+    ));
+    assert!(!session_removed_matches_scope(
+        &params,
+        "copilot",
+        &SessionLocation::Host
+    ));
+}
 
 /// Custom-agent preflight regression: when the user's `acpAgent` is a
 /// `custom:*` id, the preflight must NOT gate the TUI into Setup mode.
@@ -50,8 +159,8 @@ fn passed_for_custom_agent_falls_back_when_no_custom_suffix() {
 // `pub(super)` so the sibling `slash_command_tests` module (see the
 // `#[path]` mod in app.rs) can reuse it instead of duplicating App::new.
 pub(super) fn test_app() -> App {
-    let (prompt_tx, _prompt_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (recommendation_tx, _recommendation_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (prompt_tx, prompt_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (recommendation_tx, recommendation_rx) = tokio::sync::mpsc::unbounded_channel();
     let (permission_tx, _permission_rx) = tokio::sync::mpsc::unbounded_channel();
     let (new_session_tx, _new_session_rx) = tokio::sync::mpsc::unbounded_channel();
     let (load_session_tx, _load_session_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -60,7 +169,7 @@ pub(super) fn test_app() -> App {
     let (restart_tx, _restart_rx) = tokio::sync::mpsc::unbounded_channel();
     let debug_capture = Arc::new(AtomicBool::new(false));
     let (master_tx, _master_rx) = tokio::sync::mpsc::unbounded_channel();
-    App::new(
+    let mut app = App::new(
         prompt_tx,
         recommendation_tx,
         permission_tx,
@@ -77,7 +186,32 @@ pub(super) fn test_app() -> App {
         Arc::new(Mutex::new(crate::app_contracts::YoloState::new(
             false, false,
         ))),
-    )
+    );
+    app.test_prompt_rx = Some(prompt_rx);
+    app.test_recommendation_rx = Some(recommendation_rx);
+    app
+}
+
+pub(super) fn complete_autofix_capture(app: &mut App, tab_id: &str) {
+    let entry = app.tab_sessions[tab_id]
+        .pending_autofix_captures
+        .iter()
+        .next()
+        .expect("a capture is pending");
+    let request_id = entry.submission.id;
+    let source = entry
+        .submission
+        .pane_context
+        .as_ref()
+        .unwrap()
+        .source_pane_id
+        .as_deref()
+        .unwrap_or("source");
+    let snapshot = crate::protocol::acp::client::AutofixSnapshot::for_test(source);
+    app.handle_event(AppEvent::AutofixSnapshotReady {
+        request_id,
+        result: Ok(snapshot),
+    });
 }
 
 pub(super) fn test_app_with_new_session_rx() -> (
@@ -213,6 +347,7 @@ fn agent_rebind_event_for_window(
 fn passed_preflight(agent_id: &str, display_name: &str) -> PreflightResult {
     PreflightResult {
         agent_id: agent_id.into(),
+        acp_bootstrap_available: false,
         display_name: display_name.into(),
         cli_status: CheckStatus::Passed,
         cli_path: Some(format!(r"C:\Agents\{agent_id}.exe")),
@@ -361,7 +496,7 @@ fn agent_paste_text_inserts_into_owner_chat_input_without_submitting() {
     let pasted = format!("{}\r\n{}", "alpha", "beta");
     let expected = ["alpha", "beta"].join("\n");
 
-    app.insert_agent_paste_text("tab-a", 0, &pasted);
+    app.insert_agent_paste("tab-a", 0, ClipboardPaste::Text(pasted));
 
     let tab = app.tab_sessions.get("tab-a").expect("target tab exists");
     assert_eq!(tab.input, expected);
@@ -386,12 +521,200 @@ fn agent_paste_text_inserts_at_cursor() {
         tab.paste_pending = true;
     }
 
-    app.insert_agent_paste_text("tab-a", 0, "X\nY");
+    app.insert_agent_paste("tab-a", 0, ClipboardPaste::Text("X\nY".into()));
 
     let tab = app.tab_sessions.get("tab-a").expect("target tab exists");
     assert_eq!(tab.input, "aX\nYb");
     assert_eq!(tab.cursor_pos, "aX\nY".len());
     assert!(!tab.paste_pending);
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "current_thread")]
+async fn agent_paste_screenshot_attaches_image_through_default_paste_request() {
+    let _locale = crate::test_support::lock_locale();
+    let _clipboard = crate::clipboard_image::CLIPBOARD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let dib = crate::clipboard_image::sample_screenshot_dib();
+    if !unsafe { crate::clipboard_image::set_clipboard_dib(&dib) } {
+        eprintln!("agent_paste_screenshot_attaches_image_through_default_paste_request: clipboard unavailable; skipping");
+        return;
+    }
+    let expected = crate::clipboard_image::read_clipboard_image()
+        .expect("successfully written screenshot must decode");
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut app = test_app();
+            app.window_id = Some("w1".into());
+            app.owner_tab_id = Some("tab-a".into());
+            app.tab_id = Some("tab-a".into());
+            app.pane_id = Some("pane-a".into());
+            app.agent_supports_image = true;
+            app.state = ConnectionState::Connected;
+            app.tab_mut("tab-a").pane_open = true;
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            app.event_tx = Some(tx);
+            let (prompt_tx, mut prompts) = tokio::sync::mpsc::unbounded_channel();
+            app.prompt_tx = prompt_tx;
+
+            app.handle_event(AppEvent::WtEvent {
+                method: "agent_paste_text".into(),
+                pane_id: String::new(),
+                tab_id: Some("tab-a".into()),
+                params: agent_paste_params("w1", "tab-a"),
+            });
+            assert!(app.current_tab().paste_pending);
+            let completion = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .expect("clipboard read must finish")
+                .expect("clipboard read must publish its result");
+            app.handle_event(completion);
+
+            let tab = app.current_tab();
+            assert!(!tab.paste_pending);
+            assert_eq!(tab.input, "[image: image-1.png]");
+            assert!(
+                prompts.try_recv().is_err(),
+                "paste must not submit a prompt"
+            );
+            app.current_tab_mut().insert_input_str("describe this");
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            let prompt = prompts
+                .try_recv()
+                .expect("Enter must submit the attachment");
+            assert_eq!(prompt.text, "describe this");
+            assert_eq!(prompt.images, vec![expected]);
+            assert!(app.current_tab().input.is_empty());
+            assert!(app.current_tab().attachments.is_empty());
+        })
+        .await;
+}
+
+#[test]
+fn agent_paste_image_replaces_selection_and_supports_undo_redo() {
+    let mut app = test_app();
+    app.agent_supports_image = true;
+    let tab = app.tab_mut("tab-a");
+    tab.pane_open = true;
+    tab.insert_input_str("replace me");
+    tab.select_all_input();
+    tab.paste_pending = true;
+    tab.paste_generation = 1;
+    let image = crate::clipboard_image::PastedImage {
+        data_base64: "AAA=".into(),
+        mime_type: "image/png".into(),
+        label: "screenshot".into(),
+    };
+
+    app.handle_event(AppEvent::AgentPasteReady {
+        tab_id: "tab-a".into(),
+        generation: 1,
+        content: ClipboardPaste::Image(image.clone()),
+    });
+
+    let tab = app.tab_mut("tab-a");
+    assert_eq!(tab.input, "[image: image-1.png]");
+    assert_eq!(tab.attachments.images().collect::<Vec<_>>(), vec![&image]);
+    assert!(!tab.paste_pending);
+    tab.undo_input();
+    assert_eq!(tab.input, "replace me");
+    assert!(tab.input_all_selected);
+    assert!(tab.attachments.is_empty());
+    tab.redo_input();
+    assert_eq!(tab.input, "[image: image-1.png]");
+    assert_eq!(tab.attachments.images().collect::<Vec<_>>(), vec![&image]);
+}
+
+#[test]
+fn agent_paste_image_without_capability_warns_without_changing_draft() {
+    let _locale = crate::test_support::lock_locale();
+    let mut app = test_app();
+    app.agent_supports_image = false;
+    let tab = app.tab_mut("tab-a");
+    tab.pane_open = true;
+    tab.insert_input_str("keep me");
+    tab.select_all_input();
+    tab.paste_pending = true;
+
+    app.handle_event(AppEvent::AgentPasteReady {
+        tab_id: "tab-a".into(),
+        generation: 0,
+        content: ClipboardPaste::Image(crate::clipboard_image::PastedImage {
+            data_base64: "AAA=".into(),
+            mime_type: "image/png".into(),
+            label: "screenshot".into(),
+        }),
+    });
+
+    let tab = app.tab_sessions.get("tab-a").unwrap();
+    assert_eq!(tab.input, "keep me");
+    assert!(tab.input_all_selected);
+    assert!(tab.attachments.is_empty());
+    assert!(!tab.paste_pending);
+    let warning = t!("system.image_not_supported").into_owned();
+    assert!(tab.messages.iter().any(|message| matches!(
+        message,
+        ChatMessage::Notice { kind: NoticeKind::Warning, text } if *text == warning
+    )));
+}
+
+#[test]
+fn agent_paste_image_respects_generation_mode_pane_and_input_focus() {
+    for blocked_by in ["stale", "auth", "stashed", "agents", "picker"] {
+        let mut app = test_app();
+        app.agent_supports_image = true;
+        let tab = app.tab_mut("tab-a");
+        tab.pane_open = blocked_by != "stashed";
+        tab.paste_generation = 2;
+        tab.paste_pending = true;
+        tab.current_view = if blocked_by == "agents" {
+            View::Agents
+        } else {
+            View::Chat
+        };
+        tab.model_picker_open = blocked_by == "picker";
+        if blocked_by == "auth" {
+            app.mode = AppMode::Auth;
+        }
+
+        app.handle_event(AppEvent::AgentPasteReady {
+            tab_id: "tab-a".into(),
+            generation: if blocked_by == "stale" { 1 } else { 2 },
+            content: ClipboardPaste::Image(crate::clipboard_image::PastedImage {
+                data_base64: "AAA=".into(),
+                mime_type: "image/png".into(),
+                label: "screenshot".into(),
+            }),
+        });
+
+        let tab = app.tab_sessions.get("tab-a").unwrap();
+        assert!(tab.input.is_empty(), "{blocked_by}");
+        assert!(tab.attachments.is_empty(), "{blocked_by}");
+        assert_eq!(tab.paste_pending, blocked_by == "stale", "{blocked_by}");
+        assert!(
+            app.current_tab().attachments.is_empty(),
+            "must not paste into a different tab"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn agent_paste_clipboard_reader_preserves_ordinary_text() {
+    let _clipboard = crate::clipboard_image::CLIPBOARD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let text = "alpha\r\nbeta\t\u{4e2d}";
+    if let Err(error) = crate::win32::copy_text_to_clipboard(text) {
+        eprintln!("agent_paste_clipboard_reader_preserves_ordinary_text: clipboard unavailable; skipping: {error}");
+        return;
+    }
+    match crate::win32::read_agent_paste_from_clipboard().expect("clipboard must be readable") {
+        ClipboardPaste::Text(pasted) => assert_eq!(pasted, text),
+        ClipboardPaste::Image(_) => panic!("ordinary text must not become an image attachment"),
+    }
 }
 
 #[test]
@@ -471,19 +794,19 @@ fn agent_paste_text_ignores_non_chat_or_non_live_input() {
     app.tab_mut("tab-a").pane_open = true;
     app.tab_mut("tab-a").current_view = View::Agents;
 
-    app.insert_agent_paste_text("tab-a", 0, "hidden");
+    app.insert_agent_paste("tab-a", 0, ClipboardPaste::Text("hidden".into()));
     assert!(app.tab_sessions.get("tab-a").unwrap().input.is_empty());
 
     app.tab_mut("tab-a").current_view = View::Chat;
     app.tab_mut("tab-a").completed_turns.push(CompletedTurn {
         prompt: "old".into(),
-        details: Vec::new(),
+        details: Vec::new().into(),
         expanded: false,
         trailing_marker: None,
     });
     app.tab_mut("tab-a").selected_completed_turn_idx = Some(0);
 
-    app.insert_agent_paste_text("tab-a", 0, "locked");
+    app.insert_agent_paste("tab-a", 0, ClipboardPaste::Text("locked".into()));
     assert!(app.tab_sessions.get("tab-a").unwrap().input.is_empty());
 }
 
@@ -510,7 +833,7 @@ fn agent_paste_input_live_requires_existing_chat_input_focus() {
     app.tab_mut("tab-a").current_view = View::Chat;
     app.tab_mut("tab-a").completed_turns.push(CompletedTurn {
         prompt: "old".into(),
-        details: Vec::new(),
+        details: Vec::new().into(),
         expanded: false,
         trailing_marker: None,
     });
@@ -532,7 +855,7 @@ fn agent_paste_failure_clears_pending_state() {
     app.tab_mut("tab-a").paste_pending = true;
     app.tab_mut("tab-a").paste_generation = 1;
 
-    app.handle_event(AppEvent::AgentPasteTextFailed {
+    app.handle_event(AppEvent::AgentPasteFailed {
         tab_id: "tab-a".into(),
         generation: 1,
         error: "clipboard busy".into(),
@@ -548,10 +871,10 @@ fn stale_agent_paste_completion_is_ignored() {
     app.tab_mut("tab-a").paste_pending = true;
     app.tab_mut("tab-a").paste_generation = 2;
 
-    app.handle_event(AppEvent::AgentPasteTextReady {
+    app.handle_event(AppEvent::AgentPasteReady {
         tab_id: "tab-a".into(),
         generation: 1,
-        text: "stale".into(),
+        content: ClipboardPaste::Text("stale".into()),
     });
 
     let tab = app.tab_sessions.get("tab-a").unwrap();
@@ -585,10 +908,10 @@ fn agent_paste_completion_is_ignored_after_pane_is_stashed() {
     assert!(!tab.paste_pending);
     assert_eq!(tab.paste_generation, 2);
 
-    app.handle_event(AppEvent::AgentPasteTextReady {
+    app.handle_event(AppEvent::AgentPasteReady {
         tab_id: "tab-a".into(),
         generation: 1,
-        text: "hidden".into(),
+        content: ClipboardPaste::Text("hidden".into()),
     });
 
     let tab = app.tab_sessions.get("tab-a").unwrap();
@@ -611,10 +934,10 @@ fn tab_rename_invalidates_pending_agent_paste() {
     assert!(!tab.paste_pending);
     assert_eq!(tab.paste_generation, 8);
 
-    app.handle_event(AppEvent::AgentPasteTextReady {
+    app.handle_event(AppEvent::AgentPasteReady {
         tab_id: "AAAA".into(),
         generation: 7,
-        text: "stale".into(),
+        content: ClipboardPaste::Text("stale".into()),
     });
     assert!(app.tab_sessions.get("BBBB").unwrap().input.is_empty());
 }
@@ -718,7 +1041,7 @@ fn restored_session_birth_is_forwarded_only_by_the_owning_helper() {
             }),
         });
         if expected {
-            let crate::protocol::acp::client::MasterExtRequest::SessionBornBound { event } = rx
+            let crate::protocol::acp::client::MasterExtRequest::SessionBornBound { event, .. } = rx
                 .try_recv()
                 .expect("owning helper forwards the restored birth")
             else {
@@ -817,6 +1140,167 @@ fn terminal_agent_event_for_unknown_session_does_not_fabricate_a_row() {
     }
 }
 
+#[test]
+fn cwd_hook_requires_a_known_session_and_prefers_new_cwd() {
+    use crate::agent_sessions::{CliSource, SessionEvent};
+    let payload = json!({ "cwd": "C:\\old", "new_cwd": "C:\\new" });
+    let facts = crate::app::AgentEventFacts {
+        key: "cwd-session".into(),
+        session_known: false,
+        session_status: None,
+        pane_owned_by_other: false,
+    };
+    let absent = crate::app::plan_agent_event(
+        "agent.cwd.changed",
+        &payload,
+        "pane-1",
+        &CliSource::Claude,
+        &facts,
+    );
+    assert!(absent.events.is_empty());
+
+    let known = crate::app::AgentEventFacts {
+        session_known: true,
+        ..facts
+    };
+    let plan = crate::app::plan_agent_event(
+        "agent.cwd.changed",
+        &payload,
+        "pane-1",
+        &CliSource::Claude,
+        &known,
+    );
+    assert!(matches!(
+        plan.events.as_slice(),
+        [SessionEvent::WorkingDirectoryChanged { cwd, pane_session_id, .. }]
+            if cwd == &std::path::PathBuf::from("C:\\new") && pane_session_id == "pane-1"
+    ));
+}
+
+#[test]
+fn opencode_unbind_plan_never_synthesizes_or_claims_a_pane() {
+    use crate::agent_sessions::{CliSource, SessionEvent};
+    let facts = crate::app::AgentEventFacts {
+        key: "session".into(),
+        session_known: false,
+        session_status: None,
+        pane_owned_by_other: false,
+    };
+    assert!(crate::app::plan_agent_event(
+        "agent.session.unbind",
+        &json!({}),
+        "pane",
+        &CliSource::OpenCode,
+        &facts
+    )
+    .events
+    .is_empty());
+    let known = crate::app::AgentEventFacts {
+        session_known: true,
+        ..facts
+    };
+    assert!(matches!(crate::app::plan_agent_event(
+        "agent.session.unbind", &json!({}), "pane", &CliSource::OpenCode, &known
+    ).events.as_slice(), [SessionEvent::SessionUnbound { pane_session_id, .. }] if pane_session_id == "pane"));
+    assert!(crate::app::plan_agent_event(
+        "agent.session.unbind",
+        &json!({}),
+        "pane",
+        &CliSource::Claude,
+        &known
+    )
+    .events
+    .is_empty());
+}
+
+#[test]
+fn prompt_refreshes_existing_session_cwd_without_rebinding_its_pane() {
+    use crate::agent_sessions::{AgentSessionRegistry, CliSource, SessionEvent};
+
+    let pane = "dd7141e2-a8d7-4766-b7ee-77c286cafe83";
+    for (source, cli) in [
+        (CliSource::Copilot, "copilot"),
+        (CliSource::Claude, "claude"),
+        (CliSource::Codex, "codex"),
+        (CliSource::Gemini, "gemini"),
+    ] {
+        let mut registry = AgentSessionRegistry::new();
+        registry.apply(SessionEvent::SessionStarted {
+            key: "native-session".into(),
+            cli_source: source,
+            pane_session_id: pane.into(),
+            cwd: "C:\\Users\\example".into(),
+            title: String::new(),
+        });
+        let params = json!({
+            "event": "agent.prompt.submit",
+            "cli_source": cli,
+            "agent_session_id": "native-session",
+            "payload": { "cwd": "C:\\Users\\example\\project" }
+        });
+        let mut published = Vec::new();
+        route_agent_event_to_registry_with_hook_sink(&mut registry, pane, &params, |event| {
+            published.push(event)
+        });
+        assert!(
+            matches!(
+                published.as_slice(),
+                [SessionEvent::WorkingDirectoryChanged { key, pane_session_id, cwd }, SessionEvent::QualifiedHook { .. }]
+                    if key == "native-session"
+                        && pane_session_id == pane
+                        && cwd == &std::path::PathBuf::from("C:\\Users\\example\\project")
+            ),
+            "{cli}"
+        );
+        assert_eq!(
+            registry.get(&"native-session".to_string()).unwrap().cwd,
+            std::path::PathBuf::from("C:\\Users\\example\\project"),
+            "{cli}"
+        );
+        assert_eq!(
+            registry.key_for_pane(pane).as_deref(),
+            Some("native-session"),
+            "{cli}"
+        );
+    }
+
+    let facts = crate::app::AgentEventFacts {
+        key: "native-session".into(),
+        session_known: true,
+        session_status: None,
+        pane_owned_by_other: false,
+    };
+    for (source, payload, foreign_owner) in [
+        (
+            CliSource::OpenCode,
+            json!({ "cwd": "C:\\unverified" }),
+            false,
+        ),
+        (
+            CliSource::Antigravity,
+            json!({ "cwd": "C:\\workspace-root" }),
+            false,
+        ),
+        (CliSource::Copilot, json!({}), false),
+        (CliSource::Codex, json!({ "cwd": "C:\\wrong" }), true),
+    ] {
+        let plan = crate::app::plan_agent_event(
+            "agent.prompt.submit",
+            &payload,
+            pane,
+            &source,
+            &crate::app::AgentEventFacts {
+                pane_owned_by_other: foreign_owner,
+                ..facts.clone()
+            },
+        );
+        assert!(!plan
+            .events
+            .iter()
+            .any(|event| matches!(event, SessionEvent::WorkingDirectoryChanged { .. })));
+    }
+}
+
 /// `agent.error` is NOT a terminal event and must keep its synthetic start.
 ///
 /// It reports a session that is still live but failing, and its
@@ -824,6 +1308,113 @@ fn terminal_agent_event_for_unknown_session_does_not_fabricate_a_row() {
 /// than the session key. Without a row — and therefore without a pane binding —
 /// a first-observed connection failure silently no-ops, losing the only signal
 /// that the agent broke.
+#[test]
+fn stale_opencode_end_does_not_stop_a_session_rebound_to_another_pane() {
+    use crate::agent_sessions::{AgentSessionRegistry, AgentStatus};
+
+    let mut reg = AgentSessionRegistry::new();
+    let hook = |event, pane| {
+        json!({
+            "event": event,
+            "cli_source": "opencode",
+            "agent_session_id": "rebound",
+            "payload": { "cwd": r"C:\repo", "title": pane }
+        })
+    };
+    for pane in ["old-pane", "new-pane"] {
+        route_agent_event_to_registry(&mut reg, pane, &hook("agent.session.start", pane));
+    }
+    assert!(!route_agent_event_to_registry(
+        &mut reg,
+        "old-pane",
+        &hook("agent.session.end", "old-pane"),
+    ));
+    let row = reg.get(&"rebound".to_string()).unwrap();
+    assert_eq!(row.status, AgentStatus::Idle);
+    assert_eq!(row.pane_session_id.as_deref(), Some("new-pane"));
+    route_agent_event_to_registry(&mut reg, "new-pane", &hook("agent.session.end", "new-pane"));
+    assert_eq!(
+        reg.get(&"rebound".to_string()).unwrap().status,
+        AgentStatus::Ended
+    );
+}
+
+#[test]
+fn opencode_server_activity_does_not_bind_an_unowned_pane() {
+    use crate::agent_sessions::{AgentSessionRegistry, AgentStatus};
+
+    let mut reg = AgentSessionRegistry::new();
+    let server_prompt = json!({
+        "event": "agent.prompt.submit",
+        "cli_source": "opencode",
+        "agent_session_id": "server-only",
+        "payload": { "cwd": r"C:\repo", "pane_owner": false }
+    });
+    assert!(!route_agent_event_to_registry(
+        &mut reg,
+        "server-pane",
+        &server_prompt
+    ));
+    assert!(reg.get(&"server-only".to_string()).is_none());
+
+    let start = json!({
+        "event": "agent.session.start",
+        "cli_source": "opencode",
+        "agent_session_id": "server-only",
+        "payload": { "cwd": r"C:\repo", "title": "Original" }
+    });
+    route_agent_event_to_registry(&mut reg, "tui-pane", &start);
+    route_agent_event_to_registry(&mut reg, "server-pane", &server_prompt);
+    let row = reg.get(&"server-only".to_string()).unwrap();
+    assert_eq!(row.status, AgentStatus::Working);
+    assert_eq!(row.pane_session_id.as_deref(), Some("tui-pane"));
+    assert!(reg.key_for_pane("server-pane").is_none());
+}
+
+#[test]
+fn opencode_rename_updates_only_current_pane_metadata() {
+    use crate::agent_sessions::{AgentSessionRegistry, AgentStatus};
+
+    let mut reg = AgentSessionRegistry::new();
+    let hook = |event, title| {
+        json!({
+            "event": event,
+            "cli_source": "opencode",
+            "agent_session_id": "shared",
+            "payload": { "cwd": r"C:\repo", "title": title }
+        })
+    };
+    route_agent_event_to_registry(
+        &mut reg,
+        "old-pane",
+        &hook("agent.session.start", "Original"),
+    );
+    route_agent_event_to_registry(
+        &mut reg,
+        "new-pane",
+        &hook("agent.session.start", "Current"),
+    );
+    route_agent_event_to_registry(&mut reg, "new-pane", &hook("agent.prompt.submit", ""));
+    assert!(!route_agent_event_to_registry(
+        &mut reg,
+        "old-pane",
+        &hook("agent.session.renamed", "Stale")
+    ));
+    let row = reg.get(&"shared".to_string()).unwrap();
+    assert_eq!(row.title, "Current");
+    assert_eq!(row.pane_session_id.as_deref(), Some("new-pane"));
+    assert_eq!(row.status, AgentStatus::Working);
+    route_agent_event_to_registry(
+        &mut reg,
+        "new-pane",
+        &hook("agent.session.renamed", "Renamed"),
+    );
+    let row = reg.get(&"shared".to_string()).unwrap();
+    assert_eq!(row.title, "Renamed");
+    assert_eq!(row.pane_session_id.as_deref(), Some("new-pane"));
+    assert_eq!(row.status, AgentStatus::Working);
+}
+
 #[test]
 fn agent_error_for_unknown_session_still_records_the_failure() {
     use crate::agent_sessions::{AgentSessionRegistry, AgentStatus, SessionEvent};
@@ -892,6 +1483,55 @@ fn non_terminal_agent_event_for_unknown_session_still_synthesizes_a_start() {
             .any(|ev| matches!(ev, SessionEvent::SessionStarted { .. })),
         "the synthetic start must still reach master for live sessions"
     );
+}
+
+#[test]
+fn opencode_session_hooks_update_title_without_changing_other_providers() {
+    use crate::agent_sessions::AgentSessionRegistry;
+
+    let pane = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
+    let mut reg = AgentSessionRegistry::new();
+    for (title, expected) in [
+        (json!("Original"), "Original"),
+        (json!("Renamed"), "Renamed"),
+        (json!(""), "Renamed"),
+        (json!("   "), "Renamed"),
+        (json!(null), "Renamed"),
+    ] {
+        route_agent_event_to_registry(
+            &mut reg,
+            pane,
+            &json!({
+                "event": "agent.session.start",
+                "cli_source": "opencode",
+                "agent_session_id": "opencode-session",
+                "payload": { "cwd": r"C:\repo", "title": title }
+            }),
+        );
+        assert_eq!(
+            reg.get(&"opencode-session".to_string()).unwrap().title,
+            expected
+        );
+    }
+
+    for provider in ["copilot", "claude", "codex", "gemini", "antigravity"] {
+        let mut reg = AgentSessionRegistry::new();
+        route_agent_event_to_registry(
+            &mut reg,
+            pane,
+            &json!({
+                "event": "agent.session.start",
+                "cli_source": provider,
+                "agent_session_id": "other-session",
+                "payload": { "cwd": r"C:\repo", "title": "Unrelated hook title" }
+            }),
+        );
+        assert_eq!(
+            reg.get(&"other-session".to_string()).unwrap().title,
+            "repo",
+            "{provider}"
+        );
+    }
 }
 
 /// Both spellings accepted as a real session-start hook must supersede the
@@ -1014,7 +1654,7 @@ fn sessionless_notification_falls_back_to_recent_live_cli_session() {
     );
 }
 
-/// Turn-based hook status (multi-tool turn bug): Copilot/Gemini fire a
+/// Turn-based hook status (multi-tool turn bug): Copilot fires a
 /// `tool.finished` per tool — several per turn, in parallel batches — but
 /// the agent keeps working until `agent.stop`. A `tool.finished` must NOT
 /// demote the row to Idle (only `agent.stop` ends the turn); otherwise a
@@ -1073,6 +1713,23 @@ fn copilot_tool_finished_keeps_working_only_agent_stop_idles() {
         "tool completions never end the turn",
     );
 
+    route(&mut reg, "agent.notification");
+    route(&mut reg, "agent.tool.failed");
+    assert_eq!(
+        reg.get(&sid.to_string()).unwrap().status,
+        AgentStatus::Attention
+    );
+    let before = reg.get(&sid.to_string()).unwrap().clone();
+    route(&mut reg, "agent.tool.finished");
+    let row = reg.get(&sid.to_string()).unwrap();
+    assert_eq!(row.status, AgentStatus::Attention);
+    assert_eq!(row.current_tool, before.current_tool);
+    assert_eq!(row.attention_reason, before.attention_reason);
+    assert_eq!(
+        row.attention_cooldown_until_ms,
+        before.attention_cooldown_until_ms
+    );
+
     // Only agent.stop ends the turn → Idle.
     route(&mut reg, "agent.stop");
     assert_eq!(
@@ -1080,6 +1737,151 @@ fn copilot_tool_finished_keeps_working_only_agent_stop_idles() {
         AgentStatus::Idle,
         "agent.stop owns the turn-end → Idle",
     );
+    route(&mut reg, "agent.tool.finished");
+    assert_eq!(
+        reg.get(&sid.to_string()).unwrap().status,
+        AgentStatus::Idle,
+        "a late tool return must not reactivate the completed turn",
+    );
+    route(&mut reg, "agent.error");
+    route(&mut reg, "agent.tool.finished");
+    assert_eq!(
+        reg.get(&sid.to_string()).unwrap().status,
+        AgentStatus::Error
+    );
+    reg.apply(SessionEvent::PaneClosed {
+        pane_session_id: pane.into(),
+    });
+    route(&mut reg, "agent.tool.finished");
+    assert_eq!(
+        reg.get(&sid.to_string()).unwrap().status,
+        AgentStatus::Ended
+    );
+}
+
+#[test]
+fn copilot_hook_timestamp_range_matches_json_listener() {
+    for (timestamp, expected) in [
+        (json!(0), Some(0)),
+        (json!(253402300799999_u64), Some(253402300799999)),
+        (json!("9999-12-31T23:59:59.999Z"), Some(253402300799999)),
+        (json!("9999-12-31T23:59:59.999-01:00"), None),
+        (json!(253402300800000_u64), None),
+        (json!(u64::MAX), None),
+        (json!(-1), None),
+        (json!(1.5), None),
+    ] {
+        assert_eq!(
+            hook_timestamp_ms(&json!({"timestamp": timestamp})),
+            expected,
+            "{timestamp}"
+        );
+    }
+}
+
+#[test]
+fn copilot_out_of_range_waiting_timestamp_recovers_helper() {
+    use crate::agent_sessions::{AgentSessionRegistry, AgentStatus, CliSource};
+    for timestamp in [253402300800000_u64, u64::MAX] {
+        let mut reg = AgentSessionRegistry::new();
+        let mut hook = json!({
+            "event": "agent.prompt.submit", "cli_source": "copilot",
+            "agent_session_id": "range", "payload": {},
+        });
+        route_agent_event_to_registry(&mut reg, "owner", &hook);
+        let facts = AgentEventFacts {
+            key: "range".into(),
+            session_known: true,
+            session_status: Some(AgentStatus::Working),
+            pane_owned_by_other: false,
+        };
+        let plan = plan_agent_event(
+            "agent.notification",
+            &json!({"notification_type": "permission_prompt", "message": "approve", "timestamp": timestamp}),
+            "owner",
+            &CliSource::Copilot,
+            &facts,
+        );
+        for event in plan.events {
+            reg.apply_at(event, std::time::UNIX_EPOCH);
+        }
+        assert_eq!(
+            reg.get(&"range".into()).unwrap().status,
+            AgentStatus::Attention
+        );
+        hook["event"] = json!("agent.tool.finished");
+        hook["payload"] = json!({"tool_name": "sql", "timestamp": 1792473545613_u64});
+        route_agent_event_to_registry(&mut reg, "owner", &hook);
+        let row = reg.get(&"range".into()).unwrap();
+        assert_eq!(row.status, AgentStatus::Working, "{timestamp}");
+        assert!(row.attention_reason.is_none());
+    }
+}
+
+#[test]
+fn copilot_stale_tool_return_preserves_helper_waiting() {
+    use crate::agent_sessions::{AgentSessionRegistry, AgentStatus, CliSource};
+
+    for (timestamp, expected) in [
+        (json!("2026-10-20T05:19:05.580Z"), AgentStatus::Attention),
+        (json!(1792473545610_u64), AgentStatus::Attention),
+        (json!("2026-10-20T13:19:05.612+08:00"), AgentStatus::Working),
+        (json!(1792473545613_u64), AgentStatus::Working),
+        (serde_json::Value::Null, AgentStatus::Working),
+        (json!("invalid"), AgentStatus::Working),
+    ] {
+        let mut reg = AgentSessionRegistry::new();
+        let key = "copilot-stale-tool-return";
+        let pane = "owner";
+        let mut hook = json!({
+            "event": "agent.prompt.submit",
+            "cli_source": "copilot",
+            "agent_session_id": key,
+            "payload": {},
+        });
+        route_agent_event_to_registry(&mut reg, pane, &hook);
+        hook["event"] = json!("agent.notification");
+        for timestamp in [1792473545608_u64, 1792473545612, 1792473545609] {
+            hook["payload"] = json!({
+                "notification_type": "permission_prompt",
+                "message": "approve command",
+                "timestamp": timestamp,
+            });
+            let facts = AgentEventFacts {
+                key: key.into(),
+                session_known: true,
+                session_status: reg.get(&key.to_string()).map(|row| row.status.clone()),
+                pane_owned_by_other: false,
+            };
+            let plan = plan_agent_event(
+                "agent.notification",
+                &hook["payload"],
+                pane,
+                &CliSource::Copilot,
+                &facts,
+            );
+            // Keep the receipt-time cooldown expired to isolate source-time ordering.
+            for event in plan.events {
+                reg.apply_at(event, std::time::UNIX_EPOCH);
+            }
+            reg.take_dirty();
+        }
+        let before = reg.get(&key.to_string()).unwrap().clone();
+        hook["event"] = json!("agent.tool.finished");
+        hook["payload"] = json!({"tool_name": "sql", "timestamp": timestamp});
+        let changed = route_agent_event_to_registry(&mut reg, pane, &hook);
+        let row = reg.get(&key.to_string()).unwrap();
+        assert_eq!(row.status, expected, "timestamp={timestamp}");
+        if expected == AgentStatus::Attention {
+            assert!(!changed);
+            assert_eq!(row.attention_reason, before.attention_reason);
+            assert_eq!(row.current_tool, before.current_tool);
+            assert_eq!(row.last_activity_at, before.last_activity_at);
+        } else {
+            assert!(changed);
+            assert!(row.attention_reason.is_none());
+        }
+    }
 }
 
 /// Counterpart guard: when the event carries a real `agent_session_id`,
@@ -1342,6 +2144,136 @@ fn claude_idle_prompt_notification_leaves_turn_end_idle_intact() {
     );
 }
 
+const PLUGIN_NOTIFICATION_PANE: &str = "ee1b7549-2c86-47a1-9337-38753ddc03fc";
+
+fn route_plugin_notification_test_event(
+    registry: &mut crate::agent_sessions::AgentSessionRegistry,
+    provider: &str,
+    event: &str,
+    payload: serde_json::Value,
+) -> Vec<crate::agent_sessions::SessionEvent> {
+    let mut events = Vec::new();
+    route_agent_event_to_registry_with_hook_sink(
+        registry,
+        PLUGIN_NOTIFICATION_PANE,
+        &json!({
+            "event": event,
+            "cli_source": provider,
+            "agent_session_id": "notification-session",
+            "payload": payload
+        }),
+        |event| events.push(event),
+    );
+    events
+}
+
+#[test]
+fn claude_plugin_notification_does_not_create_session() {
+    let mut registry = crate::agent_sessions::AgentSessionRegistry::new();
+    let events = route_plugin_notification_test_event(
+        &mut registry,
+        "claude",
+        "agent.notification",
+        json!({"notification_type": "plugin_notification", "message": "Plugin toast"}),
+    );
+    assert!(registry.get(&"notification-session".into()).is_none());
+    assert!(registry.key_for_pane(PLUGIN_NOTIFICATION_PANE).is_none());
+    assert!(events.is_empty());
+}
+
+#[test]
+fn claude_plugin_notification_preserves_idle() {
+    use crate::agent_sessions::{AgentSessionRegistry, AgentStatus};
+    for primary in [json!(""), json!(42)] {
+        let mut registry = AgentSessionRegistry::new();
+        for event in ["agent.session.start", "agent.prompt.submit", "agent.stop"] {
+            route_plugin_notification_test_event(&mut registry, "claude", event, json!({}));
+        }
+        let key = "notification-session".into();
+        assert_eq!(registry.get(&key).unwrap().status, AgentStatus::Idle);
+        let events = route_plugin_notification_test_event(
+            &mut registry,
+            "claude",
+            "agent.notification",
+            json!({
+                "notification_type": primary,
+                "notificationType": "plugin_notification",
+                "message": "Plugin toast"
+            }),
+        );
+        let row = registry.get(&key).unwrap();
+        assert_eq!(row.status, AgentStatus::Idle);
+        assert!(row.attention_reason.is_none());
+        assert!(events.is_empty());
+    }
+}
+
+#[test]
+fn claude_plugin_notification_preserves_pending_permission() {
+    use crate::agent_sessions::{AgentSessionRegistry, AgentStatus};
+    let mut registry = AgentSessionRegistry::new();
+    route_plugin_notification_test_event(&mut registry, "claude", "agent.session.start", json!({}));
+    route_plugin_notification_test_event(
+        &mut registry,
+        "claude",
+        "agent.notification",
+        json!({
+            "notification_type": "permission_prompt",
+            "notificationType": "plugin_notification",
+            "message": "Approve shell command"
+        }),
+    );
+    let key = "notification-session".into();
+    let row = registry.get(&key).unwrap();
+    assert_eq!(row.status, AgentStatus::Attention);
+    assert_eq!(
+        row.attention_reason.as_deref(),
+        Some("Approve shell command")
+    );
+
+    let events = route_plugin_notification_test_event(
+        &mut registry,
+        "claude",
+        "agent.notification",
+        json!({"notification_type": "plugin_notification", "message": "Plugin toast"}),
+    );
+    let row = registry.get(&key).unwrap();
+    assert_eq!(row.status, AgentStatus::Attention);
+    assert_eq!(
+        row.attention_reason.as_deref(),
+        Some("Approve shell command")
+    );
+    assert!(events.is_empty());
+}
+
+#[test]
+fn plugin_notification_filter_preserves_other_notification_types() {
+    use crate::agent_sessions::{AgentSessionRegistry, AgentStatus};
+    for (provider, kind) in [
+        ("claude", "elicitation_dialog"),
+        ("claude", "quota_auto_resume_stale"),
+        ("copilot", "plugin_notification"),
+    ] {
+        let mut registry = AgentSessionRegistry::new();
+        route_plugin_notification_test_event(
+            &mut registry,
+            provider,
+            "agent.session.start",
+            json!({}),
+        );
+        let events = route_plugin_notification_test_event(
+            &mut registry,
+            provider,
+            "agent.notification",
+            json!({"notification_type": kind, "message": "Notification"}),
+        );
+        let row = registry.get(&"notification-session".into()).unwrap();
+        assert_eq!(row.status, AgentStatus::Attention, "{provider}: {kind}");
+        assert_eq!(row.attention_reason.as_deref(), Some("Notification"));
+        assert!(!events.is_empty());
+    }
+}
+
 /// The other half of the same discriminator: a permission request is the case
 /// Attention exists for, and it must survive the `idle_prompt` filter.
 #[test]
@@ -1366,11 +2298,12 @@ fn claude_permission_prompt_notification_still_sets_attention() {
             "notification_type": "permission_prompt"
         }
     });
+    let mut published = Vec::new();
     route_agent_event_to_registry_with_hook_sink(
         &mut reg,
         "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
         &params,
-        |_| {},
+        |event| published.push(event),
     );
 
     let s = reg.get(&"claude-sid".to_string()).unwrap();
@@ -1379,11 +2312,224 @@ fn claude_permission_prompt_notification_still_sets_attention() {
         s.attention_reason.as_deref(),
         Some("Claude needs your permission to use Bash"),
     );
+    assert!(published.iter().any(|event| matches!(
+        event,
+        SessionEvent::InteractionNotification {
+            interaction_epoch: None,
+            ..
+        } | SessionEvent::QualifiedHook {
+            event: crate::agent_sessions::QualifiedHookActivity::Notification {
+                interaction_candidate: true,
+                interaction_epoch: None,
+                ..
+            },
+            ..
+        }
+    )));
 }
 
-/// The filter is a denylist of one known-inert type, not an allowlist of known
-/// types: CLIs that send no `notification_type` at all (Copilot, Gemini,
-/// OpenCode) and any type Claude adds later must keep reaching Attention.
+#[test]
+fn user_input_tool_notification_is_an_interaction_candidate() {
+    use crate::agent_sessions::{AgentSessionRegistry, SessionEvent};
+
+    let mut reg = AgentSessionRegistry::new();
+    let params = json!({
+        "event": "agent.tool.starting",
+        "cli_source": "copilot",
+        "agent_session_id": "copilot-sid",
+        "payload": {
+            "tool_name": "ask_user",
+            "tool_input": { "question": "Which folder?" }
+        }
+    });
+    let mut published = Vec::new();
+    route_agent_event_to_registry_with_hook_sink(
+        &mut reg,
+        "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        &params,
+        |event| published.push(event),
+    );
+
+    assert!(published.iter().any(|event| matches!(
+        event,
+        SessionEvent::InteractionNotification {
+            message,
+            interaction_epoch: None,
+            ..
+        } if message == "Which folder?"
+    )));
+}
+
+#[test]
+fn copilot_background_notifications_preserve_session_activity() {
+    use crate::agent_sessions::{AgentSessionRegistry, CliSource, SessionEvent};
+
+    let key = "copilot-sid".to_string();
+    let pane = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    for activity in [
+        SessionEvent::ToolStarting {
+            key: key.clone(),
+            tool_name: "prompt".into(),
+        },
+        SessionEvent::ToolCompleted { key: key.clone() },
+        SessionEvent::Notification {
+            key: key.clone(),
+            message: "Permission needed".into(),
+            timestamp_ms: None,
+        },
+    ] {
+        for type_field in ["notificationType", "notification_type"] {
+            for notification_type in [
+                "shell_completed",
+                "shell_detached_completed",
+                "agent_completed",
+                "agent_idle",
+            ] {
+                let mut reg = AgentSessionRegistry::new();
+                reg.apply(SessionEvent::SessionStarted {
+                    key: key.clone(),
+                    cli_source: CliSource::Copilot,
+                    pane_session_id: pane.into(),
+                    cwd: std::path::PathBuf::from("C:\\repo"),
+                    title: "copilot".into(),
+                });
+                reg.apply(activity.clone());
+                let before = reg.get(&key).unwrap().clone();
+                reg.take_dirty();
+
+                let mut payload = json!({ "message": "Background work completed" });
+                payload[type_field] = json!(notification_type);
+                let params = json!({
+                    "event": "agent.notification",
+                    "cli_source": "copilot",
+                    "agent_session_id": key,
+                    "payload": payload,
+                });
+                let mut applied = Vec::new();
+                let changed = route_agent_event_to_registry_with_hook_sink(
+                    &mut reg,
+                    pane,
+                    &params,
+                    |event| applied.push(event),
+                );
+
+                let after = reg.get(&key).unwrap();
+                assert_eq!(
+                    after.status, before.status,
+                    "{type_field}={notification_type}"
+                );
+                assert_eq!(after.current_tool, before.current_tool);
+                assert_eq!(after.attention_reason, before.attention_reason);
+                assert!(!changed);
+                assert!(!reg.take_dirty());
+                assert!(applied.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn copilot_background_notification_does_not_create_a_session() {
+    use crate::agent_sessions::AgentSessionRegistry;
+
+    let mut reg = AgentSessionRegistry::new();
+    let params = json!({
+        "event": "agent.notification",
+        "cli_source": "copilot",
+        "agent_session_id": "copilot-sid",
+        "payload": {
+            "message": "Shell command has completed successfully",
+            "notificationType": "shell_completed",
+        },
+    });
+    let mut applied = Vec::new();
+    let changed = route_agent_event_to_registry_with_hook_sink(
+        &mut reg,
+        "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        &params,
+        |event| applied.push(event),
+    );
+    assert!(reg.iter_sorted().is_empty());
+    assert!(!changed);
+    assert!(applied.is_empty());
+}
+
+#[test]
+fn copilot_actionable_notifications_still_set_attention() {
+    use crate::agent_sessions::{AgentSessionRegistry, AgentStatus};
+
+    for type_field in ["notificationType", "notification_type"] {
+        for notification_type in ["permission_prompt", "elicitation_dialog"] {
+            let mut reg = AgentSessionRegistry::new();
+            let mut payload = json!({ "message": "User action needed" });
+            payload[type_field] = json!(notification_type);
+            let params = json!({
+                "event": "agent.notification",
+                "cli_source": "copilot",
+                "agent_session_id": "copilot-sid",
+                "payload": payload,
+            });
+            let mut published = Vec::new();
+            route_agent_event_to_registry_with_hook_sink(
+                &mut reg,
+                "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                &params,
+                |event| published.push(event),
+            );
+
+            let session = reg.get(&"copilot-sid".to_string()).unwrap();
+            assert_eq!(session.status, AgentStatus::Attention);
+            assert_eq!(
+                session.attention_reason.as_deref(),
+                Some("User action needed")
+            );
+            assert!(published.iter().any(|event| matches!(
+                event,
+                crate::agent_sessions::SessionEvent::InteractionNotification {
+                    interaction_epoch: None,
+                    ..
+                }
+            )));
+        }
+    }
+}
+
+#[test]
+fn copilot_shell_completed_notification_leaves_activity_unchanged() {
+    use crate::agent_sessions::{AgentStatus, CliSource};
+
+    for type_field in ["notificationType", "notification_type"] {
+        for status in [
+            None,
+            Some(AgentStatus::Idle),
+            Some(AgentStatus::Working),
+            Some(AgentStatus::Attention),
+        ] {
+            let facts = AgentEventFacts {
+                key: "copilot-sid".into(),
+                session_known: status.is_some(),
+                session_status: status,
+                pane_owned_by_other: false,
+            };
+            let mut payload = json!({ "message": "Background shell command completed" });
+            payload[type_field] = json!("shell_completed");
+            let plan = plan_agent_event(
+                "agent.notification",
+                &payload,
+                "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                &CliSource::Copilot,
+                &facts,
+            );
+            assert!(
+                plan.events.is_empty(),
+                "shell_completed must not change activity or create a session"
+            );
+        }
+    }
+}
+
+/// The filter is a denylist of known-inert types, not an allowlist of known
+/// types: CLIs that send no type and any type added later must keep reaching Attention.
 /// Under-reporting silently loses an approval request; over-reporting only
 /// costs a badge the next event clears.
 #[test]
@@ -1392,6 +2538,9 @@ fn notification_without_a_known_type_still_sets_attention() {
     for payload in [
         json!({ "message": "approve: rm -rf foo" }),
         json!({ "message": "something new", "notification_type": "some_future_prompt" }),
+        json!({ "message": "something new", "notificationType": "some_future_prompt" }),
+        json!({ "message": "approve command", "notificationType": "permission_prompt" }),
+        json!({ "message": "answer question", "notificationType": "elicitation_dialog" }),
     ] {
         let mut reg = AgentSessionRegistry::new();
         reg.apply(SessionEvent::SessionStarted {
@@ -1441,6 +2590,7 @@ fn idle_prompt_does_not_demote_a_pending_permission_prompt() {
     reg.apply(SessionEvent::Notification {
         key: "claude-sid".into(),
         message: "Claude needs your permission to use Bash".into(),
+        timestamp_ms: None,
     });
     reg.take_dirty();
 
@@ -1606,9 +2756,191 @@ fn helper_agent_event_for_unknown_session_binds_locally_only() {
     );
 }
 
-/// Keep helper exit inference as a fallback while the master's listener is
-/// unavailable. Master also reconciles prompts in COM order; duplicate
-/// PaneClosed events are harmless once the binding has been removed.
+fn agent_pane_origin_hook(pane_id: &str, session_id: &str) -> AppEvent {
+    AppEvent::WtEvent {
+        method: "agent_event".into(),
+        pane_id: pane_id.into(),
+        tab_id: Some(DEFAULT_TAB_ID.into()),
+        params: json!({
+            "event": "agent.session.start",
+            "cli_source": "copilot",
+            "agent_session_id": session_id,
+        }),
+    }
+}
+
+#[tokio::test]
+async fn agent_pane_origin_lock_allows_input_and_redraw_before_unlock() {
+    use crate::agent_pane_origin::{append_qualified_to, OriginScope};
+    use crate::agent_sessions::{SessionLocation, SessionOrigin};
+
+    let pane = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    let path = std::env::current_dir().unwrap().join(format!(
+        "agent-pane-origin-test-{}.jsonl",
+        uuid::Uuid::new_v4()
+    ));
+    let scope = OriginScope::new("copilot", SessionLocation::Host, None).unwrap();
+    append_qualified_to(&path, &scope, "old-session", Some(pane)).unwrap();
+    let writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    writer.lock().unwrap();
+    // Fail cleanly if the event handler regresses to an inline lock wait.
+    let (release, locked) = std::sync::mpsc::channel();
+    let locker = std::thread::spawn(move || {
+        let rendered_before_release = locked.recv_timeout(Duration::from_secs(5)).is_ok();
+        drop(writer);
+        rendered_before_release
+    });
+
+    let mut app = test_app();
+    app.state = ConnectionState::Connected;
+    app.pane_id = Some(pane.into());
+    app.current_agent_id = "copilot".into();
+    app.origin_store.set_test_path(path.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.set_event_tx(tx);
+
+    let started = std::time::Instant::now();
+    app.handle_event_and_capture(agent_pane_origin_hook(pane, "old-session"))
+        .await;
+    let hook_elapsed = started.elapsed();
+    let draft = "lock-alive-input";
+    for ch in draft.chars() {
+        let input = AppEvent::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        assert!(app.event_requires_redraw(&input));
+        app.handle_event_and_capture(input).await;
+    }
+    assert_eq!(app.current_tab().input, draft);
+    assert!(render_to_text(&mut app, 80, 24).contains(draft));
+    let frame_elapsed = started.elapsed();
+
+    // A replacement hook queues work without starting another blocking read.
+    app.handle_event_and_capture(agent_pane_origin_hook(pane, "replacement"))
+        .await;
+    assert!(rx.try_recv().is_err(), "lookup completed before unlock");
+    let _ = release.send(());
+    assert!(
+        locker.join().unwrap(),
+        "lock released before input and redraw"
+    );
+    eprintln!("locked origin hook: {hook_elapsed:?}; input/redraw: {frame_elapsed:?}");
+
+    let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        first,
+        AppEvent::AgentPaneOriginLookupCompleted { found: true }
+    ));
+    // Record the replacement after the first snapshot but before it is applied.
+    append_qualified_to(&path, &scope, "replacement", Some(pane)).unwrap();
+    app.handle_event_and_capture(first).await;
+    assert_eq!(
+        app.agent_sessions.origin_for_pane(pane),
+        Some(SessionOrigin::Unknown)
+    );
+
+    let second = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    app.handle_event_and_capture(second).await;
+    assert_eq!(
+        app.agent_sessions.origin_for_pane(pane),
+        Some(SessionOrigin::AgentPane)
+    );
+    assert_eq!(
+        app.agent_sessions.key_for_pane(pane).as_deref(),
+        Some("replacement")
+    );
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn agent_pane_origin_lock_releases_blocking_worker_on_helper_exit() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let path = std::env::current_dir()
+        .unwrap()
+        .join(format!("origin-exit-{}.jsonl", uuid::Uuid::new_v4()));
+    let writer = std::fs::File::create(&path).unwrap();
+    writer.lock().unwrap();
+    let exited = runtime.block_on(async {
+        let pane = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let mut app = test_app();
+        app.pane_id = Some(pane.into());
+        app.current_agent_id = "copilot".into();
+        app.origin_store.set_test_path(path.clone());
+        let (tx, rx) = mpsc::unbounded_channel();
+        app.set_event_tx(tx);
+        app.handle_event(agent_pane_origin_hook(pane, "locked-session"));
+
+        // A marker on the sole blocking worker cannot run until the lookup exits.
+        let mut marker = tokio::task::spawn_blocking(|| ());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), &mut marker)
+                .await
+                .is_err()
+        );
+        drop(rx);
+        drop(app);
+        tokio::time::timeout(Duration::from_secs(2), marker).await
+    });
+    drop(writer);
+    drop(runtime);
+    std::fs::remove_file(path).unwrap();
+    exited.expect("lookup blocked helper shutdown").unwrap();
+}
+
+#[tokio::test]
+async fn agent_pane_origin_recorded_after_a_miss_preserves_qualified_origin() {
+    use crate::agent_sessions::SessionOrigin;
+    use crate::session_registry::HistoryRowKey;
+
+    let pane = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    let sid = "shared-session-id";
+    let mut app = test_app();
+    app.pane_id = Some(pane.into());
+    app.current_agent_id = "copilot".into();
+    app.origin_store
+        .set_test_path(std::path::PathBuf::from(format!(
+            "nonexistent-origin-{}.jsonl",
+            uuid::Uuid::new_v4()
+        )));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.set_event_tx(tx);
+    app.handle_event(agent_pane_origin_hook(pane, sid));
+    let miss = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        miss,
+        AppEvent::AgentPaneOriginLookupCompleted { found: false }
+    ));
+
+    let recorded = |pane: &str, provider: &str| AppEvent::AgentPaneOriginRecorded {
+        pane_id: pane.into(),
+        key: HistoryRowKey::new(provider, SessionLocation::Host, sid, None).unwrap(),
+    };
+    app.handle_event(recorded("another-pane", "copilot"));
+    app.handle_event(recorded(pane, "claude"));
+    assert_eq!(
+        app.agent_sessions.origin_for_pane(pane),
+        Some(SessionOrigin::Unknown)
+    );
+    app.handle_event(recorded(pane, "copilot"));
+    app.handle_event(miss);
+    assert_eq!(
+        app.agent_sessions.origin_for_pane(pane),
+        Some(SessionOrigin::AgentPane)
+    );
+}
+
+/// Keep the helper's prompt fallback separate from actual pane closure.
 #[test]
 fn helper_still_publishes_events_it_originates() {
     use crate::agent_sessions::{CliSource, SessionEvent};
@@ -1636,7 +2968,8 @@ fn helper_still_publishes_events_it_originates() {
     assert!(
         matches!(
             rx.try_recv(),
-            Ok(SessionEvent::PaneClosed { ref pane_session_id }) if pane_session_id == pane
+            Ok(SessionEvent::ShellPrompt { ref pane_session_id, ref key, context: None })
+                if pane_session_id == pane && key == "shell-sid"
         ),
         "helper exit inference must remain available as a fallback"
     );
@@ -2013,6 +3346,134 @@ fn tab_renamed_with_missing_fields_is_dropped() {
     });
     assert_eq!(app.tab_id.as_deref(), Some("AAAA"));
     assert!(app.tab_sessions.contains_key("AAAA"));
+}
+
+#[test]
+fn tab_renamed_kept_tab_updates_only_its_helpers_window() {
+    let mut app = test_app();
+    app.tab_id = Some("kept-tab".into());
+    app.owner_tab_id = Some("kept-tab".into());
+    app.window_id = Some("old-window".into());
+    app.tab_sessions
+        .insert("kept-tab".into(), TabSession::default());
+    app.session_to_tab
+        .insert("acp-session".into(), "kept-tab".into());
+    let tab_count = app.tab_sessions.len();
+
+    for (tab, window, expected) in [
+        ("other-tab", Some("unrelated-window"), "old-window"),
+        ("kept-tab", None, "old-window"),
+        ("kept-tab", Some("new-window"), "new-window"),
+    ] {
+        app.handle_event(AppEvent::WtEvent {
+            method: "tab_renamed".into(),
+            pane_id: String::new(),
+            tab_id: None,
+            params: json!({
+                "old_tab_id": tab,
+                "new_tab_id": tab,
+                "window_id": window,
+            }),
+        });
+        assert_eq!(app.window_id.as_deref(), Some(expected));
+        assert_eq!(app.owner_tab_id.as_deref(), Some("kept-tab"));
+        assert_eq!(app.tab_id.as_deref(), Some("kept-tab"));
+        assert_eq!(app.tab_sessions.len(), tab_count);
+        assert_eq!(app.session_to_tab["acp-session"], "kept-tab");
+    }
+}
+
+#[test]
+fn kept_tab_reattachment_marks_only_the_owning_live_session() {
+    let mut app = test_app();
+    app.owner_tab_id = Some("owned-tab".into());
+    app.window_id = Some("owned-window".into());
+    app.tab_mut("owned-tab").session_id = Some("original".into());
+    let keep_id = uuid::Uuid::new_v4();
+    let attempt_id = uuid::Uuid::new_v4();
+
+    for (tab, window) in [("other-tab", "owned-window"), ("owned-tab", "other-window")] {
+        app.handle_event(AppEvent::WtEvent {
+            method: "keep_running_reattached".into(),
+            pane_id: String::new(),
+            tab_id: None,
+            params: json!({"tab_id": tab, "window_id": window}),
+        });
+        assert!(app.tab_mut("owned-tab").reattached_session_id.is_none());
+    }
+
+    app.handle_event(AppEvent::WtEvent {
+        method: "keep_running_reattached".into(),
+        pane_id: String::new(),
+        tab_id: None,
+        params: json!({"tab_id": "owned-tab", "window_id": "owned-window", "keep_id": keep_id.braced().to_string(), "attempt_id": attempt_id.braced().to_string()}),
+    });
+    let tab = app.tab_mut("owned-tab");
+    assert_eq!(tab.reattached_session_id.as_deref(), Some("original"));
+    assert!(tab.is_reattached_session());
+    assert_eq!(
+        tab.restore_identity(),
+        Some(crate::telemetry::RestoreIdentity {
+            keep_id,
+            attempt_id
+        })
+    );
+    let retry_id = uuid::Uuid::new_v4();
+    app.handle_event(AppEvent::WtEvent {
+        method: "keep_running_reattached".into(),
+        pane_id: String::new(),
+        tab_id: None,
+        params: json!({"tab_id": "owned-tab", "window_id": "owned-window", "keep_id": keep_id.braced().to_string(), "attempt_id": retry_id.braced().to_string()}),
+    });
+    assert_eq!(
+        app.tab_mut("owned-tab").restore_identity(),
+        Some(crate::telemetry::RestoreIdentity {
+            keep_id,
+            attempt_id: retry_id
+        })
+    );
+    for identity in [
+        json!({"keep_id": "invalid", "attempt_id": retry_id.to_string()}),
+        json!({"keep_id": keep_id.to_string(), "attempt_id": "invalid"}),
+        json!({}),
+    ] {
+        let mut params = identity;
+        params["tab_id"] = json!("owned-tab");
+        params["window_id"] = json!("owned-window");
+        app.handle_event(AppEvent::WtEvent {
+            method: "keep_running_reattached".into(),
+            pane_id: String::new(),
+            tab_id: None,
+            params,
+        });
+        let tab = app.tab_mut("owned-tab");
+        assert!(tab.is_reattached_session());
+        assert!(tab.restore_identity().is_none());
+    }
+    app.handle_event(AppEvent::WtEvent {
+        method: "keep_running_reattached".into(),
+        pane_id: String::new(),
+        tab_id: None,
+        params: json!({"tab_id": "owned-tab", "window_id": "owned-window", "keep_id": keep_id.to_string(), "attempt_id": retry_id.to_string()}),
+    });
+    assert!(app.tab_mut("owned-tab").restore_identity().is_some());
+    app.handle_event(AppEvent::SessionAttached {
+        tab_id: "owned-tab".into(),
+        session_id: "new-session".into(),
+        prompt_id: None,
+        available_models: Vec::new(),
+        current_model_id: None,
+    });
+    assert!(!app.tab_mut("owned-tab").is_reattached_session());
+    assert!(app.tab_mut("owned-tab").restore_identity().is_none());
+    app.handle_event(AppEvent::SessionAttached {
+        tab_id: "owned-tab".into(),
+        session_id: "original".into(),
+        prompt_id: None,
+        available_models: Vec::new(),
+        current_model_id: None,
+    });
+    assert!(!app.tab_mut("owned-tab").is_reattached_session());
 }
 
 // ─── load_session owner_tab_id filter ───────────────────────────────────
@@ -2656,7 +4117,8 @@ get time"#
             locations: Vec::new(),
         },
         ChatMessage::Agent("Here are the files...".to_string()),
-    ];
+    ]
+    .into();
 
     tab.pack_replayed_messages_into_turns();
 
@@ -2703,7 +4165,8 @@ fn pack_replayed_turns_keep_the_whole_prompt() {
             "# Terminal Agent\n...\n\n## User Request\n{request}"
         )),
         ChatMessage::Agent("done".to_string()),
-    ];
+    ]
+    .into();
 
     tab.pack_replayed_messages_into_turns();
 
@@ -2756,7 +4219,8 @@ get time"#
 ```"#
                 .to_string(),
         ),
-    ];
+    ]
+    .into();
 
     tab.pack_replayed_messages_into_turns();
 
@@ -2783,7 +4247,8 @@ fn render_replayed_turn_matches_live_expanded_conversation() {
                 .to_string(),
         ),
         ChatMessage::Agent("RESTORED_AGENT_REPLY".to_string()),
-    ];
+    ]
+    .into();
     tab.pack_replayed_messages_into_turns();
 
     let rendered = render_to_text(&mut app, 80, 24);
@@ -2818,7 +4283,8 @@ fn pack_replayed_messages_preserves_pre_user_orphans() {
         ChatMessage::Agent("stray context dump".to_string()),
         ChatMessage::User("hi".to_string()),
         ChatMessage::Agent("hello".to_string()),
-    ];
+    ]
+    .into();
 
     tab.pack_replayed_messages_into_turns();
 
@@ -3385,7 +4851,9 @@ fn born_bound_registration_uses_current_master_request_sender() {
         .try_recv()
         .expect("registration should use the replacement sender")
     {
-        crate::protocol::acp::client::MasterExtRequest::SessionBornBound { event: actual } => {
+        crate::protocol::acp::client::MasterExtRequest::SessionBornBound {
+            event: actual, ..
+        } => {
             assert_eq!(actual, event)
         }
         other => panic!("expected SessionBornBound, got {other:?}"),
@@ -3431,6 +4899,7 @@ fn restored_shell_agent_session_registers_as_born_bound() {
                 pane_session_id,
                 ..
             },
+            ..
         }) if key == agent_session_id && pane_session_id == pane_id
     ));
 }
@@ -3455,6 +4924,131 @@ fn sessions_changed_with_closed_agents_view_is_noop() {
     app.current_tab_mut().agents_view.snapshot = None;
     app.handle_event(AppEvent::SessionsChanged);
     assert!(master_rx.try_recv().is_err(), "closed UI must not refetch");
+}
+
+#[test]
+fn installation_completion_broadcast_does_not_surface_a_helper_notification() {
+    let (mut app, mut master_rx) = test_app_with_master_rx();
+    let messages = app.current_tab().messages.len();
+    app.handle_event(AppEvent::WtEvent {
+        method: "agent_availability_changed".into(),
+        pane_id: String::new(),
+        tab_id: Some(DEFAULT_TAB_ID.into()),
+        params: json!({
+            "agent_id": "copilot",
+            "tab_id": DEFAULT_TAB_ID,
+            "installation_completed": true,
+        }),
+    });
+    assert!(app.wt_notifications.is_empty());
+    assert_eq!(app.current_tab().messages.len(), messages);
+    assert!(
+        master_rx.try_recv().is_err(),
+        "helpers must not repeat master's discovery request"
+    );
+}
+
+#[test]
+fn sessions_fallback_only_reads_open_helper_views_in_nonvertical_layouts() {
+    for in_sidebar in [false, true] {
+        for view_open in [false, true] {
+            let (mut app, mut master_rx) = test_app_with_master_rx();
+            app.sessions_in_sidebar = in_sidebar;
+            if view_open {
+                app.current_tab_mut().current_view = View::Agents;
+                app.current_tab_mut().agents_view.snapshot = Some(Vec::new());
+            }
+
+            app.handle_event(AppEvent::SessionsFallbackTick);
+            if view_open && !in_sidebar {
+                assert!(matches!(
+                    master_rx.try_recv(),
+                    Ok(
+                        crate::protocol::acp::client::MasterExtRequest::SessionsList {
+                            rescan: false,
+                            ..
+                        }
+                    )
+                ));
+            } else {
+                assert!(master_rx.try_recv().is_err());
+                assert!(!app.current_tab().agents_view.refetch_in_flight);
+            }
+        }
+    }
+}
+
+#[test]
+fn sessions_fallback_layout_updates_are_scoped_and_preserve_pushes() {
+    let (mut app, mut master_rx) = test_app_with_master_rx();
+    app.owner_tab_id = Some(DEFAULT_TAB_ID.into());
+    app.window_id = Some("42".into());
+    app.current_tab_mut().current_view = View::Agents;
+    app.current_tab_mut().agents_view.snapshot = Some(Vec::new());
+    let update = |window: &str, tab: &str, value: serde_json::Value| AppEvent::WtEvent {
+        method: "agent_config_changed".into(),
+        pane_id: String::new(),
+        tab_id: None,
+        params: json!({
+            "window_id": window,
+            "tab_id": tab,
+            "sessions_in_sidebar": value,
+        }),
+    };
+
+    app.handle_event(update("other-window", DEFAULT_TAB_ID, json!(true)));
+    app.handle_event(update("42", "other-tab", json!(true)));
+    assert!(!app.sessions_in_sidebar);
+    app.handle_event(update("42", "", json!(true)));
+    assert!(
+        app.sessions_in_sidebar,
+        "window layout applies to its own helper"
+    );
+    app.handle_event(AppEvent::SessionsFallbackTick);
+    assert!(master_rx.try_recv().is_err());
+
+    app.handle_event(update("42", DEFAULT_TAB_ID, json!("false")));
+    assert!(
+        app.sessions_in_sidebar,
+        "invalid optional fields do not reset layout"
+    );
+    app.handle_event(AppEvent::SessionsChanged);
+    assert!(
+        matches!(
+            master_rx.try_recv(),
+            Ok(crate::protocol::acp::client::MasterExtRequest::SessionsList { rescan: false, .. })
+        ),
+        "push notifications remain independent of the fallback layout gate"
+    );
+    app.current_tab_mut().agents_view.refetch_in_flight = false;
+
+    app.handle_event(update("42", DEFAULT_TAB_ID, json!(false)));
+    assert!(!app.sessions_in_sidebar);
+    assert!(
+        master_rx.try_recv().is_ok(),
+        "returning to helper layout refreshes an open view immediately"
+    );
+    app.current_tab_mut().agents_view.refetch_in_flight = false;
+    app.handle_event(AppEvent::SessionsFallbackTick);
+    assert!(
+        master_rx.try_recv().is_ok(),
+        "nonvertical fallback resumes without reconnecting ACP"
+    );
+}
+
+#[test]
+fn sessions_fallback_does_not_open_a_view_when_layout_changes() {
+    let (mut app, mut master_rx) = test_app_with_master_rx();
+    app.sessions_in_sidebar = true;
+    app.handle_event(AppEvent::WtEvent {
+        method: "agent_config_changed".into(),
+        pane_id: String::new(),
+        tab_id: None,
+        params: json!({"sessions_in_sidebar": false}),
+    });
+    assert!(!app.sessions_in_sidebar);
+    assert!(app.current_tab().agents_view.snapshot.is_none());
+    assert!(master_rx.try_recv().is_err());
 }
 
 // ─── /model and Settings model updates ──────────────────────────────────
@@ -4189,7 +5783,10 @@ fn runtime_policy_reconcile_gates_prompt_until_native_off_acknowledges() {
     app.apply_runtime_yolo_config(Some(false), Some(true));
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
-    assert_eq!(app.current_tab().input, "must wait for native off");
+    assert_eq!(
+        app.current_tab().prompt_queue.entries[0].submission.text,
+        "must wait for native off"
+    );
     assert!(prompt_rx.try_recv().is_err());
 
     let reconcile_id = *app.pending_yolo_reconciles.keys().next().unwrap();
@@ -4234,7 +5831,10 @@ fn global_on_session_attach_gates_prompt_until_native_yolo_enable_acknowledges()
     app.current_tab_mut().input = "wait for native on".into();
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
-    assert_eq!(app.current_tab().input, "wait for native on");
+    assert_eq!(
+        app.current_tab().prompt_queue.entries[0].submission.text,
+        "wait for native on"
+    );
     assert!(prompt_rx.try_recv().is_err());
 
     app.handle_event(AppEvent::RuntimeYoloReconcileCompleted {
@@ -4268,7 +5868,10 @@ fn new_session_creation_gates_prompt_before_yolo_reconcile_can_start() {
     app.current_tab_mut().input = "wait for replacement mode".into();
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
-    assert_eq!(app.current_tab().input, "wait for replacement mode");
+    assert_eq!(
+        app.current_tab().prompt_queue.entries[0].submission.text,
+        "wait for replacement mode"
+    );
     assert!(prompt_rx.try_recv().is_err());
 }
 
@@ -4398,6 +6001,7 @@ fn pending_yolo_reconcile_blocks_manual_and_automatic_autofix_prompts() {
     let (manual_tx, mut manual_rx) = tokio::sync::mpsc::unbounded_channel();
     manual.prompt_tx = manual_tx;
     manual.state = ConnectionState::Connected;
+    manual.source_session_id = Some("manual-source".into());
     manual.current_tab_mut().session_id = Some("manual-fix-session".into());
     manual.pending_yolo_reconciles.insert(
         29,
@@ -4405,6 +6009,8 @@ fn pending_yolo_reconcile_blocks_manual_and_automatic_autofix_prompts() {
     );
 
     manual.cmd_fix(false, String::new());
+    let tab_id = manual.active_tab_key().to_owned();
+    complete_autofix_capture(&mut manual, &tab_id);
 
     assert!(manual_rx.try_recv().is_err());
     assert!(manual.current_tab().turn.is_idle());
@@ -4448,18 +6054,24 @@ fn pending_config_update_blocks_normal_manual_and_automatic_prompts() {
     normal.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
     assert!(normal_rx.try_recv().is_err());
-    assert_eq!(normal.current_tab().input, "wait for native mode");
+    assert_eq!(
+        normal.current_tab().prompt_queue.entries[0].submission.text,
+        "wait for native mode"
+    );
     assert!(normal.current_tab().turn.is_idle());
 
     let mut manual = test_app();
     let (manual_tx, mut manual_rx) = tokio::sync::mpsc::unbounded_channel();
     manual.prompt_tx = manual_tx;
     manual.state = ConnectionState::Connected;
+    manual.source_session_id = Some("manual-source".into());
     manual.current_tab_mut().session_id = Some("manual-config-session".into());
     manual.current_tab_mut().config_pending_id = Some("mode".into());
     manual.current_tab_mut().native_yolo_config_pending = true;
 
     manual.cmd_fix(false, String::new());
+    let tab_id = manual.active_tab_key().to_owned();
+    complete_autofix_capture(&mut manual, &tab_id);
 
     assert!(manual_rx.try_recv().is_err());
     assert!(manual.current_tab().turn.is_idle());
@@ -4489,7 +6101,7 @@ fn pending_config_update_blocks_normal_manual_and_automatic_prompts() {
 }
 
 #[test]
-fn pending_non_yolo_config_does_not_block_normal_prompts() {
+fn pending_non_yolo_config_queues_normal_prompts_until_acknowledged() {
     let mut app = test_app();
     let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel();
     app.prompt_tx = prompt_tx;
@@ -4500,8 +6112,11 @@ fn pending_non_yolo_config_does_not_block_normal_prompts() {
 
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
+    assert!(prompt_rx.try_recv().is_err());
+    app.current_tab_mut().config_pending_id = None;
+    app.dispatch_prompt_queues();
     assert_eq!(
-        prompt_rx.try_recv().expect("ordinary prompt").text,
+        prompt_rx.try_recv().unwrap().text,
         "continue while model config is pending"
     );
 }
@@ -4534,7 +6149,10 @@ fn initial_load_waits_for_attach_then_preserves_provider_restored_yolo() {
     );
     app.current_tab_mut().input = "wait for loaded capabilities".into();
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert_eq!(app.current_tab().input, "wait for loaded capabilities");
+    assert_eq!(
+        app.current_tab().prompt_queue.entries[0].submission.text,
+        "wait for loaded capabilities"
+    );
     assert!(prompt_rx.try_recv().is_err());
 
     app.handle_event(AppEvent::SessionAttached {
@@ -5457,6 +7075,7 @@ fn settings_agent_rebind_targets_owner_and_resets_only_agent_state() {
 
     app.handle_event(AppEvent::PreflightComplete(PreflightResult {
         agent_id: "copilot".into(),
+        acp_bootstrap_available: false,
         display_name: "GitHub Copilot".into(),
         cli_status: CheckStatus::Failed("stale result".into()),
         cli_path: None,
@@ -5678,6 +7297,7 @@ fn settings_agent_rebind_missing_target_enters_install_setup_after_retirement() 
         generation: 1,
         result: PreflightResult {
             agent_id: "copilot".into(),
+            acp_bootstrap_available: false,
             display_name: "GitHub Copilot".into(),
             cli_status: CheckStatus::Failed("Not found on PATH".into()),
             cli_path: None,
@@ -5789,6 +7409,7 @@ fn settings_agent_rebind_invalidates_completed_older_target_preflight() {
         generation: 2,
         result: PreflightResult {
             agent_id: "codex".into(),
+            acp_bootstrap_available: false,
             display_name: "Codex".into(),
             cli_status: CheckStatus::Failed("Not found on PATH".into()),
             cli_path: None,
@@ -6059,6 +7680,44 @@ fn hot_config_prefers_automatic_yolo_target_and_accepts_legacy_field() {
     assert!(
         !app.yolo_state.lock().unwrap().automatic_target(),
         "an older host's legacy field must remain supported"
+    );
+}
+
+#[test]
+fn hot_delegate_config_preserves_explicit_provider_with_wrapped_commands() {
+    let mut app = test_app();
+    let shared = Arc::new(std::sync::Mutex::new(Vec::new()));
+    app.set_runtime_agent_config(shared.clone(), "copilot --acp".into(), None, false);
+    for (provider, command) in [
+        ("custom:review", "pwsh -File C:\\agents\\review.ps1"),
+        ("custom:linux", "wsl.exe -d Ubuntu -- /opt/agents/review"),
+        ("claude", "claude"),
+    ] {
+        app.handle_event(AppEvent::WtEvent {
+            method: "agent_config_changed".into(),
+            pane_id: String::new(),
+            tab_id: None,
+            params: json!({
+                "delegate_agent": command,
+                "delegate_agent_id": provider,
+                "delegate_model": "selected-model",
+            }),
+        });
+        let runtimes = shared.lock().unwrap();
+        assert_eq!(runtimes.len(), 1);
+        assert_eq!(runtimes[0].id, provider);
+        assert_eq!(runtimes[0].commandline, command);
+        assert_eq!(runtimes[0].model.as_deref(), Some("selected-model"));
+    }
+    app.handle_event(AppEvent::WtEvent {
+        method: "agent_config_changed".into(),
+        pane_id: String::new(),
+        tab_id: None,
+        params: json!({"delegate_agent": "pwsh -File C:\\agents\\review.ps1"}),
+    });
+    assert!(
+        shared.lock().unwrap().is_empty(),
+        "unknown custom identity must fail closed"
     );
 }
 
@@ -7424,6 +9083,8 @@ fn session_info_for_test(id: &str) -> crate::session_registry::SessionInfo {
     info.title = Some(id.to_string());
     info.status = Some(crate::agent_sessions::AgentStatus::Idle);
     info.cli_source = Some(crate::agent_sessions::CliSource::Claude);
+    info.provider_id = Some("claude".to_string());
+    info.location = crate::agent_sessions::SessionLocation::Host;
     info.last_activity_at_ms = Some(1);
     info
 }
@@ -7720,6 +9381,987 @@ fn esc_reuses_latest_snapshot_after_fold_from_session_view() {
     );
 }
 
+type HelperNativeResumeRequest = (
+    serde_json::Value,
+    tokio::sync::oneshot::Sender<anyhow::Result<serde_json::Value>>,
+);
+
+struct HelperNativeResumeChannel {
+    requests: mpsc::UnboundedSender<HelperNativeResumeRequest>,
+}
+
+#[async_trait::async_trait]
+impl crate::shell::wt_channel::WtChannel for HelperNativeResumeChannel {
+    async fn request(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        if method == "focus_pane" {
+            return Ok(json!({}));
+        }
+        assert_eq!(method, "create_tab");
+        let (reply, response) = tokio::sync::oneshot::channel();
+        self.requests.send((params, reply)).unwrap();
+        match tokio::time::timeout(std::time::Duration::from_secs(30), response).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(anyhow::anyhow!("Native receipt channel closed")),
+            Err(_) => Err(crate::shell::wt_channel::WtcliOneShotError::TimedOut {
+                timeout: std::time::Duration::from_secs(30),
+                kill_error: None,
+                reap_error: None,
+                reap_timeout: None,
+            }
+            .into()),
+        }
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+}
+
+fn helper_native_resume_fixture() -> (
+    App,
+    mpsc::UnboundedReceiver<HelperNativeResumeRequest>,
+    mpsc::UnboundedReceiver<AppEvent>,
+    mpsc::UnboundedReceiver<QueuedSessionHook>,
+    crate::agent_sessions::AgentSession,
+) {
+    helper_native_resume_fixture_with_status(crate::agent_sessions::AgentStatus::Historical, None)
+}
+
+fn helper_native_resume_fixture_with_status(
+    status: crate::agent_sessions::AgentStatus,
+    pane_hint: Option<&str>,
+) -> (
+    App,
+    mpsc::UnboundedReceiver<HelperNativeResumeRequest>,
+    mpsc::UnboundedReceiver<AppEvent>,
+    mpsc::UnboundedReceiver<QueuedSessionHook>,
+    crate::agent_sessions::AgentSession,
+) {
+    use crate::agent_sessions::CliSource;
+    let mut app = test_app();
+    let (requests, requests_rx) = mpsc::unbounded_channel();
+    app.shell_mgr = Arc::new(
+        crate::shell::ShellManager::new()
+            .with_wt_channel(Arc::new(HelperNativeResumeChannel { requests })),
+    );
+    app.window_id = Some("42".into());
+    app.owner_tab_id = Some("origin-tab".into());
+    let mut snapshot = session_info_for_test("helper-resume");
+    snapshot.status = Some(status);
+    snapshot.pane_session_id = pane_hint.map(str::to_owned);
+    snapshot.cli_source = Some(CliSource::Copilot);
+    snapshot.provider_id = Some("copilot".into());
+    snapshot.cwd = std::env::temp_dir();
+    app.current_tab_mut().agents_view.snapshot = Some(Vec::new());
+    app.current_tab_mut().agents_view.latest_request_id = Some(7);
+    app.handle_agents_snapshot_loaded(7, vec![snapshot]);
+    let row = app
+        .agents_rows_for_tab(DEFAULT_TAB_ID)
+        .into_iter()
+        .next()
+        .unwrap();
+    assert!(
+        app.agent_sessions.get(&row.key).is_none(),
+        "the production master-snapshot path must not seed the local registry"
+    );
+    let (events, events_rx) = mpsc::unbounded_channel();
+    app.set_agent_event_tx(events);
+    let (published, published_rx) = mpsc::unbounded_channel();
+    app.set_session_hook_tx(published);
+    (app, requests_rx, events_rx, published_rx, row)
+}
+
+mod qualified_hook_routing_tests {
+    use super::*;
+    use crate::agent_sessions::{
+        AgentSessionRegistry, AgentStatus, CliSource, QualifiedResumeEvent, SessionEvent,
+        SessionLocation,
+    };
+    use crate::session_registry::{InMemoryRegistry, SessionHookParams, SessionRegistry};
+
+    #[test]
+    fn fresh_wsl_admission_preserves_location_through_hook_lifecycle() {
+        for birth in [
+            "agent.session.started",
+            "agent.prompt.submit",
+            "session_born_bound",
+        ] {
+            let mut app = test_app();
+            let mut params = json!({
+                "event": birth,
+                "cli_source": "copilot",
+                "agent": "copilot",
+                "agent_session_id": "fresh-wsl",
+                "wsl_distro": "Ubuntu",
+                "payload": {"cwd": "/home/test/project"},
+                "cwd": "/home/test/project"
+            });
+            app.handle_event(AppEvent::WtEvent {
+                method: if birth == "session_born_bound" {
+                    birth
+                } else {
+                    "agent_event"
+                }
+                .into(),
+                pane_id: "pane-wsl".into(),
+                tab_id: None,
+                params: params.clone(),
+            });
+            assert_eq!(
+                app.agent_sessions
+                    .owner_for_pane("pane-wsl")
+                    .unwrap()
+                    .location,
+                SessionLocation::Wsl {
+                    distro: "Ubuntu".into()
+                },
+                "{birth}"
+            );
+            for (event, status) in [
+                ("agent.prompt.submit", AgentStatus::Working),
+                ("agent.tool.starting", AgentStatus::Working),
+                ("agent.notification", AgentStatus::Attention),
+                ("agent.session.end", AgentStatus::Ended),
+            ] {
+                params["event"] = json!(event);
+                params["payload"] = json!({"tool_name": "read", "message": "approval"});
+                app.handle_event(AppEvent::WtEvent {
+                    method: "agent_event".into(),
+                    pane_id: "pane-wsl".into(),
+                    tab_id: None,
+                    params: params.clone(),
+                });
+                let row = app.agent_sessions.get(&"fresh-wsl".into()).unwrap();
+                assert_eq!(row.status, status, "{birth}: {event}");
+                assert_eq!(row.location.distro(), Some("Ubuntu"));
+            }
+            assert!(app.agent_sessions.owner_for_pane("pane-wsl").is_none());
+        }
+    }
+
+    #[test]
+    fn wsl_admission_does_not_relabel_rejected_or_existing_host_owner() {
+        for birth in ["agent.session.started", "session_born_bound"] {
+            for source in ["copilot", "claude"] {
+                for pane in ["pane-host", "wrong-pane"] {
+                    let mut app = test_app();
+                    app.agent_sessions.apply(SessionEvent::SessionStarted {
+                        key: "shared-id".into(),
+                        cli_source: CliSource::Copilot,
+                        pane_session_id: "pane-host".into(),
+                        cwd: "C:\\project".into(),
+                        title: "host".into(),
+                    });
+                    let before = app
+                        .agent_sessions
+                        .owner_for_pane("pane-host")
+                        .unwrap()
+                        .clone();
+                    app.handle_event(AppEvent::WtEvent {
+                        method: if birth == "session_born_bound" {
+                            birth
+                        } else {
+                            "agent_event"
+                        }
+                        .into(),
+                        pane_id: pane.into(),
+                        tab_id: None,
+                        params: json!({
+                            "event": birth,
+                            "agent": source,
+                            "cli_source": source,
+                            "agent_session_id": "shared-id",
+                            "wsl_distro": "Ubuntu",
+                            "payload": {}
+                        }),
+                    });
+                    let after = app.agent_sessions.owner_for_pane("pane-host").unwrap();
+                    assert_eq!(after.identity(), before.identity(), "{birth}: {source}");
+                    assert_eq!(after.status, before.status);
+                    assert_eq!(after.title, before.title);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn host_admission_preserves_private_qualified_row_with_same_raw_id() {
+        let (_, _, _, _, mut retained) = helper_native_resume_fixture();
+        retained.key = "shared-id".into();
+        retained.cli_source = CliSource::Claude;
+        retained.location = SessionLocation::Host;
+        let mut app = test_app();
+        app.agent_sessions.retain_resume_candidate(&retained);
+
+        app.handle_event(AppEvent::WtEvent {
+            method: "agent_event".into(),
+            pane_id: "pane-copilot".into(),
+            tab_id: None,
+            params: json!({
+                "event": "agent.session.started",
+                "cli_source": "copilot",
+                "agent_session_id": "shared-id",
+                "payload": {"cwd": "C:\\project"}
+            }),
+        });
+
+        let owner = app.agent_sessions.owner_for_pane("pane-copilot").unwrap();
+        assert_eq!(owner.key, "shared-id");
+        assert_eq!(owner.cli_source, CliSource::Copilot);
+        assert_eq!(owner.location, SessionLocation::Host);
+        let preserved = app
+            .agent_sessions
+            .get_identity(&retained.identity())
+            .unwrap();
+        assert_eq!(preserved.status, retained.status);
+        assert_eq!(preserved.pane_session_id, retained.pane_session_id);
+        assert_eq!(app.agent_sessions.iter_sorted().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn qualified_hook_routing_preserves_colliding_owners_and_forwarded_activity() {
+        let (_, _, _, _, template) = helper_native_resume_fixture();
+        let mut local = AgentSessionRegistry::new();
+        let master = InMemoryRegistry::new();
+        let mut rows = Vec::new();
+        for (provider, source, pane, location) in [
+            (
+                "copilot",
+                CliSource::Copilot,
+                "pane-copilot",
+                SessionLocation::Host,
+            ),
+            (
+                "claude",
+                CliSource::Claude,
+                "pane-claude",
+                SessionLocation::Host,
+            ),
+            (
+                "copilot",
+                CliSource::Copilot,
+                "pane-wsl",
+                SessionLocation::Wsl {
+                    distro: "Ubuntu".into(),
+                },
+            ),
+        ] {
+            let mut row = template.clone();
+            row.key = "shared-id".into();
+            row.cli_source = source.clone();
+            row.location = location.clone();
+            local.retain_resume_candidate(&row);
+            local.apply(SessionEvent::QualifiedResume {
+                identity: row.identity(),
+                event: QualifiedResumeEvent::Dispatched,
+            });
+            local.apply(SessionEvent::QualifiedResume {
+                identity: row.identity(),
+                event: QualifiedResumeEvent::PaneAssigned {
+                    pane_session_id: pane.into(),
+                },
+            });
+            let mut info = session_info_for_test("shared-id");
+            info.provider_id = Some(provider.into());
+            info.cli_source = Some(source);
+            info.location = location;
+            info.status = Some(AgentStatus::Idle);
+            info.pane_session_id = Some(pane.into());
+            master.upsert(info).await;
+            rows.push((row, pane));
+        }
+        assert!(local.get(&"shared-id".into()).is_none());
+        for (index, (row, pane)) in rows.iter().enumerate() {
+            for (event, expected) in [
+                ("agent.prompt.submit", AgentStatus::Working),
+                ("agent.tool.starting", AgentStatus::Working),
+                ("agent.notification", AgentStatus::Attention),
+            ] {
+                let other = rows[(index + 1) % rows.len()].0.identity();
+                let before = local.get_identity(&other).unwrap().status.clone();
+                let master_before = master.lookup_identity(&other).await.unwrap();
+                let mut params = json!({"event": event, "cli_source": row.cli_source.canonical_provider_id().unwrap(), "agent_session_id": "shared-id", "payload": {"tool_name": "read", "message": "approval"}});
+                if let Some(distro) = row.location.distro() {
+                    params["wsl_distro"] = json!(distro);
+                }
+                let mut forwarded = Vec::new();
+                route_agent_event_to_registry_with_hook_sink(&mut local, pane, &params, |event| {
+                    forwarded.push(event)
+                });
+                assert_eq!(
+                    local.get_identity(&row.identity()).unwrap().status,
+                    expected
+                );
+                assert_eq!(local.get_identity(&other).unwrap().status, before);
+                assert!(!forwarded.is_empty());
+                for event in forwarded {
+                    let wire = serde_json::to_value(SessionHookParams::from(&event)).unwrap();
+                    let parsed: SessionHookParams = serde_json::from_value(wire).unwrap();
+                    master.apply_event(parsed.into()).await;
+                }
+                assert_eq!(
+                    master
+                        .lookup_identity(&row.identity())
+                        .await
+                        .unwrap()
+                        .status,
+                    Some(expected)
+                );
+                assert_eq!(master.lookup_identity(&other).await.unwrap(), master_before);
+            }
+        }
+        let before = local.iter_sorted().len();
+        let mut forwarded = Vec::new();
+        let nested = json!({"event":"agent.prompt.submit","cli_source":"copilot","agent_session_id":"nested-worker","payload":{"cwd":"C:\\work"}});
+        route_agent_event_to_registry_with_hook_sink(
+            &mut local,
+            "pane-copilot",
+            &nested,
+            |event| forwarded.push(event),
+        );
+        assert!(forwarded.is_empty());
+        assert_eq!(local.iter_sorted().len(), before);
+        assert!(local.get(&"nested-worker".into()).is_none());
+        let mut unknown_pane = Vec::new();
+        let params = json!({"event":"agent.prompt.submit","cli_source":"copilot","agent_session_id":"shared-id","payload":{}});
+        route_agent_event_to_registry_with_hook_sink(
+            &mut local,
+            "unqualified-pane",
+            &params,
+            |event| unknown_pane.push(event),
+        );
+        assert!(unknown_pane.is_empty());
+        let legacy = SessionEvent::ToolStarting {
+            key: "shared-id".into(),
+            tool_name: "legacy".into(),
+        };
+        let before = master.snapshot().await;
+        assert!(!master.apply_event(legacy).await);
+        assert_eq!(master.snapshot().await, before);
+        for params in [
+            json!({"event":"agent.notification","cli_source":"codex","agent_session_id":"shared-id","payload":{}}),
+            json!({"event":"agent.notification","cli_source":"copilot","agent_session_id":"shared-id","wsl_distro":"Ubuntu","payload":{}}),
+        ] {
+            let mut rejected = Vec::new();
+            route_agent_event_to_registry_with_hook_sink(
+                &mut local,
+                "pane-copilot",
+                &params,
+                |event| rejected.push(event),
+            );
+            assert!(rejected.is_empty());
+        }
+        let start = json!({"event":"agent.session.started","cli_source":"copilot","agent_session_id":"shared-id","payload":{}});
+        route_agent_event_to_registry(&mut local, "pane-copilot", &start);
+        assert_eq!(
+            local.owner_for_pane("pane-copilot").unwrap().identity(),
+            rows[0].0.identity()
+        );
+    }
+}
+
+mod native_resume_transport_tests {
+    use super::*;
+    use crate::shell::wt_channel::{
+        classify_wtcli_output, native_profile_resume_result, request_outcome_unknown,
+        WtcliOneShotError,
+    };
+    use std::os::windows::process::ExitStatusExt;
+
+    fn process_result(code: u32, stdout: &str) -> anyhow::Result<serde_json::Value> {
+        classify_wtcli_output(
+            std::process::Output {
+                status: std::process::ExitStatus::from_raw(code),
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: b"COM/CallJson receipt failure".to_vec(),
+            },
+            Some("owned"),
+        )
+        .and_then(|reply| native_profile_resume_result("owned", reply))
+    }
+
+    #[tokio::test]
+    async fn native_profile_resume_post_creation_exit_keeps_helper_pending() {
+        for stdout in [
+            "",
+            "{",
+            r#"{"request_id":"foreign","success":false,"error":"Rejected"}"#,
+            r#"{"request_id":"owned","error":"Malformed receipt"}"#,
+            r#"{"request_id":"owned","success":true,"result":{}}"#,
+        ] {
+            let (mut app, mut requests, mut events, mut published, row) =
+                helper_native_resume_fixture();
+            app.activate_agent_session_routed(&row);
+            let (_, reply) = requests.recv().await.unwrap();
+            // Simulate creation before COM/CLI loses the correlated receipt.
+            let result = process_result(1, stdout);
+            assert!(request_outcome_unknown(result.as_ref().unwrap_err()));
+            reply.send(result).unwrap();
+            tokio::task::yield_now().await;
+            assert!(events.try_recv().is_err());
+            published.try_recv().unwrap();
+            assert!(published.try_recv().is_err());
+            let pending = app.agent_sessions.get_identity(&row.identity()).unwrap();
+            assert_eq!(pending.status, crate::agent_sessions::AgentStatus::Idle);
+            assert!(pending.pane_session_id.is_none());
+            assert!(pending.last_error.is_none());
+            app.activate_agent_session_routed(&row);
+            tokio::task::yield_now().await;
+            assert!(requests.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn native_profile_resume_confirmed_rejection_and_spawn_failure_allow_retry() {
+        let spawn_error = WtcliOneShotError::Spawn(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "wtcli missing",
+        ));
+        let rejection = r#"{"request_id":"owned","success":false,"error":"Blocked by policy"}"#;
+        for result in [
+            Err(anyhow::Error::new(spawn_error)),
+            process_result(0, rejection),
+            process_result(1, rejection),
+        ] {
+            assert!(!request_outcome_unknown(result.as_ref().unwrap_err()));
+            let (mut app, mut requests, mut events, _published, row) =
+                helper_native_resume_fixture();
+            app.activate_agent_session_routed(&row);
+            let (_, reply) = requests.recv().await.unwrap();
+            reply.send(result).unwrap();
+            app.handle_event(events.recv().await.unwrap());
+            let failed = app.agent_sessions.get_identity(&row.identity()).unwrap();
+            assert_eq!(
+                failed.status,
+                crate::agent_sessions::AgentStatus::Historical
+            );
+            assert!(failed.last_error.is_some());
+            app.activate_agent_session_routed(&row);
+            let (_, reply) = requests.recv().await.unwrap();
+            reply.send(Err(anyhow::anyhow!("Rejected"))).unwrap();
+            app.handle_event(events.recv().await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn native_profile_resume_exact_process_receipt_binds_helper() {
+        let (mut app, mut requests, mut events, _published, row) = helper_native_resume_fixture();
+        app.activate_agent_session_routed(&row);
+        let (_, reply) = requests.recv().await.unwrap();
+        let pane_id = "8cf9d04a-c16d-42be-9e78-982a5ecb4549";
+        reply
+            .send(process_result(
+                0,
+                &json!({
+                    "request_id": "owned", "success": true,
+                    "result": {
+                        "session_id": pane_id,
+                        "tab_id": "046ca37b-72b3-429b-a7d3-67402f41e332"
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        app.handle_event(events.recv().await.unwrap());
+        assert_eq!(
+            app.agent_sessions
+                .get_identity(&row.identity())
+                .unwrap()
+                .pane_session_id
+                .as_deref(),
+            Some(pane_id)
+        );
+    }
+}
+
+#[tokio::test]
+async fn helper_native_resume_snapshot_only_rejection_is_published_and_retryable() {
+    use crate::agent_sessions::{AgentStatus, SessionEvent};
+    use crate::session_registry::{InMemoryRegistry, SessionRegistry};
+    let (mut app, mut requests, mut events, mut published, row) = helper_native_resume_fixture();
+    let master = InMemoryRegistry::new();
+    master
+        .upsert(app.current_tab().agents_view.snapshot.as_ref().unwrap()[0].clone())
+        .await;
+    let key = "helper-resume".to_string();
+    app.activate_agent_session_routed(&row);
+    assert_eq!(
+        app.agent_sessions.get(&key).unwrap().status,
+        AgentStatus::Idle
+    );
+    assert!(app
+        .agent_sessions
+        .get(&key)
+        .unwrap()
+        .pane_session_id
+        .is_none());
+    let (request, reply) = requests.recv().await.unwrap();
+    assert_eq!(request["native_profile_resume"]["session_id"], key);
+    assert_eq!(request["native_profile_resume"]["tab_id"], "origin-tab");
+    reply
+        .send(Err(anyhow::anyhow!("No corresponding agent profile")))
+        .unwrap();
+    app.handle_event(events.recv().await.unwrap());
+    let failed = app.agent_sessions.get(&key).unwrap();
+    assert_eq!(failed.status, AgentStatus::Historical);
+    assert!(failed.pane_session_id.is_none());
+    assert!(failed
+        .last_error
+        .as_deref()
+        .unwrap()
+        .contains("No corresponding agent profile"));
+    let pending = published.try_recv().unwrap();
+    assert!(matches!(
+        &pending,
+        SessionEvent::QualifiedResume {
+            event: crate::agent_sessions::QualifiedResumeEvent::Dispatched,
+            ..
+        }
+    ));
+    assert!(master.apply_event(pending).await);
+    let failure = published.try_recv().unwrap();
+    assert!(
+        matches!(&failure, SessionEvent::QualifiedResume { identity, event: crate::agent_sessions::QualifiedResumeEvent::Failed { .. } } if identity.session_id.to_string() == key)
+    );
+    assert!(master.apply_event(failure).await);
+    let master_row = master
+        .lookup(&agent_client_protocol::schema::v1::SessionId::new(
+            key.clone(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(master_row.status, Some(AgentStatus::Historical));
+    assert!(master_row.pane_session_id.is_none());
+
+    let retry = app.agent_sessions.get(&key).unwrap().clone();
+    app.activate_agent_session_routed(&retry);
+    let (_, reply) = requests.recv().await.unwrap();
+    reply
+        .send(Ok(json!({"session_id":"created-pane"})))
+        .unwrap();
+    app.handle_event(events.recv().await.unwrap());
+    assert_eq!(
+        app.agent_sessions
+            .get(&key)
+            .unwrap()
+            .pane_session_id
+            .as_deref(),
+        Some("created-pane")
+    );
+    assert!(matches!(
+        published.try_recv().unwrap(),
+        SessionEvent::QualifiedResume {
+            event: crate::agent_sessions::QualifiedResumeEvent::Dispatched,
+            ..
+        }
+    ));
+    assert!(matches!(
+        published.try_recv().unwrap(),
+        SessionEvent::QualifiedResume {
+            event: crate::agent_sessions::QualifiedResumeEvent::PaneAssigned { .. },
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn helper_native_resume_equal_raw_ids_keep_qualified_pending_and_results() {
+    use crate::agent_sessions::{AgentStatus, CliSource, SessionLocation};
+    use crate::session_registry::{InMemoryRegistry, SessionRegistry};
+    let (mut app, mut requests, mut events, mut published, row_a) = helper_native_resume_fixture();
+    let mut row_b = row_a.clone();
+    row_b.cli_source = CliSource::Claude;
+    let mut row_wsl = row_a.clone();
+    row_wsl.location = SessionLocation::Wsl {
+        distro: "Ubuntu".into(),
+    };
+    app.agent_sessions.retain_resume_candidate(&row_wsl);
+    let master = InMemoryRegistry::new();
+    let info_a = app.current_tab().agents_view.snapshot.as_ref().unwrap()[0].clone();
+    let mut info_b = info_a.clone();
+    info_b.cli_source = Some(CliSource::Claude);
+    info_b.provider_id = Some("claude".into());
+    master.upsert(info_a).await;
+    master.upsert(info_b).await;
+    app.dispatch_resume(&row_a);
+    let (_, reply_a) = requests.recv().await.unwrap();
+    app.handle_event(agent_rebind_event_for_window(
+        "42",
+        "origin-tab",
+        1,
+        "claude",
+        &crate::agent_source::AgentSource::Host,
+    ));
+    assert_eq!(app.current_agent_id, "claude");
+    app.dispatch_resume(&row_b);
+    let (request_b, reply_b) = requests.recv().await.unwrap();
+    assert_eq!(request_b["native_profile_resume"]["session_id"], row_a.key);
+    assert_eq!(request_b["native_profile_resume"]["agent_id"], "claude");
+    app.dispatch_resume(&row_b);
+    tokio::task::yield_now().await;
+    assert!(requests.try_recv().is_err());
+    reply_b.send(Ok(json!({"session_id":"pane-b"}))).unwrap();
+    app.handle_event(events.recv().await.unwrap());
+    reply_a
+        .send(Err(anyhow::anyhow!("provider A failed")))
+        .unwrap();
+    app.handle_event(events.recv().await.unwrap());
+    while let Ok(event) = published.try_recv() {
+        assert!(master.apply_event(event).await);
+    }
+    let a = app.agent_sessions.get_identity(&row_a.identity()).unwrap();
+    let b = app.agent_sessions.get_identity(&row_b.identity()).unwrap();
+    assert_eq!(a.status, AgentStatus::Historical);
+    assert_eq!(b.pane_session_id.as_deref(), Some("pane-b"));
+    assert_eq!(
+        app.agent_sessions
+            .get_identity(&row_wsl.identity())
+            .unwrap()
+            .status,
+        AgentStatus::Historical
+    );
+    assert_eq!(
+        master
+            .lookup_identity(&row_a.identity())
+            .await
+            .unwrap()
+            .status,
+        Some(AgentStatus::Historical)
+    );
+    assert_eq!(
+        master
+            .lookup_identity(&row_b.identity())
+            .await
+            .unwrap()
+            .pane_session_id
+            .as_deref(),
+        Some("pane-b")
+    );
+}
+
+#[tokio::test]
+async fn helper_native_resume_qualified_hook_binding_preserves_colliding_rows() {
+    use crate::agent_sessions::{AgentStatus, CliSource, QualifiedResumeEvent, SessionEvent};
+    use std::path::PathBuf;
+    let (mut app, _requests, _events, mut published, a) = helper_native_resume_fixture();
+    let mut b = a.clone();
+    b.cli_source = CliSource::Claude;
+    for row in [&a, &b] {
+        app.agent_sessions.retain_resume_candidate(row);
+        app.agent_sessions.apply(SessionEvent::QualifiedResume {
+            identity: row.identity(),
+            event: QualifiedResumeEvent::Dispatched,
+        });
+    }
+    app.handle_event(AppEvent::AgentSessionEvent(SessionEvent::SessionStarted {
+        key: b.key.clone(),
+        cli_source: b.cli_source.clone(),
+        pane_session_id: "hook-b".into(),
+        cwd: b.cwd.clone(),
+        title: "Hook B".into(),
+    }));
+    assert_eq!(
+        app.agent_sessions
+            .get_identity(&a.identity())
+            .unwrap()
+            .status,
+        AgentStatus::Idle
+    );
+    assert!(app
+        .agent_sessions
+        .get_identity(&a.identity())
+        .unwrap()
+        .pane_session_id
+        .is_none());
+    assert_eq!(
+        app.agent_sessions
+            .get_identity(&b.identity())
+            .unwrap()
+            .pane_session_id
+            .as_deref(),
+        Some("hook-b")
+    );
+    assert_eq!(
+        app.agent_sessions.key_for_pane("hook-b").as_deref(),
+        Some(b.key.as_str())
+    );
+    published.try_recv().unwrap();
+    app.handle_event(AppEvent::AgentSessionEvent(SessionEvent::QualifiedResume {
+        identity: b.identity(),
+        event: QualifiedResumeEvent::Failed {
+            reason: "late".into(),
+        },
+    }));
+    app.handle_event(AppEvent::AgentSessionEvent(SessionEvent::QualifiedResume {
+        identity: b.identity(),
+        event: QualifiedResumeEvent::PaneAssigned {
+            pane_session_id: "stale-b".into(),
+        },
+    }));
+    assert!(published.try_recv().is_err());
+    app.agent_sessions
+        .apply(SessionEvent::WorkingDirectoryChanged {
+            key: b.key.clone(),
+            pane_session_id: "hook-b".into(),
+            cwd: PathBuf::from("C:\\updated-b"),
+        });
+    assert_eq!(
+        app.agent_sessions.get_identity(&b.identity()).unwrap().cwd,
+        PathBuf::from("C:\\updated-b")
+    );
+    assert_ne!(
+        app.agent_sessions.get_identity(&a.identity()).unwrap().cwd,
+        PathBuf::from("C:\\updated-b")
+    );
+}
+
+#[tokio::test]
+async fn helper_native_resume_snapshot_only_pending_double_enter_uses_one_request() {
+    let (mut app, mut requests, mut events, _published, row) = helper_native_resume_fixture();
+    app.activate_agent_session_routed(&row);
+    let (_, reply) = requests.recv().await.unwrap();
+    // Even a stale pre-dispatch view snapshot must not submit again.
+    app.activate_agent_session_routed(&row);
+    tokio::task::yield_now().await;
+    assert!(requests.try_recv().is_err());
+    reply.send(Err(anyhow::anyhow!("Rejected"))).unwrap();
+    app.handle_event(events.recv().await.unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn helper_native_resume_snapshot_only_timeout_stays_pending_until_hook() {
+    use crate::agent_sessions::{AgentStatus, SessionEvent};
+    let (mut app, mut requests, mut events, mut published, row) = helper_native_resume_fixture();
+    let key = "helper-resume".to_string();
+    app.activate_agent_session_routed(&row);
+    let (_, reply) = requests.recv().await.unwrap();
+    tokio::time::advance(std::time::Duration::from_secs(30)).await;
+    tokio::task::yield_now().await;
+    assert!(events.try_recv().is_err());
+    let pending = app.agent_sessions.get(&key).unwrap();
+    assert_eq!(pending.status, AgentStatus::Idle);
+    assert!(pending.pane_session_id.is_none());
+    assert!(pending.last_error.is_none());
+    assert!(matches!(
+        published.try_recv().unwrap(),
+        SessionEvent::QualifiedResume {
+            event: crate::agent_sessions::QualifiedResumeEvent::Dispatched,
+            ..
+        }
+    ));
+    assert!(published.try_recv().is_err());
+    assert!(reply.send(Ok(json!({"session_id":"late-pane"}))).is_err());
+    app.activate_agent_session_routed(&row);
+    tokio::task::yield_now().await;
+    assert!(requests.try_recv().is_err());
+    app.handle_event(AppEvent::AgentSessionEvent(SessionEvent::SessionStarted {
+        key: row.key.clone(),
+        cli_source: row.cli_source.clone(),
+        pane_session_id: "late-hook-pane".into(),
+        cwd: row.cwd.clone(),
+        title: "Late hook".into(),
+    }));
+    assert_eq!(
+        app.agent_sessions
+            .get_identity(&row.identity())
+            .unwrap()
+            .pane_session_id
+            .as_deref(),
+        Some("late-hook-pane")
+    );
+}
+
+#[tokio::test]
+async fn helper_native_resume_in_use_snapshot_receipt_and_duplicate_enter() {
+    use crate::agent_sessions::{AgentStatus, CliSource, SessionEvent, SessionLocation};
+    use crate::session_registry::{InMemoryRegistry, SessionRegistry};
+    for hint in [None, Some("stale-pane")] {
+        let (mut app, mut requests, mut events, mut published, row) =
+            helper_native_resume_fixture_with_status(AgentStatus::InUse, hint);
+        assert_eq!(row.status, AgentStatus::InUse);
+        let mut foreign_provider = row.clone();
+        foreign_provider.cli_source = CliSource::Claude;
+        let mut foreign_location = row.clone();
+        foreign_location.location = SessionLocation::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        for foreign in [&foreign_provider, &foreign_location] {
+            app.agent_sessions.retain_resume_candidate(foreign);
+        }
+        let master = InMemoryRegistry::new();
+        master
+            .upsert(app.current_tab().agents_view.snapshot.as_ref().unwrap()[0].clone())
+            .await;
+        app.activate_agent_session_routed(&row);
+        let (_, reply) = requests.recv().await.unwrap();
+        let pending = app.agent_sessions.get_identity(&row.identity()).unwrap();
+        assert_eq!(pending.status, AgentStatus::Idle);
+        assert!(pending.pane_session_id.is_none());
+        let dispatched = published.try_recv().unwrap();
+        assert!(master.apply_event(dispatched).await);
+        let pending = master.lookup_identity(&row.identity()).await.unwrap();
+        assert_eq!(pending.status, Some(AgentStatus::Idle));
+        assert!(pending.pane_session_id.is_none());
+        app.activate_agent_session_routed(&row);
+        tokio::task::yield_now().await;
+        assert!(requests.try_recv().is_err());
+        reply
+            .send(Ok(json!({"session_id":"exact-receipt-pane"})))
+            .unwrap();
+        app.handle_event(events.recv().await.unwrap());
+        let receipt = published.try_recv().unwrap();
+        assert!(
+            matches!(&receipt, SessionEvent::QualifiedResume { identity, event: crate::agent_sessions::QualifiedResumeEvent::PaneAssigned { pane_session_id } } if identity == &row.identity() && pane_session_id == "exact-receipt-pane")
+        );
+        assert!(master.apply_event(receipt).await);
+        assert_eq!(
+            app.agent_sessions
+                .get_identity(&row.identity())
+                .unwrap()
+                .pane_session_id
+                .as_deref(),
+            Some("exact-receipt-pane")
+        );
+        assert_eq!(
+            master
+                .lookup_identity(&row.identity())
+                .await
+                .unwrap()
+                .pane_session_id
+                .as_deref(),
+            Some("exact-receipt-pane")
+        );
+        for foreign in [&foreign_provider, &foreign_location] {
+            let unchanged = app
+                .agent_sessions
+                .get_identity(&foreign.identity())
+                .unwrap();
+            assert_eq!(unchanged.status, AgentStatus::InUse);
+            assert_eq!(unchanged.pane_session_id.as_deref(), hint);
+        }
+    }
+}
+
+#[tokio::test]
+async fn helper_native_resume_invalid_or_missing_receipt_stays_pending_until_hook() {
+    use crate::agent_sessions::{AgentStatus, SessionEvent};
+    use crate::shell::wt_channel::{request_outcome_unknown, InvalidNativeResumeReceipt};
+    let malformed: anyhow::Error = serde_json::from_str::<serde_json::Value>("{")
+        .unwrap_err()
+        .into();
+    let invalid: anyhow::Error = InvalidNativeResumeReceipt("Missing matching tab receipt").into();
+    assert!(request_outcome_unknown(&malformed));
+    assert!(request_outcome_unknown(&invalid));
+    for result in [Err(malformed), Err(invalid), Ok(json!({}))] {
+        let (mut app, mut requests, mut events, mut published, row) =
+            helper_native_resume_fixture();
+        app.activate_agent_session_routed(&row);
+        let (_, reply) = requests.recv().await.unwrap();
+        published.try_recv().unwrap();
+        reply.send(result).unwrap();
+        tokio::task::yield_now().await;
+        assert!(events.try_recv().is_err());
+        assert!(published.try_recv().is_err());
+        let pending = app.agent_sessions.get_identity(&row.identity()).unwrap();
+        assert_eq!(pending.status, AgentStatus::Idle);
+        assert!(pending.pane_session_id.is_none());
+        assert!(pending.last_error.is_none());
+        app.activate_agent_session_routed(&row);
+        tokio::task::yield_now().await;
+        assert!(requests.try_recv().is_err());
+        app.handle_event(AppEvent::AgentSessionEvent(SessionEvent::SessionStarted {
+            key: row.key.clone(),
+            cli_source: row.cli_source.clone(),
+            pane_session_id: "late-hook".into(),
+            cwd: row.cwd.clone(),
+            title: "Late hook".into(),
+        }));
+        assert_eq!(
+            app.agent_sessions
+                .get_identity(&row.identity())
+                .unwrap()
+                .pane_session_id
+                .as_deref(),
+            Some("late-hook")
+        );
+    }
+}
+
+#[tokio::test]
+async fn helper_native_resume_snapshot_only_late_failure_cannot_demote_or_publish_after_binding() {
+    use crate::agent_sessions::{AgentStatus, SessionEvent};
+    let (mut app, mut requests, mut events, mut published, row) = helper_native_resume_fixture();
+    let key = "helper-resume".to_string();
+    app.activate_agent_session_routed(&row);
+    let (_, reply) = requests.recv().await.unwrap();
+    app.handle_event(AppEvent::AgentSessionEvent(
+        SessionEvent::ResumePaneAssigned {
+            key: key.clone(),
+            pane_session_id: "successful-pane".into(),
+        },
+    ));
+    assert!(matches!(
+        published.try_recv().unwrap(),
+        SessionEvent::QualifiedResume {
+            event: crate::agent_sessions::QualifiedResumeEvent::Dispatched,
+            ..
+        }
+    ));
+    assert!(matches!(
+        published.try_recv().unwrap(),
+        SessionEvent::ResumePaneAssigned { .. }
+    ));
+    reply
+        .send(Err(anyhow::anyhow!("Late missing-profile/timeout failure")))
+        .unwrap();
+    app.handle_event(events.recv().await.unwrap());
+    let bound = app.agent_sessions.get(&key).unwrap();
+    assert_eq!(bound.status, AgentStatus::Idle);
+    assert_eq!(bound.pane_session_id.as_deref(), Some("successful-pane"));
+    assert!(bound.last_error.is_none());
+    assert!(published.try_recv().is_err());
+}
+
+#[test]
+fn custom_native_history_resume_does_not_select_an_acp_or_hardcoded_cli_command() {
+    use crate::agent_sessions::{CliSource, SessionEvent};
+    let mut app = test_app();
+    app.window_id = Some("42".into());
+    app.agent_sessions.apply(SessionEvent::SessionStarted {
+        key: "custom-session".into(),
+        cli_source: CliSource::parse(Some("custom:example")),
+        pane_session_id: "old-pane".into(),
+        cwd: std::env::temp_dir(),
+        title: "Native custom".into(),
+    });
+    app.agent_sessions.apply(SessionEvent::SessionStopped {
+        key: "custom-session".into(),
+        reason: "exit".into(),
+    });
+    let row = app
+        .agent_sessions
+        .get(&"custom-session".into())
+        .unwrap()
+        .clone();
+    app.activate_agent_session_routed(&row);
+    let command = app.last_dispatched_command_for_test().unwrap();
+    assert_eq!(command.kind, DispatchedCommandKind::NewTabResume);
+    let request: serde_json::Value = serde_json::from_str(&command.argv[1]).unwrap();
+    assert_eq!(
+        request["native_profile_resume"]["agent_id"],
+        "custom:example"
+    );
+    assert_eq!(
+        request["native_profile_resume"]["session_id"],
+        "custom-session"
+    );
+    assert!(request.get("commandline").is_none());
+}
+
 #[test]
 fn enter_on_history_row_dispatches_new_tab_with_resume() {
     use crate::agent_sessions::{CliSource, SessionEvent};
@@ -7731,6 +10373,7 @@ fn enter_on_history_row_dispatches_new_tab_with_resume() {
     let real_cwd = std::env::temp_dir();
     let real_cwd_str = real_cwd.to_string_lossy().to_string();
     let mut app = test_app();
+    app.window_id = Some("42".into());
     app.agent_sessions.apply(SessionEvent::SessionStarted {
         key: "abc-123".into(),
         cli_source: CliSource::Claude,
@@ -7751,58 +10394,151 @@ fn enter_on_history_row_dispatches_new_tab_with_resume() {
         .last_dispatched_command_for_test()
         .expect("a command was dispatched");
     assert_eq!(cmd.kind, DispatchedCommandKind::NewTabResume);
-    let argv = cmd.argv.join(" ");
-    // The dispatch must use `wtcli new-tab` (not `split-pane`) so the
-    // resumed CLI lands in its own WT tab instead of carving up the
-    // originating tab.
-    assert!(argv.contains("new-tab"), "argv: {}", argv);
+    assert_eq!(cmd.argv[0], "create_tab");
+    let request: serde_json::Value = serde_json::from_str(&cmd.argv[1]).unwrap();
+    assert_eq!(request["window_id"], 42);
+    assert_eq!(request["native_profile_resume"]["agent_id"], "claude");
+    assert_eq!(request["native_profile_resume"]["session_id"], "abc-123");
+    assert_eq!(request["title"], "Fix the build");
+    assert_eq!(request["cwd"], real_cwd_str);
     assert!(
-        !argv.contains("split-pane"),
-        "argv must NOT use split-pane: {}",
-        argv
+        request.get("commandline").is_none(),
+        "Terminal must read effective profile options"
     );
-    assert!(
-        cmd.argv
-            .windows(2)
-            .any(|args| args == ["--title", "Fix the build"]),
-        "resume tab must use the session title: {:?}",
-        cmd.argv
-    );
-    // The CLI invocation is still wrapped in `cmd /c` so .cmd shims
-    // resolve via PATHEXT, but the legacy `cd /d` prefix is gone —
-    // cwd is threaded through wtcli's `-d` flag now. Issue #135:
-    // a muted "Resuming … session …" banner is prepended so the
-    // user sees immediate feedback while the CLI cold-starts; the
-    // CLI's alt-screen TUI overwrites it on success. (Previously
-    // SGR 1;36;5 — bold + cyan + slow-blink — was used, but the
-    // blink + bold were too noisy. Now SGR 2;37 = dim + white, a
-    // low-contrast tone similar to the cwd line in a typical
-    // Copilot-CLI shell prompt.)
-    assert!(
-        argv.contains("cmd /c echo \x1b[2;37mResuming claude session abc-123...\x1b[0m"),
-        "expected dim-white Resuming banner echo; argv: {:?}",
-        argv
-    );
-    assert!(
-        argv.contains("&& claude --resume abc-123"),
-        "expected resume command chained after banner; argv: {}",
-        argv
-    );
-    assert!(
-        !argv.contains("cd /d"),
-        "argv must NOT contain cd /d (cwd is now passed via -d): {}",
-        argv
-    );
-    // Resume is keyed off the session's project cwd — the new tab's
-    // primary pane must start in that directory so the CLI's session
-    // store lookup (`~/.claude/projects/<encoded-cwd>/...`) succeeds.
-    let expected = format!("-d {}", real_cwd_str);
-    assert!(
-        argv.contains(&expected),
-        "expected `{}` in argv: {}",
-        expected,
-        argv
-    );
+}
+
+#[tokio::test]
+async fn resume_dispatch_has_one_master_route_after_startup_failure_and_on_retry() {
+    use crate::agent_sessions::{
+        AgentStatus, CliSource, QualifiedResumeEvent, SessionEvent, SessionOrigin,
+    };
+    use crate::protocol::acp::client::MasterExtRequest;
+    use crate::session_registry::{InMemoryRegistry, SessionInfo, SessionRegistry};
+
+    for origin in [SessionOrigin::Unknown, SessionOrigin::AgentPane] {
+        for failure_first in [false, true] {
+            let _capture = crate::wt_protocol_events::capture_test_published_events();
+            let (mut app, mut master_rx) = test_app_with_master_rx();
+            let (hook_tx, mut hook_rx) = tokio::sync::mpsc::unbounded_channel();
+            app.set_session_hook_tx(hook_tx);
+            app.window_id = Some("42".into());
+            app.agent_sessions.apply(SessionEvent::SessionStarted {
+                key: "resume-once".into(),
+                cli_source: CliSource::Copilot,
+                pane_session_id: "old-pane".into(),
+                cwd: std::path::PathBuf::new(),
+                title: "Resume once".into(),
+            });
+            app.agent_sessions.apply(SessionEvent::SessionStopped {
+                key: "resume-once".into(),
+                reason: "exit".into(),
+            });
+            app.agent_sessions.set_origin("resume-once", origin.clone());
+            app.agent_sessions
+                .set_location("resume-once", SessionLocation::Host);
+            let row = app
+                .agent_sessions
+                .get(&"resume-once".into())
+                .unwrap()
+                .clone();
+            let registry = InMemoryRegistry::new();
+            let sid = agent_client_protocol::schema::v1::SessionId::new("resume-once");
+            let mut history = SessionInfo::new(sid.clone(), std::path::PathBuf::new());
+            history.status = Some(AgentStatus::Historical);
+            history.cli_source = Some(CliSource::Copilot);
+            history.provider_id = Some("copilot".into());
+            history.location = SessionLocation::Host;
+            registry.upsert(history).await;
+
+            app.activate_agent_session_routed(&row);
+            let dispatch = hook_rx.try_recv().expect("resume must reach master");
+            let wire = crate::session_registry::build_session_hook_request(&dispatch);
+            let dispatch =
+                crate::session_registry::parse_session_hook_params(&wire.params).unwrap();
+            if origin == SessionOrigin::AgentPane {
+                assert!(
+                    matches!(&dispatch, SessionEvent::ResumeDispatched { key } if key == &row.key)
+                );
+            } else {
+                assert!(matches!(
+                    &dispatch,
+                    SessionEvent::QualifiedResume { identity, event: QualifiedResumeEvent::Dispatched }
+                        if identity == &row.identity()
+                ));
+            }
+            assert!(registry.apply_event(dispatch).await);
+            let assignment = SessionEvent::ResumePaneAssigned {
+                key: "resume-once".into(),
+                pane_session_id: "failed-pane".into(),
+            };
+            if !failure_first {
+                assert!(registry.apply_event(assignment.clone()).await);
+            }
+            registry
+                .record_pane_connection_failure("failed-pane", "launch failed", Some(false))
+                .await;
+            if failure_first {
+                assert!(registry.apply_event(assignment.clone()).await);
+            }
+            // Drain the other real producer channel only AFTER recovery: the old
+            // duplicate RPC used to revive Historical without a viable binding.
+            while let Ok(request) = master_rx.try_recv() {
+                match request {
+                    MasterExtRequest::SessionResumeDispatched { sid, .. } => {
+                        registry.mark_resume_dispatched(&sid).await;
+                    }
+                    other => panic!("unexpected resume request: {other:?}"),
+                }
+            }
+            let failed = registry.lookup(&sid).await.unwrap();
+            assert_eq!(failed.status, Some(AgentStatus::Historical));
+            assert!(failed.pane_session_id.is_none());
+            assert!(hook_rx.try_recv().is_err());
+            assert!(!registry.apply_event(assignment.clone()).await);
+            assert_eq!(registry.lookup(&sid).await.unwrap(), failed);
+
+            app.agent_sessions.apply(SessionEvent::ResumeFailed {
+                key: "resume-once".into(),
+                reason: "launch failed".into(),
+            });
+            let retry = app
+                .agent_sessions
+                .get(&"resume-once".into())
+                .unwrap()
+                .clone();
+            app.activate_agent_session_routed(&retry);
+            let retry_dispatch = hook_rx.try_recv().unwrap();
+            let retry_wire = crate::session_registry::build_session_hook_request(&retry_dispatch);
+            let retry_dispatch =
+                crate::session_registry::parse_session_hook_params(&retry_wire.params).unwrap();
+            if origin == SessionOrigin::AgentPane {
+                assert!(
+                    matches!(&retry_dispatch, SessionEvent::ResumeDispatched { key } if key == &row.key)
+                );
+            } else {
+                assert!(matches!(
+                    &retry_dispatch,
+                    SessionEvent::QualifiedResume { identity, event: QualifiedResumeEvent::Dispatched }
+                        if identity == &row.identity()
+                ));
+            }
+            assert!(registry.apply_event(retry_dispatch).await);
+            assert!(master_rx.try_recv().is_err());
+            assert!(!registry.apply_event(assignment).await);
+            assert!(
+                registry
+                    .apply_event(SessionEvent::ResumePaneAssigned {
+                        key: "resume-once".into(),
+                        pane_session_id: "retry-pane".into(),
+                    })
+                    .await
+            );
+            let retried = registry.lookup(&sid).await.unwrap();
+            assert_eq!(retried.status, Some(AgentStatus::Idle));
+            assert_eq!(retried.pane_session_id.as_deref(), Some("retry-pane"));
+            assert!(registry.lookup_active_by_pane("retry-pane").await.is_some());
+        }
+    }
 }
 
 /// When the stored cwd no longer exists on disk (e.g. user deleted
@@ -7829,6 +10565,7 @@ fn enter_on_history_row_with_missing_cwd_omits_d_flag() {
     };
     assert!(!missing.exists());
     let mut app = test_app();
+    app.window_id = Some("42".into());
     app.agent_sessions.apply(SessionEvent::SessionStarted {
         key: "abc-stale".into(),
         cli_source: CliSource::Claude,
@@ -7848,19 +10585,9 @@ fn enter_on_history_row_with_missing_cwd_omits_d_flag() {
         .last_dispatched_command_for_test()
         .expect("a command was dispatched");
     assert_eq!(cmd.kind, DispatchedCommandKind::NewTabResume);
-    let argv = cmd.argv.join(" ");
-    assert!(argv.contains("new-tab"), "argv: {}", argv);
-    // The stale cwd must NOT have leaked through as `-d`.
-    assert!(
-        !argv.contains("-d "),
-        "argv must omit -d when cwd is missing: {}",
-        argv
-    );
-    assert!(
-        !argv.contains(&missing.to_string_lossy().to_string()),
-        "argv must not embed the stale cwd: {}",
-        argv
-    );
+    assert_eq!(cmd.argv[0], "create_tab");
+    let request: serde_json::Value = serde_json::from_str(&cmd.argv[1]).unwrap();
+    assert_eq!(request["cwd"], "");
 }
 
 #[test]
@@ -7871,6 +10598,7 @@ fn modified_enter_on_live_row_dispatches_nothing() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::path::PathBuf;
     let mut app = test_app();
+    app.window_id = Some("42".into());
     app.agent_sessions.apply(SessionEvent::SessionStarted {
         key: "a".into(),
         cli_source: CliSource::Claude,
@@ -7912,20 +10640,63 @@ fn modified_enter_on_live_row_dispatches_nothing() {
 // effect (or NotResumable hint). One or two representative cases
 // per variant is enough; session_mgmt holds the truth table.
 
-/// Class A (AgentPane origin) dead row + plain Enter:
-/// the state machine routes to ResumeInAgentPane (ACP load).
 #[test]
-fn enter_on_class_a_dead_row_dispatches_resume_in_agent_pane() {
-    use crate::agent_sessions::{CliSource, OriginFilter, SessionEvent, SessionOrigin};
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+fn external_in_use_row_dispatches_cli_resume_instead_of_focus() {
+    use crate::agent_sessions::{AgentStatus, CliSource, SessionEvent};
+
+    let mut app = test_app();
+    app.window_id = Some("42".into());
+    app.agent_sessions.apply(SessionEvent::SessionStarted {
+        key: "external-in-use".into(),
+        cli_source: CliSource::Copilot,
+        pane_session_id: "untrusted-pane".into(),
+        cwd: std::env::current_dir().unwrap(),
+        title: "External session".into(),
+    });
+    let mut row = app
+        .agent_sessions
+        .get(&"external-in-use".to_string())
+        .unwrap()
+        .clone();
+    row.status = AgentStatus::InUse;
+
+    app.activate_agent_session_routed(&row);
+
+    let command = app.last_dispatched_command_for_test().unwrap();
+    assert_eq!(command.kind, DispatchedCommandKind::NewTabResume);
+    let request: serde_json::Value = serde_json::from_str(&command.argv[1]).unwrap();
+    assert_eq!(request["native_profile_resume"]["agent_id"], "copilot");
+    assert_eq!(
+        request["native_profile_resume"]["session_id"],
+        "external-in-use"
+    );
+    assert!(request.get("commandline").is_none());
+    assert!(!command
+        .argv
+        .iter()
+        .any(|arg| arg.contains("untrusted-pane")));
+}
+
+/// A Class A row selected from a cross-provider history surface routes to
+/// ResumeInAgentPane using the selected row's provider and location.
+#[test]
+fn cross_provider_class_a_row_dispatches_resume_in_agent_pane() {
+    use crate::agent_sessions::{
+        CliSource, OriginFilter, SessionEvent, SessionLocation, SessionOrigin,
+    };
     use std::path::PathBuf;
     let mut app = test_app();
+    let _capture = crate::wt_protocol_events::capture_test_published_events();
+    app.window_id = Some("42".into());
+    app.current_agent_id = "copilot".into();
+    app.current_agent_source = crate::agent_source::AgentSource::Host;
+    app.acp_model = Some("caller-model-must-not-leak".into());
     // This test exercises the Class A (AgentPane) Enter routing,
     // which the MVP sessions filter hides. Opt out so the row is
     // visible to the cursor; the dispatch logic under test is
     // unchanged by the filter.
     app.sessions_origin_filter = OriginFilter::All;
-    app.agent_supports_load_session = true;
+    app.agent_supports_load_session = false;
     app.agent_sessions.apply(SessionEvent::SessionStarted {
         key: "abc-class-a".into(),
         cli_source: CliSource::Claude,
@@ -7939,10 +10710,15 @@ fn enter_on_class_a_dead_row_dispatches_resume_in_agent_pane() {
     });
     app.agent_sessions
         .set_origin("abc-class-a", SessionOrigin::AgentPane);
+    app.agent_sessions
+        .set_location("abc-class-a", SessionLocation::Host);
 
-    app.current_tab_mut().current_view = View::Agents;
-    app.current_tab_mut().agents_list_state.select(Some(0));
-    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let row = app
+        .agent_sessions
+        .get(&"abc-class-a".to_string())
+        .expect("row exists")
+        .clone();
+    app.activate_agent_session_routed(&row);
 
     let cmd = app
         .last_dispatched_command_for_test()
@@ -7950,17 +10726,105 @@ fn enter_on_class_a_dead_row_dispatches_resume_in_agent_pane() {
     assert_eq!(cmd.kind, DispatchedCommandKind::ResumeInAgentPane);
     let argv = cmd.argv.join(" ");
     assert!(argv.contains("resume_in_new_agent_tab"), "argv: {}", argv);
+    assert!(argv.contains("--window-id 42"), "argv: {}", argv);
     assert!(argv.contains("--session-id abc-class-a"), "argv: {}", argv);
+    let event = crate::wt_protocol_events::take_test_published_events()
+        .into_iter()
+        .filter_map(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .find(|event| event["method"] == "resume_in_new_agent_tab")
+        .expect("resume event should be published");
+    assert_eq!(event["params"]["agent_id"], "claude");
+    assert_eq!(event["params"]["agent_source"], "host");
+    assert!(event["params"].get("wsl_distro").is_none());
+    assert!(event["params"].get("agent_model").is_none());
+}
+
+#[test]
+fn same_target_without_load_session_capability_is_rejected() {
+    use crate::agent_sessions::{
+        CliSource, OriginFilter, SessionEvent, SessionLocation, SessionOrigin,
+    };
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::path::PathBuf;
+
+    let mut app = test_app();
+    let _capture = crate::wt_protocol_events::capture_test_published_events();
+    app.window_id = Some("42".into());
+    app.current_agent_id = "claude".into();
+    app.current_agent_source = crate::agent_source::AgentSource::Host;
+    app.agent_supports_load_session = false;
+    app.sessions_origin_filter = OriginFilter::All;
+    app.agent_sessions.apply(SessionEvent::SessionStarted {
+        key: "same-target-unsupported".into(),
+        cli_source: CliSource::Claude,
+        pane_session_id: "p".into(),
+        cwd: PathBuf::from("/work/project"),
+        title: "t".into(),
+    });
+    app.agent_sessions.apply(SessionEvent::SessionStopped {
+        key: "same-target-unsupported".into(),
+        reason: "user_exit".into(),
+    });
+    app.agent_sessions
+        .set_origin("same-target-unsupported", SessionOrigin::AgentPane);
+    app.agent_sessions
+        .set_location("same-target-unsupported", SessionLocation::Host);
+    app.current_tab_mut().current_view = View::Agents;
+    app.current_tab_mut().agents_list_state.select(Some(0));
+
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+    let command = app
+        .last_dispatched_command_for_test()
+        .expect("not-resumable result should be recorded");
+    assert_eq!(command.kind, DispatchedCommandKind::NotResumable);
+    assert!(
+        crate::wt_protocol_events::take_test_published_events()
+            .into_iter()
+            .all(|raw| !raw.contains("resume_in_new_agent_tab")),
+        "unsupported same-target restore must not publish a resume event"
+    );
+}
+
+#[test]
+fn dead_row_without_owner_window_does_not_dispatch_resume() {
+    use crate::agent_sessions::{CliSource, SessionEvent};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::path::PathBuf;
+    let mut app = test_app();
+    app.agent_sessions.apply(SessionEvent::SessionStarted {
+        key: "missing-window".into(),
+        cli_source: CliSource::Claude,
+        pane_session_id: "p".into(),
+        cwd: PathBuf::from("/work/project"),
+        title: "t".into(),
+    });
+    app.agent_sessions.apply(SessionEvent::SessionStopped {
+        key: "missing-window".into(),
+        reason: "user_exit".into(),
+    });
+    app.current_tab_mut().current_view = View::Agents;
+    app.current_tab_mut().agents_list_state.select(Some(0));
+
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert!(
+        app.last_dispatched_command_for_test().is_none(),
+        "resume must fail closed without an owning window"
+    );
 }
 
 /// Class A (AgentPane origin) dead row + modified Enter: no dispatch.
 /// The row's only resume style is reachable through a bare Enter.
 #[test]
 fn modified_enter_on_class_a_dead_row_dispatches_nothing() {
-    use crate::agent_sessions::{CliSource, OriginFilter, SessionEvent, SessionOrigin};
+    use crate::agent_sessions::{
+        CliSource, OriginFilter, SessionEvent, SessionLocation, SessionOrigin,
+    };
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::path::PathBuf;
     let mut app = test_app();
+    app.window_id = Some("42".into());
     // See enter_on_class_a_dead_row_dispatches_resume_in_agent_pane
     // for the OriginFilter::All rationale — the MVP filter hides
     // Class A rows from the cursor model; this test exercises the
@@ -7980,6 +10844,8 @@ fn modified_enter_on_class_a_dead_row_dispatches_nothing() {
     });
     app.agent_sessions
         .set_origin("abc-class-a-shift", SessionOrigin::AgentPane);
+    app.agent_sessions
+        .set_location("abc-class-a-shift", SessionLocation::Host);
 
     app.current_tab_mut().current_view = View::Agents;
     app.current_tab_mut().agents_list_state.select(Some(0));
@@ -8007,6 +10873,7 @@ fn modified_enter_on_class_b_dead_row_dispatches_nothing() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::path::PathBuf;
     let mut app = test_app();
+    app.window_id = Some("42".into());
     // loadSession IS advertised: a modifier must not divert a Class B
     // row into an agent pane, nor resume it in a shell pane.
     app.agent_supports_load_session = true;
@@ -8221,6 +11088,7 @@ fn autofix_still_triggers_for_non_agent_pane() {
     };
     app.maybe_trigger_autofix(&notification);
 
+    complete_autofix_capture(&mut app, "test-tab");
     assert_eq!(
         app.tab_mut("test-tab").autofix.pane_id.as_deref(),
         Some(pane),
@@ -8357,7 +11225,10 @@ fn post_login_auth_recovery_shows_reconnecting_then_signin_fallback() {
         method: "agent_master_restarted".into(),
         pane_id: String::new(),
         tab_id: None,
-        params: json!({ "operation_id": "unrelated-restart" }),
+        params: json!({
+            "operation_id": "retirement-operation",
+            "request_id": "unrelated-restart",
+        }),
     });
     assert!(
         !app.pending_acp_start,
@@ -8367,7 +11238,10 @@ fn post_login_auth_recovery_shows_reconnecting_then_signin_fallback() {
         method: "agent_master_restarted".into(),
         pane_id: String::new(),
         tab_id: None,
-        params: json!({ "operation_id": restart_request_id }),
+        params: json!({
+            "operation_id": "retirement-operation",
+            "request_id": restart_request_id,
+        }),
     });
     assert!(!app.pending_acp_start);
     assert!(app.reconnect_after_transport_retired);
@@ -8438,6 +11312,33 @@ fn start_timed_auth_recovery() -> (App, String) {
 }
 
 #[test]
+fn auth_recovery_ignores_restart_without_matching_request() {
+    let (mut app, request_id) = start_timed_auth_recovery();
+    let generation = app.auth_recovery_generation;
+    for params in [
+        json!({ "operation_id": request_id }),
+        json!({ "operation_id": request_id, "request_id": "unrelated-request" }),
+        json!({ "operation_id": "retirement-operation", "request_id": "" }),
+        json!({ "operation_id": "", "request_id": request_id }),
+    ] {
+        app.handle_event(AppEvent::WtEvent {
+            method: "agent_master_restarted".into(),
+            pane_id: String::new(),
+            tab_id: None,
+            params,
+        });
+
+        assert!(!app.pending_acp_start);
+        assert!(!app.reconnect_after_transport_retired);
+        assert_eq!(app.auth_recovery_generation, generation);
+        assert!(matches!(
+            &app.auth_recovery_state,
+            AuthRecoveryState::WaitingForMaster { request_id: expected } if expected == &request_id
+        ));
+    }
+}
+
+#[test]
 fn auth_recovery_accepts_master_readiness_after_connection_timeout_window() {
     let (mut app, request_id) = start_timed_auth_recovery();
     let readiness_generation = app.auth_recovery_generation;
@@ -8451,7 +11352,10 @@ fn auth_recovery_accepts_master_readiness_after_connection_timeout_window() {
         method: "agent_master_restarted".into(),
         pane_id: String::new(),
         tab_id: None,
-        params: json!({ "operation_id": request_id }),
+        params: json!({
+            "operation_id": "retirement-operation",
+            "request_id": request_id,
+        }),
     });
 
     assert!(!app.pending_acp_start);
@@ -8494,7 +11398,10 @@ fn auth_recovery_connection_timeout_starts_when_master_is_ready() {
         method: "agent_master_restarted".into(),
         pane_id: String::new(),
         tab_id: None,
-        params: json!({ "operation_id": request_id }),
+        params: json!({
+            "operation_id": "retirement-operation",
+            "request_id": request_id,
+        }),
     });
     let connection_generation = app.auth_recovery_generation;
     assert_eq!(
@@ -9137,6 +12044,7 @@ fn ghost_agent_binding_does_not_suppress_shell_failure() {
         }),
     });
 
+    complete_autofix_capture(&mut app, "test-tab");
     assert_eq!(
         app.tab_mut("test-tab").autofix.pane_id.as_deref(),
         Some(pane),
@@ -9164,6 +12072,7 @@ fn vt_sequence_failure_in_normal_pane_still_triggers_autofix() {
         }),
     });
 
+    complete_autofix_capture(&mut app, "test-tab");
     assert_eq!(
         app.tab_mut("test-tab").autofix.pane_id.as_deref(),
         Some(pane),
@@ -9201,6 +12110,7 @@ fn hookless_shell_errors_submit_one_correctly_routed_autofix_prompt() {
     );
 
     app.handle_event(vt_event(pane, "test-tab", "osc:133;D;1"));
+    complete_autofix_capture(&mut app, "test-tab");
     let prompt = prompts
         .try_recv()
         .expect("shell error must reach the ACP prompt queue");
@@ -9214,7 +12124,7 @@ fn hookless_shell_errors_submit_one_correctly_routed_autofix_prompt() {
     app.handle_event(vt_event(pane, "test-tab", "osc:133;D;1"));
     assert!(
         prompts.try_recv().is_err(),
-        "echo/repeated failure must not double-submit"
+        "echo/repeated failure must not overlap the active turn"
     );
     assert_eq!(
         app.tab_mut("test-tab").autofix.pane_id.as_deref(),
@@ -9232,9 +12142,12 @@ fn hookless_manual_fix_still_submits_when_auto_suggest_is_disabled() {
     app.state = ConnectionState::Connected;
     app.autofix_enabled = false;
     app.show_welcome_hint = false;
+    app.source_session_id = Some("hookless-shell".into());
     bind_test_session(&mut app, "chat-without-hooks");
 
     app.cmd_fix(false, "explain the last failure".into());
+    let tab_id = app.active_tab_key().to_owned();
+    complete_autofix_capture(&mut app, &tab_id);
 
     let prompt = prompts
         .try_recv()
@@ -9269,6 +12182,7 @@ fn hookless_session_snapshot_renders_and_dispatches_resume() {
         request_id,
         sessions: vec![row],
     });
+    app.window_id = Some("42".into());
     assert!(
         app.agent_sessions.iter_sorted().is_empty(),
         "history must not need a local hook row"
@@ -9299,10 +12213,12 @@ fn hookless_session_snapshot_renders_and_dispatches_resume() {
         .last_dispatched_command_for_test()
         .expect("resume dispatched");
     assert_eq!(command.kind, DispatchedCommandKind::NewTabResume);
-    assert!(command
-        .argv
-        .join(" ")
-        .contains("claude --resume history-without-hooks"));
+    let request: serde_json::Value = serde_json::from_str(&command.argv[1]).unwrap();
+    assert_eq!(request["native_profile_resume"]["agent_id"], "claude");
+    assert_eq!(
+        request["native_profile_resume"]["session_id"],
+        "history-without-hooks"
+    );
 }
 
 #[tokio::test]
@@ -9391,18 +12307,28 @@ async fn hookless_listener_recovery_delivers_shell_error_to_autofix() {
             let _ = std::fs::remove_dir(&self.0);
         }
     }
-    let fixture =
-        Fixture(std::env::temp_dir().join(format!("wta-listener-{}", uuid::Uuid::new_v4())));
-    std::fs::create_dir(&fixture.0).unwrap();
+    let fixture = Fixture(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("wta-listener-{}", uuid::Uuid::new_v4())),
+    );
+    std::fs::create_dir_all(&fixture.0).unwrap();
     let executable = fixture.0.join("listener.cmd");
     // First process exits before subscribing. The next emits a readiness
     // marker and an ordinary WT shell error, but never any agent hook.
     std::fs::write(&executable, r#"@echo off
+if not "%~3"=="--existing-only" exit /b 2
 if exist "%~dp0attempted" goto ready
 echo attempted>"%~dp0attempted"
 exit /b 1
 :ready
-echo {"_wtcli":"listener_ready","token":"%~6"}
+if "%~1"=="" exit /b 2
+if "%~1"=="--ready-token" goto token
+shift
+goto ready
+:token
+shift
+echo {"_wtcli":"listener_ready","token":"%~1"}
 echo {"method":"vt_sequence","params":{"pane_id":"shell-after-recovery","tab_id":"test-tab","sequence":"osc:133;D;1"}}
 exit /b 0
 "#.replace('\n', "\r\n")).unwrap();
@@ -9446,6 +12372,7 @@ exit /b 0
         tab_id: Some(params["tab_id"].as_str().unwrap().into()),
         params,
     });
+    complete_autofix_capture(&mut app, "test-tab");
     let prompt = prompts
         .try_recv()
         .expect("recovered event must submit Autofix, not just update a flag");
@@ -9525,6 +12452,7 @@ fn pending_survives_trigger_echo_dismisses_on_next_prompt_start() {
     let tab = "tab-B";
 
     app.handle_event(vt_event(pane, tab, "osc:133;D;1"));
+    complete_autofix_capture(&mut app, tab);
     assert_eq!(
         app.tab_mut(tab).autofix.pane_id.as_deref(),
         Some(pane),
@@ -9641,12 +12569,14 @@ fn trigger_echo_pane_clears_when_state_returns_to_idle() {
 ///
 /// The shell's FinalTerm prompt-start marker (`osc:133;A`) fires when
 /// pwsh redraws its prompt after Gemini releases the foreground —
-/// that's our signal.
+/// the master reconciles that signal; helpers must not synthesize a pane close.
 #[test]
-fn osc133_prompt_start_in_agent_pane_transitions_row_to_ended() {
+fn delayed_osc133_prompt_does_not_close_a_restarted_shell_agent() {
     use crate::agent_sessions::{CliSource, SessionEvent};
     use std::path::PathBuf;
     let mut app = test_app();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    app.set_session_hook_tx(tx);
     let pane = "ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb";
     app.agent_sessions.apply(SessionEvent::SessionStarted {
         key: "gemini-key".into(),
@@ -9655,9 +12585,17 @@ fn osc133_prompt_start_in_agent_pane_transitions_row_to_ended() {
         cwd: PathBuf::from("/work"),
         title: "t".into(),
     });
-    // Sanity: row is live before the prompt-start arrives.
-    assert!(app.agent_sessions.is_agent_pane(pane));
+    app.agent_sessions.apply(SessionEvent::ToolStarting {
+        key: "gemini-key".into(),
+        tool_name: "test".into(),
+    });
 
+    let context = json!({
+        "kind": "foreground_retired", "cause": "shell_prompt", "prompt_id": 1,
+        "pane_id": pane, "agent_session_id": "gemini-key", "provider_id": "gemini",
+        "window_id": 7, "tab_id": "tab", "mode_epoch": 2, "location": "Host",
+        "program_revision": 5
+    });
     app.handle_event(AppEvent::WtEvent {
         method: "vt_sequence".to_string(),
         pane_id: pane.to_string(),
@@ -9665,6 +12603,7 @@ fn osc133_prompt_start_in_agent_pane_transitions_row_to_ended() {
         params: serde_json::json!({
             "session_id": pane,
             "sequence": "osc:133;A",
+            "foreground_retirement": context.clone(),
         }),
     });
 
@@ -9675,14 +12614,18 @@ fn osc133_prompt_start_in_agent_pane_transitions_row_to_ended() {
         .find(|s| s.key == "gemini-key")
         .expect("row still exists");
     assert!(
-        matches!(row.status, crate::agent_sessions::AgentStatus::Ended),
-        "agent-bound pane seeing osc:133;A must transition to Ended",
+        matches!(row.status, crate::agent_sessions::AgentStatus::Working),
+        "only the master can reconcile a shell prompt against the current turn",
     );
-    // The pane→key binding must be cleared either way.
     assert!(
-        !app.agent_sessions.is_agent_pane(pane),
-        "pane binding should be cleared after close",
+        app.agent_sessions.is_agent_pane(pane),
+        "a delayed prompt must not clear the live binding",
     );
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(SessionEvent::ShellPrompt { pane_session_id, key, context: Some(forwarded) })
+            if pane_session_id == pane && key == "gemini-key" && forwarded == context
+    ));
 }
 
 /// Negative coverage: `osc:133;A` in a normal (non-agent) pane must
@@ -9841,7 +12784,7 @@ fn bind_test_session(app: &mut App, session_id: &str) {
     app.session_to_tab.insert(session_id.to_string(), tab_id);
 }
 
-fn submit_test_prompt(app: &mut App, text: &str) {
+pub(super) fn submit_test_prompt(app: &mut App, text: &str) {
     let tab_id = app.active_tab_key().to_string();
     let session_id = app
         .current_tab()
@@ -11191,7 +14134,7 @@ async fn plan_surfaces_card_in_chat() {
 /// Render a driven `App` to a ratatui `TestBackend` and return the visible
 /// buffer as text (rows joined by `\n`). Lets scenarios assert on what is
 /// actually painted, not just on `App` state.
-fn render_to_text(app: &mut App, width: u16, height: u16) -> String {
+pub(super) fn render_to_text(app: &mut App, width: u16, height: u16) -> String {
     use ratatui::{backend::TestBackend, Terminal};
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("test terminal");
@@ -11204,7 +14147,7 @@ fn render_to_text(app: &mut App, width: u16, height: u16) -> String {
     buffer_to_text(terminal.backend().buffer())
 }
 
-fn render_to_buffer(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+pub(super) fn render_to_buffer(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
     use ratatui::{backend::TestBackend, Terminal};
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("test terminal");
@@ -11331,6 +14274,23 @@ fn render_agent_input_accepts_non_ascii() {
 }
 
 #[test]
+fn ime_anchor_tracks_the_visible_input_caret_only_while_focused() {
+    let mut app = test_app();
+    let tab = app.current_tab_mut();
+    tab.input = "first\nsecond\n테스트\u{0644}\u{0627}".into();
+    tab.cursor_pos = tab.input.len();
+    let buffer = render_to_buffer(&mut app, 40, 12);
+    let (x, y) = app.take_input_caret_cell().expect("active input");
+    assert!(buffer[(x, y)]
+        .modifier
+        .contains(ratatui::style::Modifier::REVERSED));
+
+    app.pane_focused = false;
+    render_to_buffer(&mut app, 40, 12);
+    assert_eq!(app.take_input_caret_cell(), None);
+}
+
+#[test]
 fn unhandled_modified_characters_do_not_leak_into_agent_input() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -11366,6 +14326,2190 @@ fn render_chat_shows_agent_message() {
         text.contains("VISIBLE_REPLY_XYZ"),
         "the chat view must paint the agent message; rendered:\n{text}"
     );
+}
+
+mod transcript_drag_regressions {
+    use super::*;
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use std::time::Duration;
+
+    fn reply() -> App {
+        let mut app = test_app();
+        app.state = ConnectionState::Connected;
+        app.show_welcome_hint = false;
+        app.current_tab_mut().copy_on_select = false;
+        app.current_tab_mut().messages.push(ChatMessage::Agent(
+            (1..=80)
+                .map(|index| format!("reply-{index:02}: selected text"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ));
+        app.current_tab_mut().replace_input("PRIVATE_DRAFT".into());
+        app
+    }
+
+    fn position(frame: &str, marker: &str) -> (u16, u16) {
+        frame
+            .lines()
+            .enumerate()
+            .find_map(|(row, line)| {
+                line.find(marker)
+                    .map(|column| (line[..column].chars().count() as u16, row as u16))
+            })
+            .expect("fixture text must be visible")
+    }
+
+    fn mouse(app: &mut App, kind: MouseEventKind, (column, row): (u16, u16)) {
+        app.handle_event(AppEvent::Mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }));
+    }
+
+    fn streaming_reply(text: &str) -> App {
+        let mut app = test_app();
+        app.state = ConnectionState::Connected;
+        app.show_welcome_hint = false;
+        app.render_agent_markdown = false;
+        app.current_tab_mut().copy_on_select = false;
+        submit_test_prompt(&mut app, "reply");
+        append_live(&mut app, text);
+        app
+    }
+
+    fn append_live(app: &mut App, text: &str) {
+        app.handle_event(AppEvent::AgentMessageChunk {
+            session_id: DEFAULT_TAB_ID.into(),
+            text: text.into(),
+        });
+        app.current_tab_mut().reveal_chars = usize::MAX;
+    }
+
+    fn wheel(app: &mut App, kind: MouseEventKind, modifiers: KeyModifiers) {
+        app.handle_event(AppEvent::Mouse(MouseEvent {
+            kind,
+            column: 0,
+            row: 0,
+            modifiers,
+        }));
+    }
+
+    #[test]
+    fn wheel_preserves_released_selection_offscreen_and_restores_its_highlight() {
+        let text = (1..=80)
+            .map(|index| format!("reply-{index:02}: selected text"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for markdown in [false, true] {
+            for (modifiers, lines) in [(KeyModifiers::NONE, 3), (KeyModifiers::ALT, 1)] {
+                let source = if markdown {
+                    format!("```text\n{text}\n```")
+                } else {
+                    text.clone()
+                };
+                let mut app = streaming_reply(&source);
+                app.render_agent_markdown = markdown;
+                if markdown {
+                    app.handle_event(AppEvent::AgentMessageEnd {
+                        session_id: DEFAULT_TAB_ID.into(),
+                    });
+                    app.current_tab_mut().completed_turns[0].expanded = true;
+                }
+                let before = render_to_text(&mut app, 60, 16);
+                let start = position(&before, "reply-79");
+                let end = (start.0 + 7, start.1);
+                mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+                mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+                mouse(&mut app, MouseEventKind::Up(MouseButton::Left), end);
+                let selected = app.text_selection.selected_text();
+                assert_eq!(selected.as_deref(), Some("reply-79"));
+                let top = app.text_selection.transcript.as_ref().unwrap().top;
+                for step in 1..=20 {
+                    wheel(&mut app, MouseEventKind::ScrollUp, modifiers);
+                    let frame = render_to_text(&mut app, 60, 16);
+                    assert_eq!(app.text_selection.selected_text(), selected);
+                    assert_eq!(
+                        app.text_selection.transcript.as_ref().unwrap().top,
+                        top.saturating_sub(step * lines),
+                        "wheel must move the viewport, not just retain a stationary selection"
+                    );
+                    if step == 20 {
+                        assert!(!frame.contains("reply-79"));
+                    }
+                }
+                for _ in 0..20 {
+                    wheel(&mut app, MouseEventKind::ScrollDown, modifiers);
+                    render_to_text(&mut app, 60, 16);
+                    assert_eq!(app.text_selection.selected_text(), selected);
+                }
+                let after = render_to_buffer(&mut app, 60, 16);
+                assert_eq!(buffer_to_text(&after), before);
+                for column in start.0..=end.0 {
+                    assert!(after[(column, start.1)]
+                        .modifier
+                        .contains(ratatui::style::Modifier::REVERSED));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wheel_selection_survives_live_append_and_clears_at_the_scrolled_position() {
+        let text = (1..=80)
+            .map(|index| format!("reply-{index:02}: selected text"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut app = streaming_reply(&text);
+        let before = render_to_text(&mut app, 60, 16);
+        let start = position(&before, "reply-79");
+        let end = (start.0 + 7, start.1);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), end);
+        wheel(&mut app, MouseEventKind::ScrollUp, KeyModifiers::NONE);
+        let scrolled = render_to_text(&mut app, 60, 16);
+        assert_ne!(scrolled, before);
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("reply-79")
+        );
+        append_live(&mut app, "\nNEW_OUTPUT");
+        assert_eq!(
+            reading_rows(&render_to_text(&mut app, 60, 16), "reply-"),
+            reading_rows(&scrolled, "reply-")
+        );
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("reply-79")
+        );
+        app.handle_event(AppEvent::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        )));
+        assert!(app.text_selection.selected_text().is_none());
+        assert_eq!(
+            reading_rows(&render_to_text(&mut app, 60, 16), "reply-"),
+            reading_rows(&scrolled, "reply-")
+        );
+    }
+
+    #[test]
+    fn wheel_during_drag_moves_focus_and_clamps_at_document_edges() {
+        let mut app = reply();
+        let before = render_to_text(&mut app, 60, 16);
+        let start = position(&before, "reply-79");
+        let end = (start.0 + 7, start.1);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+        wheel(&mut app, MouseEventKind::ScrollUp, KeyModifiers::NONE);
+        render_to_text(&mut app, 60, 16);
+        let selected = app.text_selection.selected_text();
+        assert_eq!(
+            selected.as_deref(),
+            Some("6: selected text\r\nreply-77: selected text\r\nreply-78: selected text\r\nr")
+        );
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), end);
+        for _ in 0..100 {
+            wheel(&mut app, MouseEventKind::ScrollUp, KeyModifiers::NONE);
+        }
+        assert!(render_to_text(&mut app, 60, 16).contains("reply-01"));
+        assert_eq!(app.text_selection.transcript.as_ref().unwrap().top, 0);
+        assert_eq!(app.text_selection.selected_text(), selected);
+        for _ in 0..100 {
+            wheel(&mut app, MouseEventKind::ScrollDown, KeyModifiers::NONE);
+        }
+        assert!(render_to_text(&mut app, 60, 16).contains("reply-80"));
+        assert_eq!(app.current_tab().chat_scroll.offset, 0);
+        assert_eq!(app.text_selection.selected_text(), selected);
+    }
+
+    #[test]
+    fn round2_first_prose_chunk_preserves_the_painted_thought_for_mouse_down() {
+        let mut app = streaming_reply("EARLIER_UNRELATED_TEXT");
+        app.handle_event(AppEvent::AgentThoughtChunk {
+            session_id: DEFAULT_TAB_ID.into(),
+            text: (0..20).map(|row| format!("THOUGHT_{row:02}\n")).collect(),
+        });
+        let frame = render_to_text(&mut app, 70, 18);
+        let start = position(&frame, "THOUGHT_19");
+        append_live(&mut app, "new prose");
+        let end = (start.0 + 9, start.1);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), end);
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("THOUGHT_19")
+        );
+        render_to_text(&mut app, 70, 18);
+        assert!(
+            app.text_selection.selected_text().is_none(),
+            "collapsed selected thought must cancel, not retarget"
+        );
+    }
+
+    #[test]
+    fn round2_idle_selection_does_not_reproject_active_tool_or_thought_rows() {
+        for thought in [false, true] {
+            let mut app = streaming_reply("KEEP_SELECTED");
+            let text = (0..80)
+                .map(|row| format!("detail-{row}\n"))
+                .collect::<String>();
+            let detail = if thought {
+                ChatMessage::Thought {
+                    id: crate::app::tab_state::ThoughtId::default(),
+                    text,
+                    expanded: true,
+                    duration_ms: Some(10),
+                }
+            } else {
+                let mut tool = search_tool_message("idle-tool", "Completed", "query");
+                if let ChatMessage::ToolCall { output, .. } = &mut tool {
+                    *output = Some(ToolCallOutput {
+                        text,
+                        truncated: false,
+                    });
+                }
+                tool
+            };
+            app.current_tab_mut().messages.insert(0, detail);
+            if !thought {
+                app.current_tab_mut().toggle_all_completed_tool_calls();
+            }
+            let frame = render_to_text(&mut app, 70, 20);
+            let start = position(&frame, "KEEP_SELECTED");
+            let end = (start.0 + 12, start.1);
+            mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+            mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+            mouse(&mut app, MouseEventKind::Up(MouseButton::Left), end);
+            render_to_text(&mut app, 70, 20);
+            super::super::agent_markdown::take_projection_calls();
+            for _ in 0..3 {
+                assert!(!app.event_requires_redraw(&AppEvent::RevealTick));
+                app.handle_event(AppEvent::RevealTick);
+            }
+            assert_eq!(
+                super::super::agent_markdown::take_projection_calls(),
+                0,
+                "thought={thought}"
+            );
+            assert_eq!(
+                app.text_selection.selected_text().as_deref(),
+                Some("KEEP_SELECTED")
+            );
+        }
+    }
+
+    #[test]
+    fn round2_welcome_and_disclaimer_have_their_own_selection_rows() {
+        let _locale = crate::test_support::lock_locale();
+        rust_i18n::set_locale("en-US");
+        let mut app = test_app();
+        app.state = ConnectionState::Connected;
+        app.show_welcome_hint = true;
+        app.current_tab_mut().copy_on_select = false;
+        app.current_tab_mut().messages.push(ChatMessage::Disclaimer);
+        let frame = render_to_text(&mut app, 90, 30);
+        let title = t!("chat.welcome_title").into_owned();
+        let start = position(&frame, &title);
+        let end = (start.0 + 2, start.1);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), end);
+        assert_eq!(
+            app.text_selection.selected_text(),
+            Some(title.chars().take(3).collect())
+        );
+        assert!(app
+            .text_selection
+            .transcript
+            .as_ref()
+            .unwrap()
+            .document
+            .reading_source(0)
+            .is_none());
+        render_to_text(&mut app, 90, 30);
+        assert_eq!(
+            app.text_selection.selected_text(),
+            Some(title.chars().take(3).collect())
+        );
+        app.handle_event(AppEvent::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        )));
+        let frame = render_to_text(&mut app, 90, 30);
+        let disclaimer = t!("chat.welcome_disclaimer").into_owned();
+        let prefix: String = disclaimer.chars().take(3).collect();
+        let start = frame
+            .lines()
+            .enumerate()
+            .skip(usize::from(start.1) + 1)
+            .find_map(|(row, line)| line.find(&prefix).map(|column| (column as u16, row as u16)))
+            .expect("disclaimer must be below the welcome title");
+        let end = (start.0 + 2, start.1);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), end);
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some(prefix.as_str())
+        );
+    }
+
+    #[test]
+    fn round2_growing_viewport_keeps_highlight_on_the_selected_content() {
+        let mut app = reply();
+        app.render_agent_markdown = false;
+        let frame = render_to_text(&mut app, 60, 20);
+        let start = position(&frame, "reply-79");
+        let end = (start.0 + 7, start.1);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), end);
+        let after = render_to_buffer(&mut app, 60, 25);
+        let area = app.transcript_frame.as_ref().unwrap().area;
+        let mut highlighted = String::new();
+        for row in area.y..area.bottom() {
+            for column in area.x..area.right() {
+                let cell = &after[(column, row)];
+                if cell.modifier.contains(ratatui::style::Modifier::REVERSED) {
+                    highlighted.push_str(cell.symbol());
+                }
+            }
+        }
+        assert_eq!(highlighted, "reply-79");
+        let selection = app.text_selection.transcript.as_ref().unwrap();
+        assert!(
+            selection.top
+                <= selection
+                    .document
+                    .height()
+                    .saturating_sub(usize::from(area.height))
+        );
+    }
+
+    #[test]
+    fn round2_offscreen_filtered_system_text_does_not_disable_selection() {
+        let mut app = reply();
+        app.render_agent_markdown = false;
+        app.current_tab_mut()
+            .messages
+            .insert(0, ChatMessage::System("left\tright".into()));
+        let frame = render_to_text(&mut app, 60, 20);
+        let start = position(&frame, "reply-79");
+        let end = (start.0 + 7, start.1);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), end);
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("reply-79")
+        );
+    }
+
+    #[test]
+    fn review_dragging_the_last_character_into_padding_selects_it() {
+        for return_to_start in [false, true] {
+            let mut app = streaming_reply("OK");
+            let frame = render_to_text(&mut app, 60, 20);
+            let start = position(&frame, "K");
+            let mut end = (start.0 + 5, start.1);
+            mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+            mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+            if return_to_start {
+                end = start;
+                mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+            }
+            mouse(&mut app, MouseEventKind::Up(MouseButton::Left), end);
+            assert_eq!(app.text_selection.selected_text().as_deref(), Some("K"));
+        }
+    }
+
+    #[test]
+    fn review_bulk_tool_disclosure_invalidates_selection_layout() {
+        let mut app = reply();
+        app.render_agent_markdown = false;
+        app.current_tab_mut().messages.clear();
+        app.current_tab_mut().completed_turns.push(CompletedTurn {
+            prompt: "cache request".into(),
+            details: vec![search_tool_message(
+                "review-tool",
+                "Completed",
+                "QUERY_SELECTED",
+            )]
+            .into(),
+            expanded: true,
+            trailing_marker: None,
+        });
+        let frame = render_to_text(&mut app, 70, 24);
+        let start = position(&frame, "cache request");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            (start.0 + 4, start.1),
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::Up(MouseButton::Left),
+            (start.0 + 4, start.1),
+        );
+        let width = usize::from(app.transcript_frame.as_ref().unwrap().area.width);
+        assert!(app
+            .current_tab()
+            .cached_selection_blocks(0, width)
+            .is_some());
+        app.handle_event(AppEvent::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        )));
+        app.handle_event(AppEvent::Key(KeyEvent::new(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(
+            app.current_tab()
+                .cached_selection_blocks(0, width)
+                .is_none(),
+            "bulk disclosure must invalidate cached selection geometry as well as height"
+        );
+        let expanded = render_to_text(&mut app, 70, 24);
+        let start = position(&expanded, "QUERY_SELECTED");
+        let end = (start.0 + 13, start.1);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), end);
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("QUERY_SELECTED")
+        );
+        app.handle_event(AppEvent::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        )));
+        app.handle_event(AppEvent::Key(KeyEvent::new(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(app
+            .current_tab()
+            .cached_selection_blocks(0, width)
+            .is_none());
+        let collapsed = render_to_text(&mut app, 70, 24);
+        assert!(!collapsed.contains("QUERY_SELECTED"), "{collapsed}");
+        let start = position(&collapsed, "Searching");
+        let end = (start.0 + 8, start.1);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), end);
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("Searching")
+        );
+    }
+
+    #[test]
+    fn live_selection_append_is_painted_without_extending_selected_text() {
+        let mut app = streaming_reply("FIRST selected words\nSECOND original");
+        let before = render_to_text(&mut app, 60, 20);
+        let start = position(&before, "selected");
+        let end = (start.0 + "selected".len() as u16 - 1, start.1);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("selected")
+        );
+        append_live(&mut app, "\nTHIRD new live output");
+        let after = render_to_text(&mut app, 60, 20);
+        assert!(after.contains("THIRD new live output"), "{after}");
+        assert_eq!(position(&after, "FIRST"), position(&before, "FIRST"));
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("selected")
+        );
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), end);
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("selected")
+        );
+    }
+
+    #[test]
+    fn live_selection_unchanged_paint_reuses_the_streaming_layout() {
+        let mut app = streaming_reply(&format!("{}SELECT_ME", "paragraph word ".repeat(2048)));
+        let before = render_to_text(&mut app, 60, 20);
+        let start = position(&before, "SELECT_ME");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            (start.0 + 8, start.1),
+        );
+        render_to_text(&mut app, 60, 20);
+        crate::transcript_selection::take_work();
+        let unchanged = render_to_text(&mut app, 60, 20);
+        let work = crate::transcript_selection::take_work();
+        assert!(unchanged.contains("SELECT_ME"));
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("SELECT_ME")
+        );
+        assert!(
+            work.wrap_bytes < 100,
+            "an unchanged selected source must share its exact layout with ordinary painting, not solve OptimalFit again: {work:?}",
+        );
+    }
+
+    #[test]
+    fn live_selection_down_uses_the_painted_revision_without_hiding_pending_output() {
+        let mut app = streaming_reply("FIRST selected\nSECOND original");
+        let before = render_to_text(&mut app, 60, 20);
+        let start = position(&before, "selected");
+        let end = (start.0 + 7, start.1);
+        append_live(&mut app, "\nTHIRD arrived before Down");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+        let after = render_to_text(&mut app, 60, 20);
+        assert!(after.contains("THIRD arrived before Down"), "{after}");
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("selected")
+        );
+    }
+
+    #[test]
+    fn live_selection_same_coordinate_release_after_append_does_not_rehit() {
+        let mut app = streaming_reply("alpha selected");
+        let before = render_to_text(&mut app, 26, 20);
+        let start = position(&before, "selected");
+        let end = (start.0 + 7, start.1);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("selected")
+        );
+        append_live(&mut app, " beta gamma delta epsilon zeta eta theta");
+        let after = render_to_text(&mut app, 26, 20);
+        assert!(after.contains("theta"), "{after}");
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), end);
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("selected")
+        );
+    }
+
+    #[test]
+    fn live_selection_highlight_follows_content_through_optimal_fit_reflow() {
+        let mut app = streaming_reply("iiiiiiiii ggggggg ccc ccc dddd selected");
+        let before = render_to_text(&mut app, 26, 40);
+        let start = position(&before, "selected");
+        let end = (start.0 + 7, start.1);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+        let mut reflowed = false;
+        for _ in 0..12 {
+            append_live(&mut app, " hhhhhhhh dddd hhhhhhhh bb ccc");
+            let buffer = render_to_buffer(&mut app, 26, 40);
+            let text = buffer_to_text(&buffer);
+            reflowed |= position(&text, "selected") != start;
+            let area = app.transcript_frame.as_ref().unwrap().area;
+            let mut highlighted = String::new();
+            for row in area.y..area.bottom() {
+                for column in area.x..area.right() {
+                    let cell = &buffer[(column, row)];
+                    if cell.modifier.contains(ratatui::style::Modifier::REVERSED) {
+                        highlighted.push_str(cell.symbol());
+                    }
+                }
+            }
+            assert_eq!(highlighted, "selected", "{text}");
+            assert_eq!(
+                app.text_selection.selected_text().as_deref(),
+                Some("selected")
+            );
+        }
+        assert!(
+            reflowed,
+            "the fixture must move selected text across a soft wrap"
+        );
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), end);
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("selected")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_selection_bottom_dwell_enters_an_appended_same_row_suffix() {
+        let mut app = streaming_reply("START selected TAIL");
+        let before = render_to_text(&mut app, 60, 20);
+        let start = position(&before, "selected");
+        let area = app.transcript_frame.as_ref().unwrap().area;
+        let edge = (area.right() - 1, area.bottom() - 1);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), edge);
+        let selected = app.text_selection.selected_text().unwrap();
+        append_live(&mut app, " FRESH");
+        let after = render_to_text(&mut app, 60, 20);
+        assert!(after.contains("TAIL FRESH"), "{after}");
+        assert_eq!(app.text_selection.selected_text(), Some(selected));
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert!(app.event_requires_redraw(&AppEvent::RevealTick));
+        app.handle_event(AppEvent::RevealTick);
+        render_to_text(&mut app, 60, 20);
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("selected TAIL FRESH")
+        );
+        assert!(!app.event_requires_redraw(&AppEvent::RevealTick));
+    }
+
+    #[test]
+    fn live_selection_appending_offscreen_does_not_follow_the_new_bottom() {
+        let text = (1..=80)
+            .map(|index| format!("live-{index:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut app = streaming_reply(&text);
+        let before = render_to_text(&mut app, 60, 16);
+        let start = position(&before, "live-79");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            (start.0 + 3, start.1),
+        );
+        let selected = app.text_selection.selected_text();
+        append_live(&mut app, "\nlive-81\nlive-82\nlive-83");
+        let after = render_to_text(&mut app, 60, 16);
+        assert_eq!(position(&after, "live-79"), start);
+        assert_eq!(app.text_selection.selected_text(), selected);
+        app.handle_event(AppEvent::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        )));
+        let cleared = render_to_text(&mut app, 60, 16);
+        assert_eq!(position(&cleared, "live-79"), start);
+        app.handle_event(AppEvent::Key(KeyEvent::new(
+            KeyCode::PageDown,
+            KeyModifiers::NONE,
+        )));
+        assert!(render_to_text(&mut app, 60, 16).contains("live-83"));
+    }
+
+    #[test]
+    fn live_selection_selected_grapheme_growth_cancels_in_the_append_transaction() {
+        for (text, marker, suffix) in [
+            ("prefix te", "te", "\u{301}"),
+            ("prefix x\u{1f469}", "x\u{1f469}", "\u{200d}\u{1f4bb}"),
+        ] {
+            let mut app = streaming_reply(text);
+            let frame = render_to_text(&mut app, 60, 20);
+            let start = position(&frame, marker);
+            mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+            mouse(
+                &mut app,
+                MouseEventKind::Drag(MouseButton::Left),
+                (start.0 + 1, start.1),
+            );
+            assert_eq!(app.text_selection.selected_text().as_deref(), Some(marker));
+            append_live(&mut app, suffix);
+            assert!(
+                app.text_selection.selected_text().is_none(),
+                "{text:?} + {suffix:?}"
+            );
+            assert!(!app.text_selection.has_selection_or_gesture());
+            assert!(!app.text_selection.was_copied());
+        }
+    }
+
+    #[test]
+    fn live_selection_unselected_tail_grapheme_growth_preserves_selection() {
+        let mut app = streaming_reply("selected tail e");
+        let frame = render_to_text(&mut app, 60, 20);
+        let start = position(&frame, "selected");
+        let end = (start.0 + 7, start.1);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+        append_live(&mut app, "\u{301}");
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("selected")
+        );
+        let after = render_to_text(&mut app, 60, 20);
+        assert!(after.contains("tail e\u{301}"), "{after}");
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("selected")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_selection_bottom_dwell_reaches_new_rows_without_another_drag() {
+        let text = (1..=80)
+            .map(|index| format!("live-{index:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut app = streaming_reply(&text);
+        let frame = render_to_text(&mut app, 60, 16);
+        let start = position(&frame, "live-79");
+        let area = app.transcript_frame.as_ref().unwrap().area;
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            (area.right() - 1, area.bottom() - 1),
+        );
+        let selected = app.text_selection.selected_text();
+        assert_eq!(selected.as_deref(), Some("live-79\r\nlive-80"));
+        append_live(&mut app, "\nlive-81\nlive-82\nlive-83");
+        render_to_text(&mut app, 60, 16);
+        assert_eq!(app.text_selection.selected_text(), selected);
+        for _ in 0..3 {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            app.handle_event(AppEvent::RevealTick);
+            render_to_text(&mut app, 60, 16);
+        }
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("live-79\r\nlive-80\r\nlive-81\r\nlive-82\r\nlive-83")
+        );
+        assert!(!app.event_requires_redraw(&AppEvent::RevealTick));
+    }
+
+    #[test]
+    fn live_selection_menu_survives_focus_loss_but_rejects_selected_text_mutation() {
+        for conflict in [false, true] {
+            let _events = crate::wt_protocol_events::capture_test_published_events();
+            let mut app = streaming_reply("prefix te");
+            app.window_id = Some("selection-window".into());
+            app.owner_tab_id = Some(DEFAULT_TAB_ID.into());
+            app.tab_id = Some(DEFAULT_TAB_ID.into());
+            app.pane_id = Some("selection-pane".into());
+            app.current_tab_mut().pane_open = true;
+            let owner = serde_json::json!({
+                "window_id": "selection-window", "tab_id": DEFAULT_TAB_ID,
+                "pane_id": "selection-pane", "context_menu_bridge": true,
+            });
+            app.enable_context_menu_bridge(&owner);
+            let frame = render_to_text(&mut app, 60, 20);
+            let start = position(&frame, "te");
+            mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+            mouse(
+                &mut app,
+                MouseEventKind::Drag(MouseButton::Left),
+                (start.0 + 1, start.1),
+            );
+            mouse(&mut app, MouseEventKind::Down(MouseButton::Right), start);
+            let events = crate::wt_protocol_events::take_test_published_events()
+                .iter()
+                .map(|event| serde_json::from_str::<serde_json::Value>(event).unwrap())
+                .collect::<Vec<_>>();
+            let ready = events
+                .iter()
+                .find(|event| event["params"]["action"] == "ready")
+                .unwrap();
+            let mut action = events
+                .iter()
+                .find(|event| event["params"]["action"] == "show")
+                .unwrap()["params"]
+                .clone();
+            action["action"] = serde_json::json!("copy");
+            app.handle_event(AppEvent::FocusChanged(false));
+            assert_eq!(app.text_selection.selected_text().as_deref(), Some("te"));
+            append_live(
+                &mut app,
+                if conflict {
+                    "\u{301}"
+                } else {
+                    " safe outside append"
+                },
+            );
+            let mut copied = None;
+            app.handle_agent_context_menu_action_with(&action, |text| {
+                copied = Some(text.to_owned());
+                Ok(())
+            });
+            assert_eq!(copied.as_deref(), if conflict { None } else { Some("te") });
+            app.enable_context_menu_bridge(&owner);
+            let ready_again = crate::wt_protocol_events::take_test_published_events()
+                .iter()
+                .map(|event| serde_json::from_str::<serde_json::Value>(event).unwrap())
+                .find(|event| event["params"]["action"] == "ready")
+                .unwrap();
+            assert_eq!(ready["params"]["epoch"], ready_again["params"]["epoch"]);
+        }
+    }
+
+    #[test]
+    fn live_selection_tracks_entity_identity_across_removal_before_the_selection() {
+        let mut app = test_app();
+        app.show_welcome_hint = false;
+        app.render_agent_markdown = false;
+        app.current_tab_mut().copy_on_select = false;
+        app.current_tab_mut().messages.extend([
+            ChatMessage::Agent("REMOVE BEFORE".into()),
+            ChatMessage::Agent("selected identity".into()),
+            ChatMessage::Agent("SAME LATER".into()),
+        ]);
+        let frame = render_to_text(&mut app, 60, 20);
+        let start = position(&frame, "selected");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            (start.0 + 7, start.1),
+        );
+        app.current_tab_mut().retain_current_messages(
+            |message| !matches!(message, ChatMessage::Agent(text) if text == "REMOVE BEFORE"),
+        );
+        render_to_text(&mut app, 60, 20);
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("selected")
+        );
+        app.current_tab_mut().retain_current_messages(
+            |message| !matches!(message, ChatMessage::Agent(text) if text == "selected identity"),
+        );
+        app.current_tab_mut()
+            .messages
+            .insert(0, ChatMessage::Agent("selected identity".into()));
+        render_to_text(&mut app, 60, 20);
+        assert!(app.text_selection.selected_text().is_none());
+    }
+
+    #[test]
+    #[ignore = "manual monotonic-time resource profile; run with --ignored --nocapture"]
+    fn live_selection_resource_profile() {
+        for shape in ["paragraph", "multiline", "messages"] {
+            for units in [1024, 2048, 4096] {
+                let mut app = if shape == "messages" {
+                    let mut app = test_app();
+                    app.show_welcome_hint = false;
+                    app.render_agent_markdown = false;
+                    app.current_tab_mut().copy_on_select = false;
+                    app.current_tab_mut().messages.extend(
+                        (0..units).map(|index| ChatMessage::Agent(format!("word-{index:04}"))),
+                    );
+                    app.current_tab_mut()
+                        .messages
+                        .push(ChatMessage::Agent("SELECT_ME".into()));
+                    app
+                } else {
+                    let separator = if shape == "paragraph" { " " } else { "\n" };
+                    let text = (0..units)
+                        .map(|index| format!("word-{index:04}"))
+                        .collect::<Vec<_>>()
+                        .join(separator);
+                    streaming_reply(&format!("{text}{separator}SELECT_ME"))
+                };
+                let started = std::time::Instant::now();
+                let frame = render_to_text(&mut app, 80, 24);
+                let first_render_us = started.elapsed().as_micros();
+                let area = app.transcript_frame.as_ref().unwrap().area;
+                let start = position(&frame, "SELECT_ME");
+                crate::transcript_selection::take_work();
+                let started = std::time::Instant::now();
+                mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+                mouse(
+                    &mut app,
+                    MouseEventKind::Drag(MouseButton::Left),
+                    (start.0 + 8, start.1),
+                );
+                let down_us = started.elapsed().as_micros();
+                assert_eq!(
+                    app.text_selection.selected_text().as_deref(),
+                    Some("SELECT_ME")
+                );
+                let retained = app
+                    .text_selection
+                    .transcript
+                    .as_ref()
+                    .unwrap()
+                    .document
+                    .retained_layout();
+                let first_work = crate::transcript_selection::take_work();
+                let started = std::time::Instant::now();
+                app.handle_event(AppEvent::RevealTick);
+                render_to_text(&mut app, 80, 24);
+                let settle_us = started.elapsed().as_micros();
+                let settle_work = crate::transcript_selection::take_work();
+                let mut steady_max_us = 0;
+                for _ in 0..3 {
+                    let started = std::time::Instant::now();
+                    app.handle_event(AppEvent::RevealTick);
+                    render_to_text(&mut app, 80, 24);
+                    steady_max_us = steady_max_us.max(started.elapsed().as_micros());
+                }
+                let steady_work = crate::transcript_selection::take_work();
+                let started = std::time::Instant::now();
+                app.clear_text_selection();
+                render_to_text(&mut app, 80, 24);
+                let clear_us = started.elapsed().as_micros();
+                println!("LIVE_RESOURCE shape={shape} units={units} viewport={}x{} first_render_us={first_render_us} down_us={down_us} settle_us={settle_us} steady_max_us={steady_max_us} clear_us={clear_us} document_only={retained:?} first_work={first_work:?} settle_work={settle_work:?} steady_work={steady_work:?}", area.width, area.height);
+            }
+        }
+    }
+
+    #[test]
+    fn live_selection_inserting_a_member_between_surviving_endpoints_cancels() {
+        let mut app = test_app();
+        app.show_welcome_hint = false;
+        app.render_agent_markdown = false;
+        app.current_tab_mut().copy_on_select = false;
+        app.current_tab_mut().messages.extend([
+            ChatMessage::Agent("FIRST selected".into()),
+            ChatMessage::Agent("LAST selected".into()),
+        ]);
+        let frame = render_to_text(&mut app, 60, 20);
+        let start = position(&frame, "FIRST");
+        let end = position(&frame, "LAST");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+        assert!(app.text_selection.selected_text().is_some());
+        app.current_tab_mut()
+            .messages
+            .insert(1, ChatMessage::Agent("NEW INTERNAL MEMBER".into()));
+        render_to_text(&mut app, 60, 20);
+        assert!(app.text_selection.selected_text().is_none());
+        assert!(!app.text_selection.was_copied());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transcript_drag_enters_top_edge_without_another_wheel_event() {
+        let mut app = reply();
+        let before = render_to_text(&mut app, 60, 16);
+        let start = position(&before, "reply-79");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            (start.0, 0),
+        );
+        let mut after = before;
+        for _ in 0..100 {
+            tokio::time::advance(std::time::Duration::from_millis(100)).await;
+            app.handle_event(AppEvent::RevealTick);
+            after = render_to_text(&mut app, 60, 16);
+        }
+        assert!(
+            after.contains("reply-01: selected text"),
+            "a stationary edge drag must traverse multiple screens:\n{after}"
+        );
+    }
+
+    #[test]
+    fn transcript_drag_cannot_select_the_input_draft_below_it() {
+        let mut app = reply();
+        let frame = render_to_text(&mut app, 60, 16);
+        let start = position(&frame, "reply-79");
+        let input = position(&frame, "PRIVATE_DRAFT");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), input);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), input);
+        let selected = app.text_selection.selected_text().expect("reply selection");
+        assert!(
+            !selected.contains("PRIVATE_DRAFT"),
+            "a transcript drag must clamp at its boundary, not copy the draft: {selected:?}"
+        );
+        assert!(selected.contains("reply-80"));
+    }
+
+    #[test]
+    fn transcript_drag_retains_its_text_when_live_output_appends() {
+        let mut app = reply();
+        let frame = render_to_text(&mut app, 60, 16);
+        let start = position(&frame, "reply-78");
+        let end = position(&frame, "reply-79");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+        let selected = app.text_selection.selected_text().expect("reply selection");
+        let Some(ChatMessage::Agent(text)) = app.current_tab_mut().messages.last_mut() else {
+            panic!("fixture must end with the agent reply");
+        };
+        text.push_str("\nreply-81: later output\nreply-82: later output");
+        render_to_text(&mut app, 60, 16);
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some(selected.as_str()),
+            "live output must not retarget an existing drag to different text"
+        );
+    }
+
+    #[test]
+    fn transcript_drag_clamps_before_every_character_of_the_input() {
+        let mut app = reply();
+        let frame = render_to_text(&mut app, 60, 16);
+        let start = position(&frame, "reply-79");
+        let (input_x, input_y) = position(&frame, "PRIVATE_DRAFT");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        assert_eq!(app.text_selection.click_count(), Some(1));
+        let input_end = (input_x + "PRIVATE_DRAFT".len() as u16 - 1, input_y);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), input_end);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), input_end);
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("reply-79: selected text\r\nreply-80: selected text"),
+            "selection must stop at transcript text, excluding all draft and UI characters"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transcript_drag_copies_offscreen_rows_and_stops_when_released() {
+        let mut app = reply();
+        let frame = render_to_text(&mut app, 60, 16);
+        let start = position(&frame, "reply-79");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        let edge = (start.0, 0);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), edge);
+        for _ in 0..100 {
+            tokio::time::advance(std::time::Duration::from_millis(100)).await;
+            app.handle_event(AppEvent::RevealTick);
+            render_to_text(&mut app, 60, 16);
+        }
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), edge);
+        let expected = (1..79)
+            .map(|index| format!("reply-{index:02}: selected text"))
+            .chain(std::iter::once("r".to_owned()))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        assert_eq!(app.text_selection.selected_text(), Some(expected));
+        let released = render_to_text(&mut app, 60, 16);
+        for _ in 0..10 {
+            tokio::time::advance(std::time::Duration::from_millis(100)).await;
+            app.handle_event(AppEvent::RevealTick);
+        }
+        assert_eq!(render_to_text(&mut app, 60, 16), released);
+    }
+
+    #[test]
+    fn transcript_copy_preserves_hard_breaks_spaces_and_graphemes_not_soft_wraps() {
+        let mut app = reply();
+        let source =
+            "alpha e\u{301} 中文 👨‍👩‍👧‍👦 beta gamma delta epsilon zeta eta theta\n  indented  \n\nEND";
+        app.current_tab_mut().messages = vec![ChatMessage::Agent(source.into())].into();
+        let frame = render_to_text(&mut app, 34, 20);
+        let start = position(&frame, "alpha");
+        let end = position(&frame, "END");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            (end.0 + 2, end.1),
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::Up(MouseButton::Left),
+            (end.0 + 2, end.1),
+        );
+        assert_eq!(
+            app.text_selection.selected_text(),
+            Some(source.replace('\n', "\r\n"))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn leaving_the_edge_and_losing_focus_stop_scrolling_without_losing_text() {
+        let mut app = reply();
+        let frame = render_to_text(&mut app, 60, 16);
+        let start = position(&frame, "reply-79");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            (start.0, 0),
+        );
+        for _ in 0..10 {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            app.handle_event(AppEvent::RevealTick);
+        }
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            (start.0, 5),
+        );
+        let interior = render_to_text(&mut app, 60, 16);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        app.handle_event(AppEvent::RevealTick);
+        assert_eq!(render_to_text(&mut app, 60, 16), interior);
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            (start.0, 0),
+        );
+        app.handle_event(AppEvent::FocusChanged(false));
+        let stopped = render_to_text(&mut app, 60, 16);
+        let selected = app.text_selection.selected_text();
+        for _ in 0..10 {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            app.handle_event(AppEvent::RevealTick);
+        }
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            (start.0, 15),
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::Up(MouseButton::Left),
+            (start.0, 15),
+        );
+        assert_eq!(render_to_text(&mut app, 60, 16), stopped);
+        assert_eq!(app.text_selection.selected_text(), selected);
+    }
+
+    #[test]
+    fn reversing_a_drag_shrinks_then_crosses_the_original_anchor() {
+        let mut app = reply();
+        let frame = render_to_text(&mut app, 60, 16);
+        let start = position(&frame, "reply-79");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            position(&frame, "reply-76"),
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            position(&frame, "reply-78"),
+        );
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("reply-78: selected text\r\nr"),
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            position(&frame, "reply-80"),
+        );
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("reply-79: selected text\r\nr"),
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn edge_ticks_only_request_redraw_when_a_row_will_change() {
+        let mut app = reply();
+        let frame = render_to_text(&mut app, 60, 16);
+        let start = position(&frame, "reply-79");
+        assert!(!app.event_requires_redraw(&AppEvent::RevealTick));
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            (start.0, 0),
+        );
+        assert!(!app.event_requires_redraw(&AppEvent::RevealTick));
+        tokio::time::advance(Duration::from_millis(20)).await;
+        assert!(!app.event_requires_redraw(&AppEvent::RevealTick));
+        app.handle_event(AppEvent::RevealTick);
+        tokio::time::advance(Duration::from_millis(30)).await;
+        assert!(app.event_requires_redraw(&AppEvent::RevealTick));
+        app.handle_event(AppEvent::RevealTick);
+        assert!(!app.event_requires_redraw(&AppEvent::RevealTick));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unmoved_click_keeps_its_multiclick_token_without_freezing_output() {
+        let mut app = reply();
+        let frame = render_to_text(&mut app, 60, 16);
+        let start = position(&frame, "reply-79");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), start);
+        assert!(!app.text_selection.has_selection_or_gesture());
+        let Some(ChatMessage::Agent(source)) = app.current_tab_mut().messages.last_mut() else {
+            panic!("agent fixture");
+        };
+        source.push_str("\nreply-81: later output");
+        let live = render_to_text(&mut app, 60, 16);
+        assert!(live.contains("reply-81: later output"));
+        assert_eq!(position(&live, "reply-79"), start);
+        tokio::time::advance(Duration::from_millis(501)).await;
+        assert!(app.event_requires_redraw(&AppEvent::RevealTick));
+        app.handle_event(AppEvent::RevealTick);
+        assert!(render_to_text(&mut app, 60, 16).contains("reply-81: later output"));
+        assert!(!app.event_requires_redraw(&AppEvent::RevealTick));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_click_candidate_releases_history_and_preserves_its_painted_word() {
+        let mut app = streaming_reply("iiiiiiiii ggggggg ccc ccc dddd selected");
+        let before = render_to_text(&mut app, 26, 20);
+        let start = position(&before, "selected");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        let document = Arc::downgrade(&app.text_selection.transcript.as_ref().unwrap().document);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), start);
+        render_to_text(&mut app, 26, 20);
+        assert!(
+            document.upgrade().is_none(),
+            "an unmoved released click must retain a bounded token, not its history document",
+        );
+        append_live(&mut app, " hhhhhhhh dddd hhhhhhhh bb ccc");
+        let after = render_to_text(&mut app, 26, 20);
+        assert_ne!(position(&after, "selected"), start, "fixture must reflow");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), start);
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("selected"),
+            "the second click must resolve the first painted word, not re-hit its old coordinates",
+        );
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), start);
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("ccc dddd selected"),
+            "the third click must preserve the initial painted line",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_click_candidate_expiry_does_not_clear_a_later_input_selection() {
+        let mut app = streaming_reply("reply SELECTABLE");
+        app.current_tab_mut().input = "INPUT_WORD".into();
+        let before = render_to_text(&mut app, 60, 20);
+        let source = position(&before, "SELECTABLE");
+        let input = position(&before, "INPUT_WORD");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), source);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), source);
+        render_to_text(&mut app, 60, 20);
+        for _ in 0..2 {
+            mouse(&mut app, MouseEventKind::Down(MouseButton::Left), input);
+            mouse(&mut app, MouseEventKind::Up(MouseButton::Left), input);
+        }
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("INPUT_WORD")
+        );
+        tokio::time::advance(Duration::from_millis(501)).await;
+        app.handle_event(AppEvent::RevealTick);
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("INPUT_WORD")
+        );
+    }
+
+    #[test]
+    fn live_click_candidate_does_not_restore_rewritten_text() {
+        let mut app = streaming_reply("FIRST selected LAST");
+        let before = render_to_text(&mut app, 60, 20);
+        let start = position(&before, "selected");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), start);
+        render_to_text(&mut app, 60, 20);
+        let Some(ChatMessage::Agent(source)) = app.current_tab_mut().messages.last_mut() else {
+            panic!("agent fixture");
+        };
+        *source = "FIRST replaced LAST".into();
+        append_live(&mut app, " LIVE");
+        render_to_text(&mut app, 60, 20);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), start);
+        assert_eq!(app.text_selection.click_count(), Some(1));
+        assert!(app.text_selection.selected_text().is_none());
+    }
+
+    #[test]
+    fn a_chunk_and_reveal_before_down_still_select_the_last_painted_revision() {
+        let mut app = test_app();
+        app.state = ConnectionState::Connected;
+        app.show_welcome_hint = false;
+        app.current_tab_mut().copy_on_select = false;
+        submit_test_prompt(&mut app, "reply");
+        app.handle_event(AppEvent::AgentMessageChunk {
+            session_id: DEFAULT_TAB_ID.into(),
+            text: (1..=80)
+                .map(|index| format!("reply-{index:02}: selected text"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        });
+        app.current_tab_mut().reveal_chars = usize::MAX;
+        let frame = render_to_text(&mut app, 60, 16);
+        let start = position(&frame, "reply-79");
+        let last = position(&frame, "reply-80");
+        let end = (last.0 + "reply-80: selected text".len() as u16 - 1, last.1);
+        app.handle_event(AppEvent::AgentMessageChunk {
+            session_id: DEFAULT_TAB_ID.into(),
+            text: "\nreply-81: must not enter the painted selection".into(),
+        });
+        app.handle_event(AppEvent::RevealTick);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), end);
+        let held = render_to_text(&mut app, 60, 16);
+        assert!(!held.contains("reply-81"));
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("reply-79: selected text\r\nreply-80: selected text"),
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stationary_bottom_drag_reverses_across_screens_and_clamps_at_the_end() {
+        let mut app = reply();
+        let frame = render_to_text(&mut app, 60, 16);
+        let start = position(&frame, "reply-79");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            (start.0, 0),
+        );
+        for _ in 0..100 {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            app.handle_event(AppEvent::RevealTick);
+        }
+        assert!(render_to_text(&mut app, 60, 16).contains("reply-01"));
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            (start.0, 15),
+        );
+        for _ in 0..100 {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            app.handle_event(AppEvent::RevealTick);
+        }
+        assert!(render_to_text(&mut app, 60, 16).contains("reply-80"));
+        mouse(
+            &mut app,
+            MouseEventKind::Up(MouseButton::Left),
+            (start.0, 15),
+        );
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("reply-79: selected text\r\nreply-80: selected text"),
+        );
+        assert!(!app.event_requires_redraw(&AppEvent::RevealTick));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn offscreen_selection_reaches_the_menu_clipboard_sink_and_survives_failure() {
+        let _events = crate::wt_protocol_events::capture_test_published_events();
+        let mut app = reply();
+        app.window_id = Some("selection-window".into());
+        app.owner_tab_id = Some(DEFAULT_TAB_ID.into());
+        app.tab_id = Some(DEFAULT_TAB_ID.into());
+        app.pane_id = Some("selection-pane".into());
+        app.current_tab_mut().pane_open = true;
+        app.enable_context_menu_bridge(&serde_json::json!({
+            "window_id": "selection-window", "tab_id": DEFAULT_TAB_ID,
+            "pane_id": "selection-pane", "context_menu_bridge": true,
+        }));
+        let frame = render_to_text(&mut app, 60, 16);
+        let start = position(&frame, "reply-79");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            (start.0, 0),
+        );
+        for _ in 0..100 {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            app.handle_event(AppEvent::RevealTick);
+        }
+        let expected = (1..79)
+            .map(|index| format!("reply-{index:02}: selected text"))
+            .chain(std::iter::once("r".to_owned()))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        for fail in [true, false] {
+            mouse(
+                &mut app,
+                MouseEventKind::Down(MouseButton::Right),
+                (start.0, 0),
+            );
+            let mut action = crate::wt_protocol_events::take_test_published_events()
+                .iter()
+                .map(|event| serde_json::from_str::<serde_json::Value>(event).unwrap())
+                .find(|event| event["params"]["action"] == "show")
+                .expect("native context-menu request")["params"]
+                .clone();
+            action["action"] = serde_json::json!("copy");
+            let mut copied = None;
+            app.handle_agent_context_menu_action_with(&action, |text| {
+                copied = Some(text.to_owned());
+                if fail {
+                    Err(std::io::Error::other("clipboard temporarily unavailable"))
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(copied.as_deref(), Some(expected.as_str()));
+            if fail {
+                assert_eq!(
+                    app.text_selection.selected_text().as_deref(),
+                    Some(expected.as_str())
+                );
+                assert!(app.transient_hint.is_none());
+            } else {
+                assert!(app.text_selection.selected_text().is_none());
+                assert!(app.transient_hint.is_some());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clearing_an_autoscrolled_selection_keeps_the_new_reading_position() {
+        let mut app = reply();
+        let frame = render_to_text(&mut app, 60, 16);
+        let start = position(&frame, "reply-79");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            (start.0, 0),
+        );
+        for _ in 0..100 {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            app.handle_event(AppEvent::RevealTick);
+        }
+        mouse(
+            &mut app,
+            MouseEventKind::Up(MouseButton::Left),
+            (start.0, 0),
+        );
+        assert!(render_to_text(&mut app, 60, 16).contains("reply-01"));
+        app.handle_event(AppEvent::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        )));
+        assert!(!app.text_selection.has_selection_or_gesture());
+        let after = render_to_text(&mut app, 60, 16);
+        assert!(
+            after.contains("reply-01"),
+            "clearing must not jump to the live bottom:\n{after}"
+        );
+        assert!(app.current_tab().chat_scroll.offset > 0);
+    }
+    #[test]
+    fn a_transcript_padding_drag_cannot_sweep_in_the_input() {
+        let mut app = reply();
+        app.current_tab_mut().messages = vec![ChatMessage::Agent("short reply".into())].into();
+        let frame = render_to_text(&mut app, 60, 16);
+        let area = app.transcript_frame.as_ref().unwrap().area;
+        let input = position(&frame, "PRIVATE_DRAFT");
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            (area.x, area.bottom() - 1),
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            (input.0 + 12, input.1),
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::Up(MouseButton::Left),
+            (input.0 + 12, input.1),
+        );
+        assert!(
+            app.text_selection.selected_text().is_none(),
+            "area={area:?}, selected={:?}\n{frame}",
+            app.text_selection.selected_text()
+        );
+    }
+
+    #[test]
+    fn rtl_transcript_selection_keeps_the_painted_alignment_and_exact_interval() {
+        const CHILD: &str = "WTA_TEST_RTL_TRANSCRIPT_SELECTION";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "app::tests::transcript_drag_regressions::rtl_transcript_selection_keeps_the_painted_alignment_and_exact_interval", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let _locale = crate::test_support::lock_locale();
+        rust_i18n::set_locale("fa-IR");
+        assert_eq!(
+            crate::rtl::text_alignment(),
+            ratatui::layout::Alignment::Right
+        );
+        let mut app = reply();
+        let frame = render_to_text(&mut app, 60, 16);
+        let start = position(&frame, "reply-79");
+        let end = position(&frame, "reply-80");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        assert_eq!(render_to_text(&mut app, 60, 16), frame);
+        let end = (end.0 + "reply-80: selected text".len() as u16 - 1, end.1);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), end);
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("reply-79: selected text\r\nreply-80: selected text"),
+        );
+    }
+
+    #[test]
+    fn held_transcript_cancels_when_its_pane_or_window_owner_changes() {
+        for change in 0..4 {
+            let mut app = reply();
+            app.current_tab_mut().pane_open = true;
+            let frame = render_to_text(&mut app, 60, 16);
+            let start = position(&frame, "reply-79");
+            let end = position(&frame, "reply-80");
+            mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+            mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+            assert!(app.text_selection.selected_text().is_some());
+            match change {
+                0 => app.pane_id = Some("replacement-pane".into()),
+                1 => app.window_id = Some("replacement-window".into()),
+                2 => app.owner_tab_id = Some("replacement-owner".into()),
+                _ => app.current_tab_mut().pane_open = false,
+            }
+            app.handle_event(AppEvent::RevealTick);
+            assert!(
+                app.text_selection.transcript.is_none() && app.transcript_frame.is_none(),
+                "owner change {change} must release the old painted document"
+            );
+        }
+    }
+
+    #[test]
+    fn clicking_completed_turns_keeps_their_exact_displayed_presentation() {
+        for width in [20, 60] {
+            for expanded in [false, true] {
+                for marker in [None, Some("TURN_MARKER".to_owned())] {
+                    let mut app = reply();
+                    app.current_tab_mut().messages.clear();
+                    app.current_tab_mut().completed_turns.push(CompletedTurn {
+                        prompt: "completed prompt".into(),
+                        details: vec![ChatMessage::Agent("completed answer".into())].into(),
+                        expanded,
+                        trailing_marker: marker.clone(),
+                    });
+                    let before = render_to_text(&mut app, width, 16);
+                    let start = position(&before, "completed");
+                    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+                    assert_eq!(
+                        render_to_text(&mut app, width, 16),
+                        before,
+                        "width={width}, expanded={expanded}, marker={marker:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn expanded_thought_copy_omits_wraps_and_gutters_but_preserves_source_breaks() {
+        let mut app = reply();
+        let source = format!("{}\n\n  CODE  preserved  \nOMEGA", "ALPHA ".repeat(12));
+        app.current_tab_mut().messages = vec![ChatMessage::Thought {
+            id: Default::default(),
+            text: source.clone(),
+            expanded: true,
+            duration_ms: None,
+        }]
+        .into();
+        let before = render_to_text(&mut app, 36, 16);
+        let start = position(&before, "ALPHA");
+        let end = position(&before, "OMEGA");
+        let end = (end.0 + 4, end.1);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        assert_eq!(render_to_text(&mut app, 36, 16), before);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), end);
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some(source.replace('\n', "\r\n").as_str())
+        );
+    }
+
+    #[test]
+    fn notice_and_error_copy_preserves_hard_breaks_without_wrap_indentation() {
+        let source = format!("{}\n\n  CODE  preserved  \nOMEGA", "ALPHA ".repeat(12));
+        let expected = source.replace('\n', "\r\n");
+        let mut copied = Vec::new();
+        for message in [
+            ChatMessage::Error(source.clone()),
+            ChatMessage::Notice {
+                kind: NoticeKind::Info,
+                text: source,
+            },
+        ] {
+            let mut app = reply();
+            app.current_tab_mut().messages = vec![message].into();
+            let before = render_to_text(&mut app, 36, 16);
+            let start = position(&before, "ALPHA");
+            let end = position(&before, "OMEGA");
+            let end = (end.0 + 4, end.1);
+            mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+            assert_eq!(render_to_text(&mut app, 36, 16), before);
+            mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+            mouse(&mut app, MouseEventKind::Up(MouseButton::Left), end);
+            copied.push(app.text_selection.selected_text());
+        }
+        assert_eq!(copied, vec![Some(expected.clone()), Some(expected)]);
+    }
+
+    #[test]
+    fn live_selection_tool_field_survives_changes_to_other_fields() {
+        for (select_query, replace_selected) in
+            [(true, false), (true, true), (false, false), (false, true)]
+        {
+            let mut app = reply();
+            app.current_tab_mut().messages.clear();
+            submit_test_prompt(&mut app, "inspect fields");
+            app.handle_event(AppEvent::ToolCall {
+                session_id: DEFAULT_TAB_ID.into(),
+                id: "field-selection".into(),
+                title: "OLD_HEADER".into(),
+                status: "InProgress".into(),
+                kind: ToolCallKind::Search,
+                query: Some(ToolCallOutput {
+                    text: "QUERY_SELECTED".into(),
+                    truncated: false,
+                }),
+                location: None,
+                location_is_command: false,
+                cwd: None,
+                output: Some(ToolCallOutput {
+                    text: "OLD_OUTPUT".into(),
+                    truncated: false,
+                }),
+                exit_code: None,
+                content: Vec::new(),
+                locations: Vec::new(),
+            });
+            app.current_tab_mut()
+                .expanded_completed_tool_calls
+                .insert("field-selection".into());
+            let frame = render_to_text(&mut app, 70, 24);
+            let selected = if select_query {
+                "QUERY_SELECTED"
+            } else {
+                "OLD_OUTPUT"
+            };
+            let first = position(&frame, selected);
+            let last = (first.0 + selected.len() as u16 - 1, first.1);
+            let (start, end) = if select_query {
+                (first, last)
+            } else {
+                (last, first)
+            };
+            mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+            mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+            mouse(&mut app, MouseEventKind::Up(MouseButton::Left), end);
+            assert_eq!(
+                app.text_selection.selected_text().as_deref(),
+                Some(selected)
+            );
+            app.handle_event(AppEvent::ToolCallUpdate {
+                session_id: DEFAULT_TAB_ID.into(),
+                id: "field-selection".into(),
+                title: Some("LATEST_HEADER".into()),
+                status: Some("Completed".into()),
+                kind: None,
+                query: (!select_query || replace_selected).then(|| ToolCallOutput {
+                    text: if select_query {
+                        "REPLACED_QUERY"
+                    } else {
+                        "OLD_OUTPUT\nLATEST_QUERY"
+                    }
+                    .into(),
+                    truncated: false,
+                }),
+                location: None,
+                location_is_command: false,
+                cwd: None,
+                output: Some(ToolCallOutput {
+                    text: if select_query {
+                        "QUERY_SELECTED\nLATEST_OUTPUT"
+                    } else if replace_selected {
+                        "REPLACED_OUTPUT\nLATEST_OUTPUT"
+                    } else {
+                        "OLD_OUTPUT\nLATEST_OUTPUT"
+                    }
+                    .into(),
+                    truncated: false,
+                }),
+                exit_code: None,
+                content: None,
+                locations: None,
+            });
+            let expected = (!replace_selected).then_some(selected);
+            assert_eq!(app.text_selection.selected_text().as_deref(), expected);
+            let latest = render_to_text(&mut app, 70, 24);
+            assert!(latest.contains("LATEST_HEADER"), "{latest}");
+            assert!(latest.contains("LATEST_OUTPUT"), "{latest}");
+            assert_eq!(app.text_selection.selected_text().as_deref(), expected);
+            assert!(!app.text_selection.was_copied());
+        }
+    }
+
+    #[test]
+    fn expanded_tool_copy_uses_displayed_sources_without_soft_wraps_or_gutters() {
+        let query = format!(
+            "QUERY_START {}\n\n  exact query  \nQUERY_END",
+            "alpha ".repeat(10)
+        );
+        let output = format!(
+            "RESULT_START {}\n\n  exact output  \nRESULT_END",
+            "beta ".repeat(10)
+        );
+        let mut copied = Vec::new();
+        let mut expected = Vec::new();
+        for kind in [ToolCallKind::Search, ToolCallKind::Read] {
+            let search = kind == ToolCallKind::Search;
+            let mut app = reply();
+            app.current_tab_mut().messages.clear();
+            app.current_tab_mut().completed_turns.push(CompletedTurn {
+                prompt: "tool request".into(),
+                details: vec![ChatMessage::ToolCall {
+                    id: "selection-tool".into(),
+                    title: "Inspect".into(),
+                    status: "Completed".into(),
+                    kind,
+                    query: search.then(|| ToolCallOutput {
+                        text: query.clone(),
+                        truncated: false,
+                    }),
+                    location: None,
+                    location_is_command: false,
+                    cwd: None,
+                    output: search.then(|| ToolCallOutput {
+                        text: output.clone(),
+                        truncated: false,
+                    }),
+                    exit_code: None,
+                    content: vec![ToolCallContent::Text(ToolCallOutput {
+                        text: if search {
+                            "HIDDEN_TOOL_PROGRESS".into()
+                        } else {
+                            output.clone()
+                        },
+                        truncated: false,
+                    })],
+                    locations: Vec::new(),
+                }]
+                .into(),
+                expanded: true,
+                trailing_marker: None,
+            });
+            assert!(app.current_tab_mut().toggle_completed_tool_call(0, 0));
+            let before = render_to_text(&mut app, 36, 30);
+            assert!(!before.contains("HIDDEN_TOOL_PROGRESS"));
+            let start = position(
+                &before,
+                if search {
+                    "QUERY_START"
+                } else {
+                    "RESULT_START"
+                },
+            );
+            let end = position(&before, "RESULT_END");
+            let end = (end.0 + "RESULT_END".len() as u16 - 1, end.1);
+            mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+            assert_eq!(render_to_text(&mut app, 36, 30), before);
+            mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+            mouse(&mut app, MouseEventKind::Up(MouseButton::Left), end);
+            copied.push(app.text_selection.selected_text());
+            expected.push(Some(
+                if search {
+                    format!("{query}\n{output}")
+                } else {
+                    output.clone()
+                }
+                .replace('\n', "\r\n"),
+            ));
+        }
+        assert_eq!(copied, expected);
+    }
+
+    #[test]
+    fn expanded_tool_copy_retains_visible_omission_without_copying_hidden_output() {
+        let mut app = reply();
+        app.current_tab_mut().messages.clear();
+        app.current_tab_mut().completed_turns.push(CompletedTurn {
+            prompt: "tool request".into(),
+            details: vec![ChatMessage::ToolCall {
+                id: "capped-tool".into(),
+                title: "Inspect".into(),
+                status: "Completed".into(),
+                kind: ToolCallKind::Read,
+                query: None,
+                location: None,
+                location_is_command: false,
+                cwd: None,
+                output: Some(ToolCallOutput {
+                    text: (1..=30)
+                        .map(|index| format!("VISIBLE-{index:02}"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    truncated: false,
+                }),
+                exit_code: None,
+                content: Vec::new(),
+                locations: Vec::new(),
+            }]
+            .into(),
+            expanded: true,
+            trailing_marker: None,
+        });
+        assert!(app.current_tab_mut().toggle_completed_tool_call(0, 0));
+        let before = render_to_text(&mut app, 40, 28);
+        assert!(!before.contains("VISIBLE-18"));
+        let start = position(&before, "…");
+        let end = position(&before, "VISIBLE-30");
+        let end = (end.0 + "VISIBLE-30".len() as u16 - 1, end.1);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), end);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), end);
+        let expected = std::iter::once("…".to_owned())
+            .chain((19..=30).map(|index| format!("VISIBLE-{index:02}")))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        assert_eq!(app.text_selection.selected_text(), Some(expected));
+    }
+
+    #[test]
+    fn repeated_selection_reuses_completed_raw_sources_and_releases_the_held_document() {
+        let mut app = reply();
+        app.render_agent_markdown = false;
+        app.current_tab_mut().messages.clear();
+        for index in 0..100 {
+            app.current_tab_mut().completed_turns.push(CompletedTurn {
+                prompt: format!("request-{index:02}"),
+                details: vec![ChatMessage::Agent(format!(
+                    "body-{index:02} {}",
+                    "history ".repeat(30)
+                ))]
+                .into(),
+                expanded: true,
+                trailing_marker: None,
+            });
+        }
+        let frame = render_to_text(&mut app, 60, 16);
+        let start = position(&frame, "body-99");
+        crate::transcript_selection::take_work();
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        let first = crate::transcript_selection::take_work();
+        assert!(first.source_bytes > 24_000, "{first:?}");
+        let held = Arc::downgrade(&app.text_selection.transcript.as_ref().unwrap().document);
+        app.clear_text_selection();
+        render_to_text(&mut app, 60, 16);
+        assert!(
+            held.upgrade().is_none(),
+            "clearing must release the held document after repaint"
+        );
+        crate::transcript_selection::take_work();
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), start);
+        assert_eq!(
+            crate::transcript_selection::take_work().source_bytes,
+            0,
+            "a repeated gesture must share completed source revisions"
+        );
+    }
+}
+
+#[test]
+fn render_prompt_queue_automatically_shows_count_and_preserves_active_output() {
+    let _locale = crate::test_support::lock_locale();
+    let mut app = test_app();
+    app.state = ConnectionState::Connected;
+    app.current_tab_mut().session_id = Some(DEFAULT_TAB_ID.into());
+    app.session_to_tab
+        .insert(DEFAULT_TAB_ID.into(), DEFAULT_TAB_ID.into());
+    app.current_tab_mut().input = "active request".into();
+    app.handle_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    let active_prompt_id = app.current_tab().turn.prompt_id();
+    app.handle_event(AppEvent::AgentMessageChunk {
+        session_id: DEFAULT_TAB_ID.into(),
+        text: "ACTIVE_QUEUE_REPLY_XYZ".into(),
+    });
+    app.current_tab_mut().reveal_chars = "ACTIVE_QUEUE_REPLY_XYZ".chars().count();
+    app.current_tab_mut().input = "QUEUED_REQUEST_XYZ".into();
+    app.handle_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+
+    let header = t!("queue.header_one", count = 1);
+    let rendered = render_to_text(&mut app, 120, 24);
+    assert!(
+        rendered.contains(header.as_ref()),
+        "pending work must appear without a command:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("ACTIVE_QUEUE_REPLY_XYZ"),
+        "active output was hidden:\n{rendered}"
+    );
+    assert!(!rendered.contains("Enter: queue"));
+    assert!(!rendered.contains("/queue"));
+    assert!(rendered.contains(t!("queue.enqueued").as_ref()));
+    assert!(!rendered.contains("QUEUED_REQUEST_XYZ"));
+    let input_row = app.input_dialog_area.unwrap().y as usize;
+    assert!(rendered
+        .lines()
+        .nth(input_row - 1)
+        .unwrap()
+        .contains(header.as_ref()));
+    assert!(!rendered.contains("Alt+R"));
+    assert!(!rendered.contains("Alt+S"));
+    assert!(!rendered.contains("Alt+D"));
+    assert_eq!(app.current_tab().turn.prompt_id(), active_prompt_id);
+
+    let (responder, _response) = tokio::sync::oneshot::channel();
+    app.handle_event(AppEvent::PermissionRequest {
+        session_id: DEFAULT_TAB_ID.into(),
+        tool_call_id: "queue-permission".into(),
+        description: "QUEUE_PERMISSION_XYZ".into(),
+        title: "QUEUE_PERMISSION_XYZ".into(),
+        kind_label: None,
+        target: None,
+        target_is_command: false,
+        options: vec![PermOption {
+            id: "allow-once".into(),
+            name: "Allow once".into(),
+            kind: "AllowOnce".into(),
+        }],
+        responder,
+    });
+    let modal = render_to_text(&mut app, 120, 24);
+    assert!(
+        modal.contains("QUEUE_PERMISSION_XYZ"),
+        "permission card must remain visible:\n{modal}"
+    );
+    assert!(
+        !modal.contains("Enter: queue"),
+        "modal must not advertise Enter to queue:\n{modal}"
+    );
+    assert_eq!(app.current_tab().prompt_queue.entries.len(), 1);
+    assert_eq!(app.current_tab().turn.prompt_id(), active_prompt_id);
+}
+
+#[test]
+fn render_prompt_queue_stays_pinned_while_chat_scrolls() {
+    use crossterm::event::{MouseEvent, MouseEventKind};
+
+    let _locale = crate::test_support::lock_locale();
+    let mut app = test_app();
+    app.state = ConnectionState::Connected;
+    app.current_tab_mut().config_pending_id = Some("mode".into());
+    for index in 0..60 {
+        app.current_tab_mut()
+            .messages
+            .push(ChatMessage::Agent(format!("SCROLL_HISTORY_{index:02}")));
+    }
+    for text in ["PINNED_FIRST", "PINNED_SECOND"] {
+        app.current_tab_mut().input = text.into();
+        app.handle_event(AppEvent::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+    }
+    app.current_tab_mut().input = "draft stays editable".into();
+    app.current_tab_mut().cursor_pos = "draft stays editable".len();
+    let before = render_to_text(&mut app, 80, 16);
+    let input_area = app.input_dialog_area.unwrap();
+    let queue_start = input_area.y as usize - 1;
+    assert!(before
+        .lines()
+        .nth(queue_start)
+        .unwrap()
+        .contains(t!("queue.header", count = 2).as_ref()));
+    assert!(!before.contains("PINNED_FIRST"));
+    assert!(!before.contains("PINNED_SECOND"));
+    for _ in 0..5 {
+        app.handle_event(AppEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        }));
+    }
+    let after = render_to_text(&mut app, 80, 16);
+    assert!(app.current_tab().chat_scroll.offset > 0);
+    assert_eq!(app.input_dialog_area, Some(input_area));
+    assert_ne!(
+        before.lines().take(queue_start).collect::<Vec<_>>(),
+        after.lines().take(queue_start).collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        before.lines().skip(queue_start).collect::<Vec<_>>(),
+        after.lines().skip(queue_start).collect::<Vec<_>>(),
+    );
+    assert!(!after.contains("PINNED_FIRST"));
+    assert!(!after.contains("PINNED_SECOND"));
+    assert_eq!(app.current_tab().input, "draft stays editable");
+}
+
+#[test]
+fn render_prompt_queue_retains_stopped_inputs_until_explicit_discard() {
+    let _locale = crate::test_support::lock_locale();
+    let mut app = test_app();
+    app.state = ConnectionState::Connected;
+    app.current_tab_mut().session_id = Some(DEFAULT_TAB_ID.into());
+    app.session_to_tab
+        .insert(DEFAULT_TAB_ID.into(), DEFAULT_TAB_ID.into());
+    for text in ["ACTIVE_FIRST", "WAITING_SECOND", "WAITING_THIRD"] {
+        app.current_tab_mut().input = text.into();
+        app.handle_event(AppEvent::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+    }
+    assert_eq!(app.pending_input_previews().count(), 2);
+    app.handle_event(AppEvent::AgentMessageEnd {
+        session_id: DEFAULT_TAB_ID.into(),
+    });
+    assert_eq!(
+        app.pending_input_previews().collect::<Vec<_>>(),
+        ["1. WAITING_THIRD"]
+    );
+    let rendered = render_to_text(&mut app, 80, 16);
+    assert!(rendered.contains(t!("queue.header_one", count = 1).as_ref()));
+    let input_row = app.input_dialog_area.unwrap().y as usize;
+    assert!(rendered
+        .lines()
+        .nth(input_row - 1)
+        .unwrap()
+        .contains(t!("queue.header_one", count = 1).as_ref()));
+    assert!(!rendered.contains("WAITING_THIRD"));
+    app.current_tab_mut().input = "/stop".into();
+    app.handle_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(app.pending_input_previews().count(), 1);
+    let stopped = render_to_text(&mut app, 80, 16);
+    assert!(!stopped.contains("WAITING_THIRD"));
+    assert!(!stopped.contains(t!("queue.paused_header", count = 1).as_ref()));
+    assert!(!stopped.contains("Alt+S"));
+    assert!(!stopped.contains("Alt+D"));
+    assert!(stopped.contains(t!("queue.header_one", count = 1).as_ref()));
+    app.discard_pending_inputs();
+    assert_eq!(app.pending_input_previews().count(), 0);
+    let discarded = render_to_text(&mut app, 80, 16);
+    assert!(!discarded.contains("WAITING_THIRD"));
+}
+
+#[test]
+fn render_prompt_queue_excludes_unblocked_autofix_preparation() {
+    let _locale = crate::test_support::lock_locale();
+    for typed in [false, true] {
+        let mut app = test_app();
+        app.state = ConnectionState::Connected;
+        app.show_welcome_hint = false;
+        app.source_session_id = Some("failed-source".into());
+        if typed {
+            app.current_tab_mut()
+                .replace_input("/fix investigate".into());
+            app.handle_event(AppEvent::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )));
+        } else {
+            app.enqueue_autofix(DEFAULT_TAB_ID, "failed-source", "AUTOMATIC_FAILURE", false);
+        }
+        let preparing = render_to_text(&mut app, 100, 20);
+        assert!(!preparing.contains(t!("queue.header_one", count = 1).as_ref()));
+        assert!(!preparing.contains(t!("queue.enqueued").as_ref()));
+        complete_autofix_capture(&mut app, DEFAULT_TAB_ID);
+        app.current_tab_mut()
+            .replace_input("WAITING_FOLLOWER".into());
+        app.handle_event(AppEvent::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        let waiting = render_to_text(&mut app, 100, 20);
+        assert!(waiting.contains(t!("queue.header_one", count = 1).as_ref()));
+        assert!(!waiting.contains("WAITING_FOLLOWER"));
+    }
+}
+
+#[test]
+fn render_prompt_queue_includes_automatic_requests_while_connecting() {
+    let _locale = crate::test_support::lock_locale();
+    let mut app = test_app();
+    app.state = ConnectionState::Connecting("copilot".into());
+    app.enqueue_autofix(DEFAULT_TAB_ID, "failed-source", "AUTOMATIC_FAILURE", false);
+    let preparing = render_to_text(&mut app, 100, 20);
+    assert!(!preparing.contains(t!("queue.header_one", count = 1).as_ref()));
+    complete_autofix_capture(&mut app, DEFAULT_TAB_ID);
+    let automatic = render_to_text(&mut app, 100, 20);
+    assert!(automatic.contains(t!("queue.header_one", count = 1).as_ref()));
+    assert!(!automatic.contains("AUTOMATIC_FAILURE"));
+    assert!(!automatic.contains(t!("queue.enqueued").as_ref()));
+
+    app.current_tab_mut().input = "MANUAL_REQUEST".into();
+    app.handle_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    let mixed = render_to_text(&mut app, 100, 20);
+    let input_row = app.input_dialog_area.unwrap().y as usize;
+    assert!(mixed
+        .lines()
+        .nth(input_row - 1)
+        .unwrap()
+        .contains(t!("queue.header", count = 2).as_ref()));
+    assert!(!mixed.contains("MANUAL_REQUEST"));
+    assert!(!mixed.contains("AUTOMATIC_FAILURE"));
+    assert!(!mixed.contains("Alt+R"));
+    assert!(app.current_tab().turn.is_idle());
+}
+
+#[test]
+fn render_prompt_queue_fits_small_panes_without_previews() {
+    let _locale = crate::test_support::lock_locale();
+    let mut app = test_app();
+    app.state = ConnectionState::Connected;
+    app.current_tab_mut().config_pending_id = Some("mode".into());
+    for index in 0..32 {
+        app.current_tab_mut().input = format!("PINNED_{index}\n\u{202e}long preview");
+        app.handle_event(AppEvent::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+    }
+    for width in [1, 2, 8, 16, 80] {
+        for height in [1, 2, 3, 4, 6, 8, 16] {
+            let rendered = render_to_text(&mut app, width, height);
+            assert!(!rendered.contains('\u{202e}'));
+            let input = app.input_dialog_area.unwrap();
+            assert!(input.bottom() <= height);
+            assert_eq!(app.current_tab().prompt_queue.entries.len(), 32);
+        }
+    }
+    let rendered = render_to_text(&mut app, 40, 8);
+    let input_row = app.input_dialog_area.unwrap().y as usize;
+    assert!(rendered
+        .lines()
+        .nth(input_row - 1)
+        .unwrap()
+        .contains(t!("queue.header", count = 32).as_ref()));
+    assert!(!rendered.contains("PINNED_"));
+    let compact = render_to_text(&mut app, 60, 5);
+    assert!(compact.contains(t!("queue.header", count = 32).as_ref()));
+}
+
+#[test]
+fn render_connecting_input_has_no_queue_hint() {
+    let _locale = crate::test_support::lock_locale();
+    let mut app = test_app();
+    app.state = ConnectionState::Connecting("copilot".into());
+    let rendered = render_to_text(&mut app, 120, 24);
+    assert!(!rendered.contains("Enter: queue"));
+    assert!(!rendered.contains(t!("queue.header", count = 0).as_ref()));
 }
 
 /// Render (C134 "Hooks off behavior is safe"): with session management OFF — no tracked
@@ -12148,6 +17292,804 @@ fn diagnostic_setup_options_route_auth_by_agent() {
     );
 }
 
+#[test]
+fn authentication_setup_subtitle_matches_selected_actions() {
+    let _locale = crate::test_support::lock_locale();
+    rust_i18n::set_locale("en-US");
+    for agent_id in ["claude", "codex", "opencode"] {
+        let mut app = test_app();
+        app.current_agent_id = agent_id.into();
+        app.handle_event(AppEvent::AcpAuthenticationMethods {
+            agent_id: agent_id.into(),
+            source: app.current_agent_source.clone(),
+            methods: vec![agent_client_protocol::schema::v1::AuthMethod::Agent(
+                agent_client_protocol::schema::v1::AuthMethodAgent::new(
+                    "external-account",
+                    "Existing account",
+                ),
+            )],
+        });
+        app.handle_event(AppEvent::AgentError {
+            session_id: None,
+            failure: crate::protocol::acp::failure::AgentFailure::AuthRequired {
+                message: "Sign in required".into(),
+            },
+            message: "Sign in required".into(),
+        });
+
+        let setup = app.setup.as_ref().expect("authentication setup");
+        assert!(matches!(
+            setup.options.as_slice(),
+            [SetupOption::Retry, SetupOption::ChooseAgentSource]
+        ));
+        assert_eq!(
+            setup.subtitle,
+            format!(
+                "{} {} {}",
+                t!(
+                    "setup.subtitle.authentication_required",
+                    agent = crate::agent_registry::lookup_profile_by_id(agent_id).display_name
+                ),
+                t!("setup.auth.external_sign_in"),
+                "To switch agents, go to Intelligent Terminal Settings > Agent.",
+            ),
+            "{agent_id} must describe external sign-in when only external retry is offered"
+        );
+        assert!(
+            !render_to_text(&mut app, 140, 20).contains("Select a sign-in method"),
+            "the external-login screen must not advertise a method picker"
+        );
+    }
+}
+
+#[test]
+fn authentication_setup_shares_sign_in_content_for_device_and_protocol_flows() {
+    let _locale = crate::test_support::lock_locale();
+    rust_i18n::set_locale("en-US");
+    for agent_id in ["copilot", "antigravity", "gemini", "custom:example"] {
+        for source in [
+            crate::agent_source::AgentSource::Host,
+            crate::agent_source::AgentSource::Wsl {
+                distro: "ExampleDistro".into(),
+            },
+        ] {
+            let mut app = test_app();
+            app.current_agent_id = agent_id.into();
+            app.current_agent_source = source.clone();
+            app.acp_auth_methods = vec![agent_client_protocol::schema::v1::AuthMethod::Agent(
+                agent_client_protocol::schema::v1::AuthMethodAgent::new(
+                    "advertised",
+                    "Advertised method",
+                ),
+            )];
+            app.handle_event(AppEvent::AgentError {
+                session_id: None,
+                failure: crate::protocol::acp::failure::AgentFailure::AuthRequired {
+                    message: "Sign in required".into(),
+                },
+                message: "Sign in required".into(),
+            });
+            let setup = app.setup.as_ref().unwrap();
+            assert!(matches!(
+                setup.options.as_slice(),
+                [SetupOption::SignIn { agent_id: offered, .. }, SetupOption::ChooseAgentSource]
+                    if offered == agent_id
+            ));
+            assert_eq!(setup.preflight.agent_id, agent_id);
+            assert_eq!(
+                setup.subtitle,
+                format!(
+                    "{} {} {}",
+                    t!(
+                        "setup.subtitle.authentication_required",
+                        agent = crate::agent_registry::lookup_profile_by_id(agent_id).display_name
+                    ),
+                    t!("setup.auth.sign_in"),
+                    "To switch agents, go to Intelligent Terminal Settings > Agent.",
+                )
+            );
+            assert_eq!(app.current_agent_source, source);
+            assert!(
+                !render_to_text(&mut app, 140, 20).contains("Select a sign-in method"),
+                "initial SignIn is not the method picker"
+            );
+        }
+    }
+}
+
+#[test]
+fn authentication_setup_requires_usable_methods_before_offering_protocol_sign_in() {
+    let _locale = crate::test_support::lock_locale();
+    rust_i18n::set_locale("en-US");
+    for agent_id in ["antigravity", "gemini", "custom:example"] {
+        for methods in [
+            vec![],
+            vec![agent_client_protocol::schema::v1::AuthMethod::Agent(
+                agent_client_protocol::schema::v1::AuthMethodAgent::new("", "Invalid method"),
+            )],
+        ] {
+            let mut app = test_app();
+            app.current_agent_id = agent_id.into();
+            app.acp_auth_methods = methods;
+            let (options, subtitle) = app.authentication_setup_presentation(agent_id);
+            assert!(matches!(
+                options.as_slice(),
+                [SetupOption::RetryConnection, SetupOption::ChooseAgentSource]
+            ));
+            assert_eq!(
+                subtitle,
+                format!(
+                    "{} {}",
+                    t!(
+                        "setup.subtitle.authentication_required",
+                        agent = crate::agent_registry::lookup_profile_by_id(agent_id).display_name
+                    ),
+                    "To switch agents, go to Intelligent Terminal Settings > Agent.",
+                ),
+                "no instructions for an unavailable authentication action"
+            );
+        }
+    }
+    let app = test_app();
+    assert!(matches!(
+        app.authentication_setup_presentation("copilot").0[0],
+        SetupOption::SignIn { .. }
+    ));
+}
+
+#[test]
+fn authentication_setup_recovery_reuses_initial_actions_and_content() {
+    let _locale = crate::test_support::lock_locale();
+    rust_i18n::set_locale("en-US");
+    for agent_id in [
+        "copilot",
+        "antigravity",
+        "gemini",
+        "codex",
+        "custom:example",
+    ] {
+        let mut app = test_app();
+        app.current_agent_id = agent_id.into();
+        app.acp_auth_methods = vec![agent_client_protocol::schema::v1::AuthMethod::Agent(
+            agent_client_protocol::schema::v1::AuthMethodAgent::new("advertised", "Method"),
+        )];
+        app.handle_event(AppEvent::AgentError {
+            session_id: None,
+            failure: crate::protocol::acp::failure::AgentFailure::AuthRequired {
+                message: "Sign in required".into(),
+            },
+            message: "Sign in required".into(),
+        });
+        let initial = render_to_text(&mut app, 140, 20);
+        app.show_signin_setup_screen_with_status(
+            agent_id,
+            agent_status_for_test(
+                agent_id,
+                crate::agent_registry::lookup_profile_by_id(agent_id).display_name,
+                true,
+            ),
+        );
+        assert_eq!(render_to_text(&mut app, 140, 20), initial);
+        assert_eq!(app.setup.as_ref().unwrap().preflight.agent_id, agent_id);
+    }
+}
+
+#[test]
+fn authentication_setup_missing_cli_recovery_does_not_advertise_sign_in() {
+    let _locale = crate::test_support::lock_locale();
+    let mut app = test_app();
+    app.current_agent_id = "copilot".into();
+    app.current_tab_mut()
+        .messages
+        .push(ChatMessage::Error("Previous authentication failure".into()));
+    app.show_signin_setup_screen_with_status(
+        "copilot",
+        agent_status_for_test("copilot", "GitHub Copilot", false),
+    );
+    let setup = app.setup.as_ref().unwrap();
+    assert_eq!(setup.reason, SetupReason::AgentMissing);
+    assert!(matches!(setup.preflight.cli_status, CheckStatus::Failed(_)));
+    assert!(!setup
+        .options
+        .iter()
+        .any(|option| matches!(option, SetupOption::SignIn { .. })));
+    assert!(setup
+        .options
+        .iter()
+        .any(|option| matches!(option, SetupOption::Recheck)));
+    assert!(!app
+        .current_tab()
+        .messages
+        .iter()
+        .any(|message| matches!(message, ChatMessage::Error(_))));
+}
+
+#[test]
+fn authentication_setup_missing_acp_recovery_keeps_source_bootstrap() {
+    let _locale = crate::test_support::lock_locale();
+    rust_i18n::set_locale("en-US");
+    for source in [
+        crate::agent_source::AgentSource::Host,
+        crate::agent_source::AgentSource::Wsl {
+            distro: "ExampleDistro".into(),
+        },
+    ] {
+        for available in [true, false] {
+            let mut app = test_app();
+            app.current_agent_id = "antigravity".into();
+            app.current_agent_source = source.clone();
+            let mut status = agent_status_for_test("antigravity", "Google Antigravity", false);
+            status.auto_installable = available;
+
+            app.show_signin_setup_screen_with_status("antigravity", status);
+
+            let setup = app.setup.as_ref().unwrap();
+            assert_eq!(setup.reason, SetupReason::AgentMissing);
+            assert_eq!(setup.preflight.acp_bootstrap_available, available);
+            assert_eq!(
+                setup.options.iter().any(|option| matches!(
+                    option,
+                    SetupOption::Install { agent_id, .. } if agent_id == "antigravity"
+                )),
+                available
+            );
+            assert!(!setup
+                .options
+                .iter()
+                .any(|option| matches!(option, SetupOption::SignIn { .. })));
+            if available {
+                assert_eq!(
+                    setup.subtitle,
+                    t!("setup.subtitle.acp_missing", agent = "Google Antigravity")
+                );
+            }
+            assert_eq!(app.current_agent_source, source);
+        }
+    }
+}
+
+#[test]
+fn authentication_setup_wsl_escape_and_timeout_keep_device_sign_in_available() {
+    let _locale = crate::test_support::lock_locale();
+    rust_i18n::set_locale("en-US");
+    let mut app = test_app();
+    app.current_agent_id = "copilot".into();
+    let source = crate::agent_source::AgentSource::Wsl {
+        distro: "ExampleDistro".into(),
+    };
+    app.current_agent_source = source.clone();
+    app.mode = AppMode::Auth;
+    app.auth = Some(AuthState {
+        agent_id: "copilot".into(),
+        agent_name: "GitHub Copilot".into(),
+        login_command: "wsl.exe -d ExampleDistro -- copilot login".into(),
+        checking: false,
+        status_message: String::new(),
+        enterprise_mode: false,
+        enterprise_host: String::new(),
+    });
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    let escaped = render_to_text(&mut app, 140, 20);
+    assert!(matches!(
+        app.setup.as_ref().unwrap().options[0],
+        SetupOption::SignIn { .. }
+    ));
+    app.mode = AppMode::Chat;
+    app.setup = None;
+    app.state = ConnectionState::Connecting("reconnecting".into());
+    app.auth_recovery_state = AuthRecoveryState::Connecting;
+    app.handle_event(AppEvent::AuthRecoveryTimedOut {
+        agent_id: "copilot".into(),
+        generation: app.auth_recovery_generation,
+    });
+    assert_eq!(render_to_text(&mut app, 140, 20), escaped);
+    assert_eq!(app.current_agent_source, source);
+}
+
+#[test]
+fn protocol_auth_onboarding_offers_product_sign_in_instead_of_external_retry() {
+    for (id, name) in [("antigravity", "Google Antigravity"), ("gemini", "Gemini")] {
+        let status = agent_status_for_test(id, name, true);
+        let options =
+            build_setup_options_with_uncertainty(&SetupReason::AgentError, Some(&status), false);
+        assert!(
+            options.iter().any(|option| matches!(
+                option, SetupOption::SignIn { agent_id, .. } if agent_id == id
+            )),
+            "{id} must offer a real product sign-in action, not an external-login retry"
+        );
+        assert!(!options
+            .iter()
+            .any(|option| matches!(option, SetupOption::Retry)));
+    }
+}
+
+#[test]
+fn protocol_auth_onboarding_copilot_login_preserves_selected_wsl_source() {
+    let mut app = test_app();
+    app.current_agent_source = crate::agent_source::AgentSource::Wsl {
+        distro: "Ubuntu-24.04".into(),
+    };
+    app.show_copilot_auth_screen();
+    let command = &app.auth.as_ref().unwrap().login_command;
+    assert!(command.contains("wsl.exe"), "{command}");
+    assert!(command.contains("Ubuntu-24.04"), "{command}");
+    assert!(!command.contains("-u root"), "{command}");
+}
+
+#[test]
+fn protocol_auth_onboarding_selects_advertised_method_and_cancels_without_quitting() {
+    let _locale = crate::test_support::lock_locale();
+    let mut app = test_app();
+    app.current_agent_id = "antigravity".into();
+    app.current_agent_source = crate::agent_source::AgentSource::Wsl {
+        distro: "Ubuntu-24.04".into(),
+    };
+    app.handle_event(AppEvent::AcpAuthenticationMethods {
+        agent_id: "antigravity".into(),
+        source: app.current_agent_source.clone(),
+        methods: vec![agent_client_protocol::schema::v1::AuthMethod::Agent(
+            agent_client_protocol::schema::v1::AuthMethodAgent::new(
+                "oauth-personal",
+                "Personal OAuth",
+            ),
+        )],
+    });
+    app.handle_event(AppEvent::AgentError {
+        session_id: None,
+        failure: crate::protocol::acp::failure::AgentFailure::AuthRequired {
+            message: "No authentication method selected".into(),
+        },
+        message: "No authentication method selected".into(),
+    });
+    assert!(matches!(
+        app.setup.as_ref().unwrap().options[0],
+        SetupOption::SignIn { .. }
+    ));
+    app.handle_setup_enter(app.setup.as_ref().unwrap().options[0].clone());
+    assert!(matches!(
+        &app.setup.as_ref().unwrap().options[0],
+        SetupOption::Authenticate { method_id, .. } if method_id == "oauth-personal"
+    ));
+    app.handle_setup_enter(app.setup.as_ref().unwrap().options[0].clone());
+    let attempt = app
+        .pending_acp_authentication
+        .as_ref()
+        .unwrap()
+        .attempt
+        .clone();
+    assert_eq!(attempt.method_id.0.as_ref(), "oauth-personal");
+    assert_eq!(
+        app.pending_acp_authentication.as_ref().unwrap().source,
+        app.current_agent_source
+    );
+    assert!(app.setup.as_ref().unwrap().is_busy());
+    app.handle_setup_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(attempt.cancelled.is_cancelled());
+    assert!(!app.should_quit);
+    assert!(!app.acp_authentication_pending());
+    assert_eq!(app.setup.as_ref().unwrap().phase, SetupPhase::Ready);
+    assert_eq!(
+        app.setup.as_ref().unwrap().subtitle,
+        format!(
+            "{} {} {}",
+            t!(
+                "setup.subtitle.authentication_required",
+                agent = "Google Antigravity"
+            ),
+            t!("setup.auth.select_method"),
+            "To switch agents, go to Intelligent Terminal Settings > Agent.",
+        )
+    );
+}
+
+#[test]
+fn authentication_setup_connection_failure_only_offers_supported_recovery() {
+    let _locale = crate::test_support::lock_locale();
+    rust_i18n::set_locale("en-US");
+    for agent_id in ["copilot", "codex", "antigravity", "custom:example"] {
+        let mut app = test_app();
+        app.current_agent_id = agent_id.into();
+        app.acp_auth_methods = vec![agent_client_protocol::schema::v1::AuthMethod::Agent(
+            agent_client_protocol::schema::v1::AuthMethodAgent::new("advertised", "Method"),
+        )];
+        app.show_connection_failure_setup("Unable to reconnect".into());
+        let setup = app.setup.as_ref().unwrap();
+        let protocol_sign_in = agent_id == "antigravity" || agent_id.starts_with("custom:");
+        assert_eq!(
+            matches!(setup.options[0], SetupOption::SignIn { .. }),
+            protocol_sign_in,
+            "a non-auth connection failure must retain RetryConnection for {agent_id}"
+        );
+        if protocol_sign_in {
+            assert!(setup.subtitle.contains(t!("setup.auth.sign_in").as_ref()));
+            assert!(setup
+                .subtitle
+                .ends_with("To switch agents, go to Intelligent Terminal Settings > Agent."));
+            assert!(setup.subtitle.starts_with(
+                t!(
+                    "setup.subtitle.connection_failed",
+                    agent = crate::agent_registry::lookup_profile_by_id(agent_id).display_name
+                )
+                .as_ref()
+            ));
+        } else {
+            assert!(matches!(setup.options[0], SetupOption::RetryConnection));
+            assert_eq!(
+                setup.subtitle,
+                t!(
+                    "setup.subtitle.connection_failed",
+                    agent = crate::agent_registry::lookup_profile_by_id(agent_id).display_name
+                )
+                .into_owned()
+            );
+        }
+        assert!(matches!(
+            &setup.phase,
+            SetupPhase::Failed {
+                kind: SetupFailureKind::Connection,
+                message
+            } if message == "Unable to reconnect"
+        ));
+    }
+}
+
+#[test]
+fn authentication_setup_custom_retry_preserves_resolved_command_and_source() {
+    let _locale = crate::test_support::lock_locale();
+    for source in [
+        crate::agent_source::AgentSource::Host,
+        crate::agent_source::AgentSource::Wsl {
+            distro: "ExampleDistro".into(),
+        },
+    ] {
+        let mut app = test_app();
+        let command = "example-acp --stdio --workspace \"Example Project\"";
+        app.current_agent_id = "custom:example".into();
+        app.current_agent_source = source.clone();
+        app.set_master_pipe_acp_params(
+            "example-master-pipe".into(),
+            command.into(),
+            Some("custom:example".into()),
+            None,
+            None,
+            source.clone(),
+            None,
+            Some("owner-tab".into()),
+            Arc::clone(&app.shell_mgr),
+            true,
+        );
+        app.show_connection_failure_setup("Unable to reconnect".into());
+        assert_eq!(
+            app.setup.as_ref().unwrap().preflight.agent_id,
+            "custom:example"
+        );
+        app.handle_setup_enter(SetupOption::RetryConnection);
+        let params = app.deferred_acp.as_ref().unwrap();
+        assert_eq!(params.agent_cmd, command);
+        assert_eq!(params.agent_id.as_deref(), Some("custom:example"));
+        assert_eq!(params.agent_source, source);
+        assert_eq!(app.current_agent_source, source);
+        assert!(app.reconnect_after_transport_retired);
+        assert!(!app.pending_acp_start);
+        app.handle_event(AppEvent::AgentTransportRetired);
+        assert!(app.pending_acp_start);
+        assert!(matches!(
+            app.setup.as_ref().unwrap().phase,
+            SetupPhase::Reconnecting
+        ));
+    }
+}
+
+#[test]
+fn authentication_setup_picker_keeps_only_usable_methods_and_shared_guidance() {
+    let _locale = crate::test_support::lock_locale();
+    rust_i18n::set_locale("en-US");
+    let mut app = test_app();
+    app.current_agent_id = "custom:example".into();
+    app.acp_auth_methods = vec![
+        agent_client_protocol::schema::v1::AuthMethod::Agent(
+            agent_client_protocol::schema::v1::AuthMethodAgent::new("", "Invalid method"),
+        ),
+        agent_client_protocol::schema::v1::AuthMethod::Agent(
+            agent_client_protocol::schema::v1::AuthMethodAgent::new("advertised", "Valid method"),
+        ),
+    ];
+    app.show_signin_setup_screen("custom:example".into());
+    app.handle_setup_enter(app.setup.as_ref().unwrap().options[0].clone());
+    let setup = app.setup.as_ref().unwrap();
+    assert!(matches!(
+        setup.options.as_slice(),
+        [SetupOption::Authenticate { method_id, .. }, SetupOption::ChooseAgentSource]
+            if method_id == "advertised"
+    ));
+    assert_eq!(
+        setup.subtitle,
+        format!(
+            "{} {} {}",
+            t!("setup.subtitle.authentication_required", agent = "Agent"),
+            t!("setup.auth.select_method"),
+            "To switch agents, go to Intelligent Terminal Settings > Agent.",
+        )
+    );
+    let text = render_to_text(&mut app, 140, 20);
+    assert!(text.contains("Valid method"));
+    assert!(!text.contains("Invalid method"));
+    assert!(!text.contains(t!("setup.auth.sign_in").as_ref()));
+    let wrapped_text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(wrapped_text.contains("To switch agents, go to Intelligent Terminal Settings > Agent."));
+}
+
+#[test]
+fn protocol_auth_onboarding_ignores_foreign_source_methods_and_late_cancelled_links() {
+    let mut app = test_app();
+    app.current_agent_id = "antigravity".into();
+    app.current_agent_source = crate::agent_source::AgentSource::Wsl {
+        distro: "Ubuntu-24.04".into(),
+    };
+    app.handle_event(AppEvent::AcpAuthenticationMethods {
+        agent_id: "antigravity".into(),
+        source: crate::agent_source::AgentSource::Host,
+        methods: vec![agent_client_protocol::schema::v1::AuthMethod::Agent(
+            agent_client_protocol::schema::v1::AuthMethodAgent::new("foreign", "Foreign"),
+        )],
+    });
+    assert!(app.acp_auth_methods.is_empty());
+    // No active attempt means this untrusted late link cannot open a browser.
+    app.handle_event(AppEvent::AcpAuthenticationBrowser {
+        attempt_id: uuid::Uuid::new_v4(),
+        url: "file:///must-not-open".into(),
+    });
+    assert!(app.pending_acp_authentication.is_none());
+}
+
+fn pending_protocol_auth_app_for_browser_tests() -> App {
+    let mut app = test_app();
+    app.current_agent_id = "antigravity".into();
+    app.current_agent_source = crate::agent_source::AgentSource::Wsl {
+        distro: "Ubuntu-24.04".into(),
+    };
+    app.handle_event(AppEvent::AcpAuthenticationMethods {
+        agent_id: app.current_agent_id.clone(),
+        source: app.current_agent_source.clone(),
+        methods: vec![agent_client_protocol::schema::v1::AuthMethod::Agent(
+            agent_client_protocol::schema::v1::AuthMethodAgent::new(
+                "oauth-personal",
+                "Log in with Google",
+            ),
+        )],
+    });
+    app.handle_event(AppEvent::AgentError {
+        session_id: None,
+        failure: crate::protocol::acp::failure::AgentFailure::AuthRequired {
+            message: "Authentication required".into(),
+        },
+        message: "Authentication required".into(),
+    });
+    app.handle_setup_enter(app.setup.as_ref().unwrap().options[0].clone());
+    app.handle_setup_enter(app.setup.as_ref().unwrap().options[0].clone());
+    app
+}
+
+#[test]
+fn protocol_auth_onboarding_renders_manual_link_even_after_browser_launch_reports_success() {
+    let _locale = crate::test_support::lock_locale();
+    let mut app = pending_protocol_auth_app_for_browser_tests();
+    let pending = app.pending_acp_authentication.as_mut().unwrap();
+    // A successful platform launch does not prove that the user saw a browser.
+    // Avoid actually launching a browser from this deterministic render test.
+    pending.browser_opened = true;
+    let attempt_id = pending.attempt.attempt_id;
+    let url = "https://accounts.google.com/o/oauth2/v2/auth?client_id=fixture&redirect_uri=http%3A%2F%2F127.0.0.1%3A43210%2Fcallback&state=fixture-only";
+    app.handle_event(AppEvent::AcpAuthenticationBrowser {
+        attempt_id,
+        url: url.into(),
+    });
+
+    let text = render_to_text(&mut app, 180, 24);
+    assert!(
+        text.contains(url),
+        "The waiting page must show the full current sign-in link even when the browser launch reports success."
+    );
+    assert!(app.acp_authentication_pending());
+    assert!(app.setup.as_ref().unwrap().is_busy());
+}
+
+#[test]
+fn protocol_auth_onboarding_browser_failure_keeps_link_and_explicit_actions_available() {
+    let _locale = crate::test_support::lock_locale();
+    rust_i18n::set_locale("en-US");
+    let mut app = pending_protocol_auth_app_for_browser_tests();
+    let attempt = app
+        .pending_acp_authentication
+        .as_ref()
+        .unwrap()
+        .attempt
+        .clone();
+    let url = "https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=http%3A%2F%2Flocalhost%3A43210%2Fcallback&state=fixture-only";
+    app.handle_acp_authentication_browser(attempt.attempt_id, url.into(), |actual| {
+        assert_eq!(actual, url);
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Fixture browser is unavailable.",
+        ))
+    });
+    assert!(app.acp_authentication_pending());
+    assert!(!attempt.cancelled.is_cancelled());
+    assert_eq!(app.acp_authentication_browser_url(), Some(url));
+    assert!(render_to_text(&mut app, 180, 24).contains("Could not open the browser."));
+
+    assert!(app.handle_acp_authentication_browser_key(
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        |_| panic!("Copy must not retry the browser."),
+        |actual| {
+            assert_eq!(actual, url);
+            Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Fixture clipboard is busy.",
+            ))
+        },
+    ));
+    assert!(render_to_text(&mut app, 180, 24).contains("Could not copy the sign-in link."));
+    assert_eq!(app.acp_authentication_browser_url(), Some(url));
+
+    assert!(app.handle_acp_authentication_browser_key(
+        KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT),
+        |_| panic!("Copy must not retry the browser."),
+        |actual| {
+            assert_eq!(actual, url);
+            Ok(())
+        },
+    ));
+    assert!(render_to_text(&mut app, 180, 24).contains("Copied"));
+    assert!(app.handle_acp_authentication_browser_key(
+        KeyEvent::new(KeyCode::Char('O'), KeyModifiers::SHIFT),
+        |actual| {
+            assert_eq!(actual, url);
+            Ok(())
+        },
+        |_| panic!("Open must not alter the clipboard."),
+    ));
+    assert!(app.acp_authentication_browser_feedback().is_none());
+    assert!(app.acp_authentication_pending());
+    assert!(!attempt.cancelled.is_cancelled());
+    assert!(!app.should_quit);
+    assert!(!app.handle_acp_authentication_browser_key(
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+        |_| panic!("Modified keys must not open a browser."),
+        |_| panic!("Modified keys must not alter the clipboard."),
+    ));
+}
+
+#[test]
+fn protocol_auth_onboarding_browser_link_rejects_unsafe_foreign_and_duplicate_progress() {
+    let mut app = pending_protocol_auth_app_for_browser_tests();
+    let attempt_id = app
+        .pending_acp_authentication
+        .as_ref()
+        .unwrap()
+        .attempt
+        .attempt_id;
+    let url = "https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=http%3A%2F%2Flocalhost%3A43210&state=fixture-only";
+    app.handle_acp_authentication_browser(uuid::Uuid::new_v4(), url.into(), |_| {
+        panic!("Foreign progress must not open a browser.")
+    });
+    for unsafe_url in [
+        "file:///must-not-open",
+        "https://evil.test/?state=fixture",
+        "https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fevil.test",
+    ] {
+        app.handle_acp_authentication_browser(attempt_id, unsafe_url.into(), |_| {
+            panic!("Unsafe progress must not open a browser.")
+        });
+        assert!(app.acp_authentication_browser_url().is_none());
+    }
+    app.handle_acp_authentication_browser(attempt_id, url.into(), |_| Ok(()));
+    app.handle_acp_authentication_browser(
+        attempt_id,
+        url.replace("fixture-only", "new-link"),
+        |_| panic!("Duplicate progress must not reopen a browser or replace the current link."),
+    );
+    assert_eq!(app.acp_authentication_browser_url(), Some(url));
+    app.current_agent_source = crate::agent_source::AgentSource::Host;
+    assert!(app.acp_authentication_browser_url().is_none());
+    assert!(!app.handle_acp_authentication_browser_key(
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        |_| panic!("A link from another source must not open."),
+        |_| panic!("A link from another source must not copy."),
+    ));
+}
+
+#[test]
+fn protocol_auth_onboarding_clears_browser_link_on_cancel_timeout_source_reset_and_quit() {
+    let _locale = crate::test_support::lock_locale();
+    for action in ["cancel", "timeout", "source-reset", "quit"] {
+        let mut app = pending_protocol_auth_app_for_browser_tests();
+        let attempt = app
+            .pending_acp_authentication
+            .as_ref()
+            .unwrap()
+            .attempt
+            .clone();
+        let url = "https://accounts.google.com/o/oauth2/auth?redirect_uri=http%3A%2F%2Flocalhost%3A43210&state=fixture-only";
+        app.handle_acp_authentication_browser(attempt.attempt_id, url.into(), |_| Ok(()));
+        match action {
+            "cancel" => app.handle_setup_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            "timeout" => app.handle_event(AppEvent::AgentError {
+                session_id: None,
+                failure: crate::protocol::acp::failure::AgentFailure::HandshakeFailed {
+                    stage: crate::protocol::acp::failure::HandshakeStage::Authenticate,
+                    detail: "Authentication timed out".into(),
+                },
+                message: "Authentication timed out".into(),
+            }),
+            "source-reset" => app.reset_agent_scoped_state(),
+            "quit" => {
+                app.handle_setup_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+            }
+            _ => unreachable!(),
+        }
+        assert!(attempt.cancelled.is_cancelled(), "{action}");
+        assert!(app.pending_acp_authentication.is_none(), "{action}");
+        assert!(app.acp_authentication_browser_url().is_none(), "{action}");
+        app.handle_acp_authentication_browser(attempt.attempt_id, url.into(), |_| {
+            panic!("Late progress after {action} must not open a browser.")
+        });
+        assert!(!render_to_text(&mut app, 180, 24).contains(url), "{action}");
+    }
+}
+
+#[test]
+fn protocol_auth_onboarding_long_link_keeps_actions_visible_and_copies_without_wrapping() {
+    let _locale = crate::test_support::lock_locale();
+    rust_i18n::set_locale("en-US");
+    let mut app = pending_protocol_auth_app_for_browser_tests();
+    let attempt_id = app
+        .pending_acp_authentication
+        .as_ref()
+        .unwrap()
+        .attempt
+        .attempt_id;
+    let url = format!(
+        "https://accounts.google.com/o/oauth2/auth?redirect_uri=http%3A%2F%2Flocalhost%3A43210&state={}",
+        "fixture".repeat(200),
+    );
+    app.handle_acp_authentication_browser(attempt_id, url.clone(), |_| Ok(()));
+    let text = render_to_text(&mut app, 70, 10);
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(normalized.contains("O: open"), "{text}");
+    assert!(normalized.contains("Y: copy"), "{text}");
+    assert!(app.handle_acp_authentication_browser_key(
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        |_| panic!("Copy must not reopen a browser."),
+        |actual| {
+            assert_eq!(actual, url);
+            assert!(!actual.contains(['\r', '\n']));
+            Ok(())
+        },
+    ));
+}
+
+#[test]
+fn protocol_auth_onboarding_drops_copilot_login_completion_for_another_source() {
+    let mut app = test_app();
+    app.current_agent_source = crate::agent_source::AgentSource::Wsl {
+        distro: "Ubuntu-24.04".into(),
+    };
+    app.show_copilot_auth_screen();
+    app.handle_event(AppEvent::SourceLoginComplete {
+        agent_id: "copilot".into(),
+        source: crate::agent_source::AgentSource::Host,
+        generation: app.auth_recovery_generation,
+        success: true,
+        error: None,
+    });
+    assert_eq!(app.mode, AppMode::Auth);
+    assert!(app.auth.is_some());
+    assert!(!app.pending_acp_start);
+    assert!(!app.needs_post_login_authenticate);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn fre_auto_install_hint_starts_missing_copilot_install() {
     tokio::task::LocalSet::new()
@@ -12283,6 +18225,7 @@ fn duplicate_startup_preflight_does_not_replace_active_install() {
 
     app.handle_event(AppEvent::PreflightComplete(PreflightResult {
         agent_id: "copilot".into(),
+        acp_bootstrap_available: false,
         display_name: "GitHub Copilot".into(),
         cli_status: CheckStatus::Failed("Not found on PATH".into()),
         cli_path: None,
@@ -12333,6 +18276,7 @@ fn late_fre_auto_install_event_is_consumed_after_passed_preflight() {
 
     app.handle_event(AppEvent::PreflightComplete(PreflightResult {
         agent_id: "copilot".into(),
+        acp_bootstrap_available: false,
         display_name: "GitHub Copilot".into(),
         cli_status: CheckStatus::Passed,
         cli_path: Some("copilot.exe".into()),
@@ -12419,6 +18363,131 @@ fn install_completion_cannot_reconnect_after_binding_change() {
     assert!(app.pending_agent_install.is_none());
     assert_eq!(app.current_agent_id, "claude");
     assert!(!app.pending_acp_start);
+}
+
+#[test]
+fn antigravity_install_completion_cannot_cross_execution_sources() {
+    let mut app = test_app();
+    app.current_agent_id = "antigravity".into();
+    app.current_agent_source = crate::agent_source::AgentSource::Wsl {
+        distro: "Ubuntu".into(),
+    };
+    app.pending_agent_install = Some(PendingAgentInstall {
+        request_id: 1,
+        agent_id: "antigravity".into(),
+        binding_generation: app.agent_binding_generation,
+        agent_source: crate::agent_source::AgentSource::Host,
+    });
+    app.handle_event(AppEvent::AgentInstallComplete {
+        request_id: 1,
+        agent_id: "antigravity".into(),
+        outcome: crate::agent_check::AgentInstallOutcome::Installed,
+    });
+    assert!(app.pending_agent_install.is_none());
+    assert!(!app.pending_acp_start);
+    assert_eq!(
+        app.current_agent_source,
+        crate::agent_source::AgentSource::Wsl {
+            distro: "Ubuntu".into()
+        }
+    );
+}
+
+#[test]
+fn antigravity_wsl_install_completion_preserves_an_already_connected_transport() {
+    for was_connected in [true, false] {
+        let mut app = test_app();
+        let source = crate::agent_source::AgentSource::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        app.set_master_pipe_acp_params(
+            "master-pipe".into(),
+            "agy_acp_server.par --uid=".into(),
+            Some("antigravity".into()),
+            None,
+            None,
+            source.clone(),
+            None,
+            Some(DEFAULT_TAB_ID.into()),
+            Arc::clone(&app.shell_mgr),
+            true,
+        );
+        app.current_agent_id = "antigravity".into();
+        app.current_agent_source = source.clone();
+        app.state = if was_connected {
+            ConnectionState::Connected
+        } else {
+            ConnectionState::Disconnected
+        };
+        app.pending_acp_start = false;
+        app.reconnect_after_transport_retired = false;
+        app.pending_agent_install = Some(PendingAgentInstall {
+            request_id: 1,
+            agent_id: "antigravity".into(),
+            binding_generation: app.agent_binding_generation,
+            agent_source: source,
+        });
+
+        app.handle_event(AppEvent::AgentInstallComplete {
+            request_id: 1,
+            agent_id: "antigravity".into(),
+            outcome: crate::agent_check::AgentInstallOutcome::Installed,
+        });
+
+        assert!(app.pending_agent_install.is_none());
+        assert!(!app.pending_acp_start);
+        if was_connected {
+            assert_eq!(app.state, ConnectionState::Connected);
+            assert!(!app.reconnect_after_transport_retired);
+        } else {
+            assert!(matches!(app.state, ConnectionState::Connecting(_)));
+            assert!(app.reconnect_after_transport_retired);
+        }
+    }
+}
+
+#[test]
+fn antigravity_policy_blocks_install_before_any_background_work() {
+    let mut app = test_app();
+    app.current_agent_id = "antigravity".into();
+    app.host_agent_allowlist_present = true;
+    app.allowed_agent_ids = vec!["copilot".into()];
+    app.start_agent_install("antigravity".into());
+    assert!(app.pending_agent_install.is_none());
+    assert!(!app.pending_acp_start);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn antigravity_cli_only_preflight_starts_one_source_bound_install() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for source in [
+                crate::agent_source::AgentSource::Host,
+                crate::agent_source::AgentSource::Wsl {
+                    distro: "Ubuntu".into(),
+                },
+            ] {
+                let mut app = test_app();
+                let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+                app.set_event_tx(tx);
+                app.current_agent_id = "antigravity".into();
+                app.current_agent_source = source.clone();
+                let mut preflight = passed_preflight("antigravity", "Google Antigravity");
+                preflight.cli_status = CheckStatus::Failed("ACP dependency missing".into());
+                preflight.acp_bootstrap_available = true;
+                app.show_preflight_setup(preflight);
+                assert!(app.try_start_automatic_agent_install());
+                assert!(!app.try_start_automatic_agent_install());
+                let pending = app.pending_agent_install.as_ref().unwrap();
+                assert_eq!(pending.agent_id, "antigravity");
+                assert_eq!(pending.agent_source, source);
+                assert!(matches!(
+                    app.setup.as_ref().unwrap().phase,
+                    SetupPhase::Installing
+                ));
+            }
+        })
+        .await;
 }
 
 #[test]
@@ -12511,7 +18580,10 @@ fn show_copilot_auth_screen_sets_expected_state() {
         subtitle: "sub".into(),
     });
 
-    app.show_copilot_auth_screen();
+    app.show_copilot_auth_screen_with_invocation(Ok(crate::agent_check::LoginInvocation {
+        program: r"C:\Agent Tools\copilot.exe".into(),
+        args: vec!["login".into()],
+    }));
 
     assert_eq!(app.mode, AppMode::Auth);
     assert!(
@@ -12522,9 +18594,64 @@ fn show_copilot_auth_screen_sets_expected_state() {
     let auth = app.auth.as_ref().expect("copilot auth state");
     assert_eq!(auth.agent_id, "copilot");
     assert_eq!(auth.agent_name, "GitHub Copilot");
-    assert!(auth.login_command.contains("copilot"));
+    assert_eq!(auth.login_command, r#""C:\Agent Tools\copilot.exe" login"#);
     assert!(!auth.checking);
     assert!(auth.status_message.is_empty());
+}
+
+#[test]
+fn show_copilot_auth_screen_with_missing_cli_preserves_diagnostic_setup() {
+    let mut app = test_app();
+    let source = app.current_agent_source.clone();
+    let error = "Agent executable was not found on Windows PATH".to_string();
+
+    app.show_copilot_auth_screen_with_invocation(Err(error.clone()));
+
+    assert_eq!(app.mode, AppMode::Setup);
+    assert!(app.auth.is_none());
+    assert_eq!(app.current_agent_source, source);
+    assert_eq!(app.setup.as_ref().unwrap().reason, SetupReason::AgentError);
+    assert!(matches!(
+        &app.setup.as_ref().unwrap().phase,
+        SetupPhase::Failed {
+            kind: SetupFailureKind::Connection,
+            message,
+        } if message == &error
+    ));
+}
+
+#[test]
+fn initial_startup_native_details_are_rendered_without_changing_recovery() {
+    let _locale = crate::test_support::lock_locale();
+    let _capture = crate::wt_protocol_events::capture_test_published_events();
+    let mut app = test_app();
+    let error = crate::agent_lifecycle::StartupDetails::attach(
+        anyhow::anyhow!("agent exited before initialize"),
+        &[
+            "Failed to load Python DLL 'native-loader.dll'.".into(),
+            "LoadLibrary: controlled native failure.".into(),
+        ],
+    );
+    let failure = crate::protocol::acp::failure::AgentFailure::Startup(
+        crate::agent_lifecycle::StartupFailure::from_error(&error, 2, Some(true), false),
+    );
+    let message = failure.to_string();
+    app.handle_event(AppEvent::InitialAgentStartupFailed { failure, message });
+    assert_eq!(app.mode, AppMode::Setup);
+    let text = render_to_text(&mut app, 120, 35);
+    assert!(text.contains("native-loader.dll"), "rendered:\n{text}");
+    assert!(
+        text.contains("LoadLibrary: controlled native failure."),
+        "rendered:\n{text}"
+    );
+    assert!(app.current_tab().messages.is_empty());
+    assert!(app
+        .setup
+        .as_ref()
+        .unwrap()
+        .options
+        .iter()
+        .any(|option| matches!(option, SetupOption::RetryConnection)));
 }
 
 #[test]
@@ -13174,7 +19301,7 @@ fn recommendation_hint_uses_panel_horizontal_inset() {
     let rendered = render_to_text(&mut app, 80, 40);
     let command_line = rendered
         .lines()
-        .find(|line| line.contains("PADDING_XYZ"))
+        .find(|line| line.contains("PADDING_XYZ") && line.chars().nth(1) == Some('│'))
         .unwrap_or_else(|| panic!("recommendation command must be visible:\n{rendered}"));
     assert_eq!(
         command_line.chars().nth(1),
@@ -13256,7 +19383,7 @@ fn render_chat_completed_turn_expanded_with_marker() {
     app.state = ConnectionState::Connected;
     app.current_tab_mut().completed_turns.push(CompletedTurn {
         prompt: "TURN_PROMPT_XYZ".into(),
-        details: vec![ChatMessage::Agent("TURN_DETAIL_XYZ".into())],
+        details: vec![ChatMessage::Agent("TURN_DETAIL_XYZ".into())].into(),
         expanded: true,
         trailing_marker: Some("TURN_MARKER_XYZ".into()),
     });
@@ -13278,7 +19405,7 @@ fn clicking_completed_turn_triangle_toggles_details() {
     app.state = ConnectionState::Connected;
     app.current_tab_mut().completed_turns.push(CompletedTurn {
         prompt: "MOUSE_TOGGLE_PROMPT".into(),
-        details: vec![ChatMessage::Agent("MOUSE_TOGGLE_DETAIL".into())],
+        details: vec![ChatMessage::Agent("MOUSE_TOGGLE_DETAIL".into())].into(),
         expanded: true,
         trailing_marker: None,
     });
@@ -13331,7 +19458,7 @@ fn clicking_multiline_completed_turn_prompt_selects_and_reuses_enter_toggle() {
     app.state = ConnectionState::Connected;
     app.current_tab_mut().completed_turns.push(CompletedTurn {
         prompt: "MULTILINE_FIRST\nMULTILINE_SECOND internal space AUTO_WRAP_TARGET".into(),
-        details: vec![ChatMessage::Agent("MULTILINE_DETAIL".into())],
+        details: vec![ChatMessage::Agent("MULTILINE_DETAIL".into())].into(),
         expanded: true,
         trailing_marker: None,
     });
@@ -13403,7 +19530,7 @@ fn completed_turn_user_input_hits_follow_rendered_text_boundaries() {
     app.state = ConnectionState::Connected;
     app.current_tab_mut().completed_turns.push(CompletedTurn {
         prompt: "BOUNDARY_FIRST\nBOUNDARY_SECOND  x AUTO_WRAP_TARGET_MORE\n\nBOUNDARY_LAST".into(),
-        details: vec![ChatMessage::Agent("BOUNDARY_DETAIL".into())],
+        details: vec![ChatMessage::Agent("BOUNDARY_DETAIL".into())].into(),
         expanded: true,
         trailing_marker: None,
     });
@@ -13506,7 +19633,7 @@ fn clicking_input_dialog_restores_input_navigation_after_mouse_turn_selection() 
     app.state = ConnectionState::Connected;
     app.current_tab_mut().completed_turns.push(CompletedTurn {
         prompt: "INPUT_FOCUS_PROMPT".into(),
-        details: vec![ChatMessage::Agent("INPUT_FOCUS_DETAIL".into())],
+        details: vec![ChatMessage::Agent("INPUT_FOCUS_DETAIL".into())].into(),
         expanded: true,
         trailing_marker: None,
     });
@@ -14054,6 +20181,35 @@ mod input_mouse_cursor_tests {
             }
             assert_eq!(app.current_tab().cursor_pos, "keep draft".len());
         }
+    }
+}
+
+#[test]
+fn chat_input_shift_enter_keeps_a_multiline_draft_until_plain_enter() {
+    for modifier in [KeyModifiers::SHIFT, KeyModifiers::ALT] {
+        let mut app = test_app();
+        app.state = ConnectionState::Connected;
+        app.current_tab_mut().session_id = Some(DEFAULT_TAB_ID.into());
+        let mut prompts = app.test_prompt_rx.take().unwrap();
+        app.current_tab_mut().replace_input("abcd".into());
+        app.current_tab_mut().cursor_pos = 2;
+
+        app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Enter, modifier)));
+        assert_eq!(app.current_tab().input, "ab\ncd", "{modifier:?}");
+        app.handle_event(AppEvent::Key(KeyEvent::new(
+            KeyCode::Char('X'),
+            KeyModifiers::SHIFT,
+        )));
+        assert_eq!(app.current_tab().input, "ab\nXcd");
+        assert_eq!(app.current_tab().cursor_pos, "ab\nX".len());
+        let frame = render_to_text(&mut app, 80, 16);
+        let mut rows = frame.lines().skip_while(|row| !row.contains("> ab"));
+        assert!(rows.next().is_some() && rows.next().is_some_and(|row| row.contains("Xcd")));
+        assert!(prompts.try_recv().is_err());
+
+        app.handle_event(AppEvent::Key(KeyEvent::from(KeyCode::Enter)));
+        assert_eq!(prompts.try_recv().unwrap().text, "ab\nXcd");
+        assert!(prompts.try_recv().is_err());
     }
 }
 
@@ -14652,7 +20808,7 @@ mod input_undo_tests {
             if let Some((code, modifiers)) = deletion {
                 key(&mut app, code, modifiers);
             } else {
-                assert!(app.copy_input_selection(true, |_| Ok(())));
+                assert!(app.copy_input_selection(true, |_| Ok(())).unwrap());
             }
             assert!(app.current_tab().input.is_empty());
             undo(&mut app);
@@ -14668,9 +20824,11 @@ mod input_undo_tests {
         let mut app = test_app();
         type_text(&mut app, "keep");
         key(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
-        assert!(app.copy_input_selection(true, |_| {
-            Err(std::io::Error::other("clipboard unavailable"))
-        }));
+        assert!(app
+            .copy_input_selection(true, |_| {
+                Err(std::io::Error::other("clipboard unavailable"))
+            })
+            .is_err());
         assert_eq!(app.current_tab().input, "keep");
         undo(&mut app);
         assert!(app.current_tab().input.is_empty());
@@ -14683,7 +20841,11 @@ mod input_undo_tests {
         let mut app = test_app();
         app.current_tab_mut().pane_open = true;
         app.current_tab_mut().paste_pending = true;
-        app.insert_agent_paste_text(DEFAULT_TAB_ID, 0, concat!("\u{4e2d}", "\r\n", "caf\u{e9}"));
+        app.insert_agent_paste(
+            DEFAULT_TAB_ID,
+            0,
+            ClipboardPaste::Text(concat!("\u{4e2d}", "\r\n", "caf\u{e9}").into()),
+        );
         let expected = concat!("\u{4e2d}", "\n", "caf\u{e9}");
         assert_eq!(app.current_tab().input, expected);
         undo(&mut app);
@@ -14703,7 +20865,7 @@ mod input_undo_tests {
         type_text(&mut app, "draft");
         app.current_tab_mut().pane_open = true;
         app.current_tab_mut().paste_generation = 2;
-        app.insert_agent_paste_text(DEFAULT_TAB_ID, 1, "stale");
+        app.insert_agent_paste(DEFAULT_TAB_ID, 1, ClipboardPaste::Text("stale".into()));
         undo(&mut app);
         assert!(app.current_tab().input.is_empty());
         redo(&mut app);
@@ -14800,7 +20962,7 @@ mod input_undo_tests {
         app.current_tab_mut().insert_input_str(" suffix");
         undo(&mut app);
         key(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
-        assert!(app.copy_input_selection(false, |_| Ok(())));
+        assert!(app.copy_input_selection(false, |_| Ok(())).unwrap());
         key(&mut app, KeyCode::Left, KeyModifiers::NONE);
         redo(&mut app);
         assert_eq!(app.current_tab().input, "base suffix");
@@ -14914,7 +21076,7 @@ mod input_undo_tests {
                 "history" => {
                     app.current_tab_mut().completed_turns.push(CompletedTurn {
                         prompt: "old turn".into(),
-                        details: Vec::new(),
+                        details: Vec::new().into(),
                         expanded: false,
                         trailing_marker: None,
                     });
@@ -15182,6 +21344,55 @@ mod input_undo_tests {
 }
 
 #[test]
+fn input_selection_during_queued_turn_edits_only_the_next_draft() {
+    let _locale = crate::test_support::lock_locale();
+    let mut app = test_app();
+    app.state = ConnectionState::Connected;
+    app.current_tab_mut().session_id = Some(DEFAULT_TAB_ID.into());
+    app.session_to_tab
+        .insert(DEFAULT_TAB_ID.into(), DEFAULT_TAB_ID.into());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.prompt_tx = tx;
+    for text in ["active request", "waiting request"] {
+        app.current_tab_mut().replace_input(text.into());
+        app.enqueue_input(None);
+    }
+    let active = rx.try_recv().unwrap();
+    let queued = app.current_tab().prompt_queue.entries[0].submission.id;
+    app.current_tab_mut().replace_input("next draft".into());
+    app.handle_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Char('a'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(app.current_tab().input_all_selected);
+    app.handle_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Char('x'),
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(app.current_tab().input, "x");
+    assert_eq!(app.current_tab().turn.prompt_id(), Some(active.id));
+    assert_eq!(
+        app.current_tab().prompt_queue.entries[0].submission.id,
+        queued
+    );
+    assert_eq!(
+        app.pending_input_previews().collect::<Vec<_>>(),
+        ["1. waiting request"]
+    );
+    app.handle_event(AppEvent::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert!(!app.current_tab().input_all_selected);
+    assert!(app.current_tab().input.is_empty());
+    assert_eq!(
+        app.pending_input_previews().collect::<Vec<_>>(),
+        ["1. waiting request", "2. x"]
+    );
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn input_selection_deletes_entire_draft() {
     for key in [
         KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
@@ -15239,7 +21450,11 @@ fn input_selection_paste_replaces_draft_without_submitting() {
         KeyModifiers::CONTROL,
     )));
     app.current_tab_mut().paste_pending = true;
-    app.insert_agent_paste_text(DEFAULT_TAB_ID, 0, "new\r\n\u{4e2d}");
+    app.insert_agent_paste(
+        DEFAULT_TAB_ID,
+        0,
+        ClipboardPaste::Text("new\r\n\u{4e2d}".into()),
+    );
     assert_eq!(app.current_tab().input, "new\n\u{4e2d}");
     assert_eq!(app.current_tab().cursor_pos, app.current_tab().input.len());
     assert!(app.current_tab().turn.is_idle());
@@ -15352,18 +21567,22 @@ fn input_selection_copy_and_cut_preserve_exact_source_text() {
         KeyModifiers::CONTROL,
     )));
     app.close_pane_armed_at = Some(std::time::Instant::now());
-    assert!(app.copy_input_selection(false, |text| {
-        assert_eq!(text, draft);
-        Ok(())
-    }));
+    assert!(app
+        .copy_input_selection(false, |text| {
+            assert_eq!(text, draft);
+            Ok(())
+        })
+        .unwrap());
     assert_eq!(app.current_tab().input, draft);
     assert!(app.current_tab().input_all_selected);
     assert!(app.close_pane_armed_at.is_none());
     app.close_pane_armed_at = Some(std::time::Instant::now());
-    assert!(app.copy_input_selection(true, |text| {
-        assert_eq!(text, draft);
-        Ok(())
-    }));
+    assert!(app
+        .copy_input_selection(true, |text| {
+            assert_eq!(text, draft);
+            Ok(())
+        })
+        .unwrap());
     assert!(app.current_tab().input.is_empty());
     assert!(!app.current_tab().input_all_selected);
     assert!(app.close_pane_armed_at.is_none());
@@ -15381,7 +21600,9 @@ fn input_selection_clipboard_failure_keeps_draft_and_consumes_copy() {
         )));
         // The helper must disarm independently of the key dispatcher.
         app.close_pane_armed_at = Some(std::time::Instant::now());
-        assert!(app.copy_input_selection(cut, |_| Err(std::io::Error::other("clipboard busy"))));
+        assert!(app
+            .copy_input_selection(cut, |_| Err(std::io::Error::other("clipboard busy")))
+            .is_err());
         assert_eq!(app.current_tab().input, "do not lose this");
         assert!(app.current_tab().input_all_selected);
         assert!(app.close_pane_armed_at.is_none());
@@ -15398,9 +21619,11 @@ fn input_selection_unhandled_copy_preserves_close_arm() {
         )));
         let armed = app.close_pane_armed_at;
         assert!(armed.is_some());
-        assert!(!app.copy_input_selection(cut, |_| {
-            panic!("an unhandled event must not access the clipboard")
-        }));
+        assert!(!app
+            .copy_input_selection(cut, |_| {
+                panic!("an unhandled event must not access the clipboard")
+            })
+            .unwrap());
         assert_eq!(app.close_pane_armed_at, armed);
     }
 }
@@ -15426,7 +21649,9 @@ fn input_selection_copy_failure_cannot_retain_an_earlier_close_arm() {
         )));
         assert!(app.current_tab().input_all_selected);
         assert!(app.close_pane_armed_at.is_none());
-        assert!(app.copy_input_selection(cut, |_| { Err(std::io::Error::other("clipboard busy")) }));
+        assert!(app
+            .copy_input_selection(cut, |_| { Err(std::io::Error::other("clipboard busy")) })
+            .is_err());
         assert_eq!(app.current_tab().input, "clipboard draft");
         assert!(app.current_tab().input_all_selected);
         assert!(app.close_pane_armed_at.is_none());
@@ -15442,7 +21667,7 @@ fn input_selection_requires_live_edit_focus_not_just_draft_text() {
             "history" => {
                 app.current_tab_mut().completed_turns.push(CompletedTurn {
                     prompt: "old turn".into(),
-                    details: Vec::new(),
+                    details: Vec::new().into(),
                     expanded: false,
                     trailing_marker: None,
                 });
@@ -15466,7 +21691,9 @@ fn input_selection_requires_live_edit_focus_not_just_draft_text() {
             !app.current_tab().input_all_selected,
             "{context} owns focus"
         );
-        assert!(!app.copy_input_selection(true, |_| panic!("must not cut hidden draft")));
+        assert!(!app
+            .copy_input_selection(true, |_| panic!("must not cut hidden draft"))
+            .unwrap());
         assert_eq!(app.current_tab().input, "keep draft");
     }
 }
@@ -15569,7 +21796,7 @@ fn ctrl_a_selects_current_rendered_frame_without_altering_input() {
     app.state = ConnectionState::Connected;
     app.current_tab_mut().completed_turns.push(CompletedTurn {
         prompt: "SELECT_ALL_PROMPT".into(),
-        details: vec![ChatMessage::Agent("SELECT_ALL_REPLY".into())],
+        details: vec![ChatMessage::Agent("SELECT_ALL_REPLY".into())].into(),
         expanded: true,
         trailing_marker: None,
     });
@@ -15664,7 +21891,7 @@ fn completed_turn_user_input_multi_click_preserves_turn_state_and_text_selection
         app.state = ConnectionState::Connected;
         app.current_tab_mut().completed_turns.push(CompletedTurn {
             prompt: "MULTI_CLICK_FIRST\nMULTI_CLICK_PROMPT_WORD".into(),
-            details: vec![ChatMessage::Agent("MULTI_CLICK_DETAIL".into())],
+            details: vec![ChatMessage::Agent("MULTI_CLICK_DETAIL".into())].into(),
             expanded: true,
             trailing_marker: None,
         });
@@ -15736,7 +21963,7 @@ fn right_click_copies_and_clears_text_selection() {
     app.state = ConnectionState::Connected;
     app.current_tab_mut().completed_turns.push(CompletedTurn {
         prompt: "RIGHT_CLICK_COPY_MARKER".into(),
-        details: Vec::new(),
+        details: Vec::new().into(),
         expanded: true,
         trailing_marker: None,
     });
@@ -15806,6 +22033,247 @@ fn right_click_copies_and_clears_text_selection() {
 }
 
 #[test]
+fn right_click_context_menu_defers_copy_until_the_native_copy_action() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    let _events = crate::wt_protocol_events::capture_test_published_events();
+    let mut app = test_app();
+    app.state = ConnectionState::Connected;
+    app.window_id = Some("1".into());
+    app.owner_tab_id = Some("tab-a".into());
+    app.tab_id = Some("tab-a".into());
+    app.pane_id = Some("pane-a".into());
+    app.current_tab_mut().pane_open = true;
+    app.current_tab_mut().input = "copy this draft".into();
+    app.current_tab_mut().select_all_input();
+    app.handle_event(AppEvent::WtEvent {
+        method: "set_agent_state".into(),
+        pane_id: "pane-a".into(),
+        tab_id: Some("tab-a".into()),
+        params: json!({
+            "window_id": "1", "tab_id": "tab-a", "pane_id": "pane-a",
+            "context_menu_bridge": true,
+        }),
+    });
+    crate::wt_protocol_events::take_test_published_events();
+    app.handle_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: 8,
+        row: 3,
+        modifiers: KeyModifiers::NONE,
+    }));
+
+    let events = crate::wt_protocol_events::take_test_published_events();
+    let request = events
+        .iter()
+        .map(|event| serde_json::from_str::<serde_json::Value>(event).unwrap())
+        .find(|event| event["method"] == "agent_context_menu")
+        .expect(
+            "a bridged right-click must request the native menu instead of copying immediately",
+        );
+    assert_eq!(request["params"]["action"], "show");
+    assert_eq!(request["params"]["has_selection"], true);
+    assert_eq!(request["params"]["sequence"], 1);
+    assert_eq!(request["params"]["window_id"], "1");
+    assert_eq!(request["params"]["tab_id"], "tab-a");
+    assert_eq!(request["params"]["pane_id"], "pane-a");
+    assert!(request["params"].get("text").is_none());
+    assert!(app.current_tab().input_all_selected);
+    assert!(app.transient_hint.is_none(), "opening a menu must not copy");
+}
+
+#[test]
+fn right_click_context_menu_without_selection_does_not_paste_on_open() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    let _events = crate::wt_protocol_events::capture_test_published_events();
+    let mut app = test_app();
+    app.state = ConnectionState::Connected;
+    app.window_id = Some("1".into());
+    app.owner_tab_id = Some("tab-a".into());
+    app.tab_id = Some("tab-a".into());
+    app.pane_id = Some("pane-a".into());
+    app.current_tab_mut().pane_open = true;
+    app.handle_event(AppEvent::WtEvent {
+        method: "set_agent_state".into(),
+        pane_id: "pane-a".into(),
+        tab_id: Some("tab-a".into()),
+        params: json!({
+            "window_id": "1", "tab_id": "tab-a", "pane_id": "pane-a",
+            "context_menu_bridge": true,
+        }),
+    });
+    crate::wt_protocol_events::take_test_published_events();
+    app.handle_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: 8,
+        row: 3,
+        modifiers: KeyModifiers::NONE,
+    }));
+    let events: Vec<serde_json::Value> = crate::wt_protocol_events::take_test_published_events()
+        .iter()
+        .map(|event| serde_json::from_str(event).unwrap())
+        .collect();
+    assert!(
+        events.iter().any(|event| {
+            event["method"] == "agent_context_menu"
+                && event["params"]["action"] == "show"
+                && event["params"]["has_selection"] == false
+        }),
+        "right-click without a selection must request a Paste menu, not execute Paste"
+    );
+    assert!(!events
+        .iter()
+        .any(|event| event["method"] == "request_default_paste"));
+}
+
+#[test]
+fn right_click_context_menu_copies_the_frozen_snapshot_once_after_focus_loss() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    let _events = crate::wt_protocol_events::capture_test_published_events();
+    let mut app = test_app();
+    app.state = ConnectionState::Connected;
+    app.window_id = Some("1".into());
+    app.owner_tab_id = Some("tab-a".into());
+    app.tab_id = Some("tab-a".into());
+    app.pane_id = Some("pane-a".into());
+    app.current_tab_mut().pane_open = true;
+    let text = "selected \u{03bb} \u{4e2d}";
+    app.current_tab_mut().input = text.into();
+    app.current_tab_mut().select_all_input();
+    app.handle_event(AppEvent::WtEvent {
+        method: "set_agent_state".into(),
+        pane_id: "pane-a".into(),
+        tab_id: Some("tab-a".into()),
+        params: json!({
+            "window_id": "1", "tab_id": "tab-a", "pane_id": "pane-a",
+            "context_menu_bridge": true,
+        }),
+    });
+    app.handle_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: 8,
+        row: 3,
+        modifiers: KeyModifiers::NONE,
+    }));
+    let mut action = crate::wt_protocol_events::take_test_published_events()
+        .iter()
+        .map(|event| serde_json::from_str::<serde_json::Value>(event).unwrap())
+        .find(|event| event["params"]["action"] == "show")
+        .unwrap()["params"]
+        .clone();
+    action["action"] = json!("copy");
+    app.handle_event(AppEvent::FocusChanged(false));
+    assert!(!app.current_tab().input_all_selected);
+    let mut copied = Vec::new();
+    app.handle_agent_context_menu_action_with(&action, |value| {
+        copied.push(value.to_string());
+        Ok(())
+    });
+    app.handle_agent_context_menu_action_with(&action, |_| panic!("duplicate Copy"));
+    assert_eq!(copied, [text]);
+    let events = crate::wt_protocol_events::take_test_published_events();
+    assert!(events.iter().any(|event| {
+        let event: serde_json::Value = serde_json::from_str(event).unwrap();
+        event["params"]["action"] == "complete" && event["params"]["success"] == true
+    }));
+}
+
+#[test]
+fn right_click_context_menu_rejects_foreign_stale_and_mutated_selections() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    let _events = crate::wt_protocol_events::capture_test_published_events();
+    let mut app = test_app();
+    app.window_id = Some("1".into());
+    app.owner_tab_id = Some("tab-a".into());
+    app.tab_id = Some("tab-a".into());
+    app.pane_id = Some("pane-a".into());
+    app.current_tab_mut().pane_open = true;
+    app.current_tab_mut().input = "first snapshot".into();
+    app.current_tab_mut().select_all_input();
+    app.enable_context_menu_bridge(&json!({
+        "window_id": "1", "tab_id": "tab-a", "pane_id": "pane-a",
+        "context_menu_bridge": true,
+    }));
+    let right = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: 8,
+        row: 3,
+        modifiers: KeyModifiers::NONE,
+    };
+    app.handle_event(AppEvent::Mouse(right));
+    let mut action = crate::wt_protocol_events::take_test_published_events()
+        .iter()
+        .map(|event| serde_json::from_str::<serde_json::Value>(event).unwrap())
+        .find(|event| event["params"]["action"] == "show")
+        .unwrap()["params"]
+        .clone();
+    action["action"] = json!("copy");
+    let mut foreign = action.clone();
+    foreign["pane_id"] = json!("pane-b");
+    app.handle_agent_context_menu_action_with(&foreign, |_| panic!("foreign pane Copy"));
+    app.handle_event(AppEvent::Mouse(right));
+    app.handle_agent_context_menu_action_with(&action, |_| panic!("old right-click Copy"));
+    action = crate::wt_protocol_events::take_test_published_events()
+        .iter()
+        .map(|event| serde_json::from_str::<serde_json::Value>(event).unwrap())
+        .find(|event| event["params"]["action"] == "show")
+        .unwrap()["params"]
+        .clone();
+    action["action"] = json!("copy");
+    app.handle_event(AppEvent::Resize(90, 20));
+    app.handle_agent_context_menu_action_with(&action, |_| panic!("invalidated Copy"));
+}
+
+#[test]
+fn right_click_context_menu_copy_failure_never_falls_through_to_paste() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    let _events = crate::wt_protocol_events::capture_test_published_events();
+    let mut app = test_app();
+    app.window_id = Some("1".into());
+    app.owner_tab_id = Some("tab-a".into());
+    app.tab_id = Some("tab-a".into());
+    app.pane_id = Some("pane-a".into());
+    app.current_tab_mut().pane_open = true;
+    app.current_tab_mut().input = "copy failure".into();
+    app.current_tab_mut().select_all_input();
+    app.current_tab_mut().copy_on_select = true;
+    app.enable_context_menu_bridge(&json!({
+        "window_id": "1", "tab_id": "tab-a", "pane_id": "pane-a",
+        "context_menu_bridge": true,
+    }));
+    app.handle_event(AppEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: 8,
+        row: 3,
+        modifiers: KeyModifiers::NONE,
+    }));
+    let mut action = crate::wt_protocol_events::take_test_published_events()
+        .iter()
+        .map(|event| serde_json::from_str::<serde_json::Value>(event).unwrap())
+        .find(|event| event["params"]["action"] == "show")
+        .unwrap()["params"]
+        .clone();
+    action["action"] = json!("direct");
+    app.handle_agent_context_menu_action_with(&action, |_| {
+        Err(std::io::Error::other("clipboard unavailable"))
+    });
+    let events: Vec<serde_json::Value> = crate::wt_protocol_events::take_test_published_events()
+        .iter()
+        .map(|event| serde_json::from_str(event).unwrap())
+        .collect();
+    assert!(!events
+        .iter()
+        .any(|event| event["method"] == "request_default_paste"));
+    assert!(events.iter().any(|event| {
+        event["params"]["action"] == "complete" && event["params"]["success"] == false
+    }));
+}
+
+#[test]
 fn right_click_without_text_selection_requests_owner_default_paste() {
     let mut app = test_app();
     app.state = ConnectionState::Connected;
@@ -15847,13 +22315,149 @@ fn default_paste_request_is_chat_only() {
     assert!(app.handle_right_click().is_none());
 }
 
+#[cfg(windows)]
+#[test]
+fn copy_on_select_preserves_mouse_highlight_and_right_click_image_clipboard() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let _locale = crate::test_support::lock_locale();
+    let _clipboard = crate::clipboard_image::CLIPBOARD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+
+    for copy_on_select in [false, true] {
+        let mut app = test_app();
+        app.window_id = Some("window-a".into());
+        app.tab_id = Some("tab-a".into());
+        app.pane_id = Some("pane-a".into());
+        app.current_tab_mut().pane_open = true;
+        app.current_tab_mut().copy_on_select = copy_on_select;
+        app.current_tab_mut()
+            .messages
+            .push(ChatMessage::info("AUTO_COPY_MARKER"));
+        let rendered = render_to_text(&mut app, 80, 16);
+        let (row, column) = rendered
+            .lines()
+            .enumerate()
+            .find_map(|(row, line)| {
+                line.find("AUTO_COPY_MARKER")
+                    .map(|column| (row as u16, column as u16 + 2))
+            })
+            .expect("selection marker must be visible");
+        if let Err(error) = crate::win32::copy_text_to_clipboard("before selection") {
+            eprintln!("copy_on_select_preserves_mouse_highlight_and_right_click_image_clipboard: clipboard unavailable; skipping: {error}");
+            return;
+        }
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            app.handle_event(AppEvent::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }));
+        }
+        assert_eq!(
+            app.text_selection.selected_text().as_deref(),
+            Some("AUTO_COPY_MARKER")
+        );
+        assert_eq!(
+            crate::win32::read_paste_string_from_clipboard().unwrap(),
+            if copy_on_select {
+                "AUTO_COPY_MARKER"
+            } else {
+                "before selection"
+            },
+        );
+
+        let dib = crate::clipboard_image::sample_screenshot_dib();
+        if !unsafe { crate::clipboard_image::set_clipboard_dib(&dib) } {
+            eprintln!("copy_on_select_preserves_mouse_highlight_and_right_click_image_clipboard: clipboard unavailable during image setup; skipping");
+            return;
+        }
+        let image = crate::clipboard_image::read_clipboard_image()
+            .expect("successfully written screenshot must decode");
+        let request = app.handle_right_click();
+        assert_eq!(request.is_some(), copy_on_select);
+        assert!(app.text_selection.selected_text().is_none());
+        if copy_on_select {
+            assert_eq!(crate::clipboard_image::read_clipboard_image(), Some(image),
+                "right-click must not overwrite a new screenshot by re-copying the highlighted selection");
+        } else {
+            assert_eq!(
+                crate::win32::read_paste_string_from_clipboard().unwrap(),
+                "AUTO_COPY_MARKER"
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn copy_on_select_right_click_copies_keyboard_selection_then_requests_paste() {
+    let _locale = crate::test_support::lock_locale();
+    let _clipboard = crate::clipboard_image::CLIPBOARD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let mut app = test_app();
+    app.window_id = Some("window-a".into());
+    app.tab_id = Some("tab-a".into());
+    app.pane_id = Some("pane-a".into());
+    let tab = app.current_tab_mut();
+    tab.pane_open = true;
+    tab.copy_on_select = true;
+    tab.insert_input_str("selected draft");
+    tab.select_all_input();
+    if let Err(error) = crate::win32::copy_text_to_clipboard("before selection") {
+        eprintln!("copy_on_select_right_click_copies_keyboard_selection_then_requests_paste: clipboard unavailable; skipping: {error}");
+        return;
+    }
+
+    assert!(app.handle_right_click().is_some());
+    assert_eq!(
+        crate::win32::read_paste_string_from_clipboard().unwrap(),
+        "selected draft"
+    );
+}
+
+#[test]
+fn copy_on_select_settings_updates_are_owner_scoped_and_preserve_missing_values() {
+    let mut app = test_app();
+    app.window_id = Some("window-a".into());
+    app.owner_tab_id = Some("tab-a".into());
+    app.tab_id = Some("tab-a".into());
+    for (window, tab, value, expected) in [
+        ("window-a", "tab-a", Some(true), true),
+        ("window-b", "tab-a", Some(false), true),
+        ("window-a", "tab-b", Some(false), true),
+        ("window-a", "tab-a", None, true),
+        ("window-a", "tab-a", Some(false), false),
+    ] {
+        let mut params = json!({ "window_id": window, "tab_id": tab });
+        if let Some(value) = value {
+            params["copy_on_select"] = json!(value);
+        }
+        app.handle_event(AppEvent::WtEvent {
+            method: "set_agent_state".into(),
+            pane_id: String::new(),
+            tab_id: Some(tab.into()),
+            params,
+        });
+        assert_eq!(app.current_tab().copy_on_select, expected);
+    }
+    assert!(!app.tab_sessions.contains_key("tab-b"));
+}
+
 #[test]
 fn completed_turn_user_input_hit_spans_full_row_with_wide_cells() {
     let mut app = test_app();
     app.state = ConnectionState::Connected;
     app.current_tab_mut().completed_turns.push(CompletedTurn {
         prompt: "界 A".into(),
-        details: Vec::new(),
+        details: Vec::new().into(),
         expanded: true,
         trailing_marker: None,
     });
@@ -15878,7 +22482,7 @@ fn completed_turn_prompt_rows_expose_state_aware_action_links() {
     app.state = ConnectionState::Connected;
     app.current_tab_mut().completed_turns.push(CompletedTurn {
         prompt: "ACTION_LINK_FIRST\nACTION_LINK_SECOND".into(),
-        details: vec![ChatMessage::Agent("ACTION_LINK_DETAIL".into())],
+        details: vec![ChatMessage::Agent("ACTION_LINK_DETAIL".into())].into(),
         expanded: true,
         trailing_marker: None,
     });
@@ -15922,7 +22526,7 @@ fn completed_turn_triangle_click_ignores_text_drag_and_hidden_chat() {
     app.state = ConnectionState::Connected;
     app.current_tab_mut().completed_turns.push(CompletedTurn {
         prompt: "MOUSE_GUARD_PROMPT".into(),
-        details: vec![ChatMessage::Agent("MOUSE_GUARD_DETAIL".into())],
+        details: vec![ChatMessage::Agent("MOUSE_GUARD_DETAIL".into())].into(),
         expanded: true,
         trailing_marker: None,
     });
@@ -16096,7 +22700,7 @@ fn completed_turn_mouse_selection_continues_with_keyboard_navigation() {
     for prompt in ["MOUSE_SELECT_OLDER", "MOUSE_SELECT_NEWER"] {
         app.current_tab_mut().completed_turns.push(CompletedTurn {
             prompt: prompt.into(),
-            details: vec![ChatMessage::Agent(format!("DETAIL_{prompt}"))],
+            details: vec![ChatMessage::Agent(format!("DETAIL_{prompt}"))].into(),
             expanded: true,
             trailing_marker: None,
         });
@@ -16142,7 +22746,8 @@ fn completed_turn_triangle_hits_follow_visible_scrolled_turns() {
             prompt: format!("MOUSE_VISIBLE_TURN_{index:02}"),
             details: vec![ChatMessage::Agent(format!(
                 "MOUSE_VISIBLE_DETAIL_{index:02}"
-            ))],
+            ))]
+            .into(),
             expanded: false,
             trailing_marker: None,
         });
@@ -16209,7 +22814,7 @@ fn completed_turn_prompt_hits_survive_a_clipped_header_row() {
             .map(|index| format!("CLIPPED_PROMPT_ROW_{index}"))
             .collect::<Vec<_>>()
             .join("\n"),
-        details: vec![ChatMessage::Agent("CLIPPED_PROMPT_DETAIL".into())],
+        details: vec![ChatMessage::Agent("CLIPPED_PROMPT_DETAIL".into())].into(),
         expanded: true,
         trailing_marker: None,
     });
@@ -16256,7 +22861,7 @@ fn completed_turn_triangle_hit_uses_header_glyph_not_prompt_glyphs() {
     app.state = ConnectionState::Connected;
     app.current_tab_mut().completed_turns.push(CompletedTurn {
         prompt: "▼ ▶ MOUSE_GLYPH_PROMPT".into(),
-        details: vec![ChatMessage::Agent("MOUSE_GLYPH_DETAIL".into())],
+        details: vec![ChatMessage::Agent("MOUSE_GLYPH_DETAIL".into())].into(),
         expanded: true,
         trailing_marker: None,
     });
@@ -16337,7 +22942,8 @@ fn clicking_completed_tool_header_toggles_only_that_tool() {
                 content: Vec::new(),
                 locations: Vec::new(),
             },
-        ],
+        ]
+        .into(),
         expanded: true,
         trailing_marker: None,
     });
@@ -16528,7 +23134,8 @@ fn pending_tool_in_completed_turn_keeps_clickable_status_marker() {
                 exit_code: None,
                 content: Vec::new(),
                 locations: Vec::new(),
-            }],
+            }]
+            .into(),
             expanded: true,
             trailing_marker: None,
         });
@@ -16859,7 +23466,7 @@ fn estimated_chat_height_stops_after_filling_available_rows() {
     for index in 0..100 {
         app.current_tab_mut().completed_turns.push(CompletedTurn {
             prompt: format!("prompt {index}"),
-            details: vec![ChatMessage::Agent(format!("response {index}"))],
+            details: vec![ChatMessage::Agent(format!("response {index}"))].into(),
             expanded: true,
             trailing_marker: None,
         });
@@ -16904,7 +23511,8 @@ fn render_large_mixed_chat_keeps_latest_content_and_width_correct() {
                     content: Vec::new(),
                     locations: Vec::new(),
                 },
-            ],
+            ]
+            .into(),
             expanded: true,
             trailing_marker: None,
         });
@@ -16983,7 +23591,8 @@ fn render_large_mixed_chat_keeps_latest_content_and_width_correct() {
                     status: PlanEntryStatus::Pending,
                 },
             ]),
-        ],
+        ]
+        .into(),
         expanded: true,
         trailing_marker: None,
     });
@@ -17060,7 +23669,8 @@ fn repeated_deep_scroll_reuses_intermediate_turn_heights() {
             prompt: format!("CACHED_SCROLL_TURN_{index:03}"),
             details: vec![ChatMessage::Agent(format!(
                 "CACHED_SCROLL_DETAIL_{index:03}"
-            ))],
+            ))]
+            .into(),
             expanded: true,
             trailing_marker: None,
         });
@@ -17100,7 +23710,7 @@ fn wrapped_live_message_stops_before_completed_history() {
         )));
     app.current_tab_mut().completed_turns.push(CompletedTurn {
         prompt: "OLDER_COMPLETED_TURN".into(),
-        details: vec![ChatMessage::Agent("older detail".into())],
+        details: vec![ChatMessage::Agent("older detail".into())].into(),
         expanded: true,
         trailing_marker: None,
     });
@@ -17124,7 +23734,8 @@ fn completed_turn_height_cache_invalidates_for_width_and_expansion() {
         prompt: "CACHE_INVALIDATION_PROMPT".into(),
         details: vec![ChatMessage::Agent(
             "detail text that wraps differently after the pane becomes narrow".repeat(4),
-        )],
+        )]
+        .into(),
         expanded: false,
         trailing_marker: None,
     });
@@ -17163,7 +23774,7 @@ fn completed_turn_height_estimate_tracks_cache_updates_and_width() {
     for index in 0..4 {
         tab.completed_turns.push(CompletedTurn {
             prompt: format!("ESTIMATED_HEIGHT_TURN_{index}"),
-            details: Vec::new(),
+            details: Vec::new().into(),
             expanded: false,
             trailing_marker: None,
         });
@@ -17246,7 +23857,7 @@ fn collapsing_old_turn_immediately_restores_newer_collapsed_turn() {
     for index in 0..2 {
         app.current_tab_mut().completed_turns.push(CompletedTurn {
             prompt: format!("COLLAPSE_SCROLL_TURN_{index}"),
-            details: vec![ChatMessage::Agent("detail\n".repeat(20))],
+            details: vec![ChatMessage::Agent("detail\n".repeat(20))].into(),
             expanded: false,
             trailing_marker: None,
         });
@@ -17285,7 +23896,7 @@ fn expanding_completed_turn_keeps_prompt_and_older_buffer_rows_anchored() {
     for index in 0..4 {
         app.current_tab_mut().completed_turns.push(CompletedTurn {
             prompt: format!("ANCHOR_TOGGLE_TURN_{index}"),
-            details: vec![ChatMessage::Agent("expanded detail\n".repeat(20))],
+            details: vec![ChatMessage::Agent("expanded detail\n".repeat(20))].into(),
             expanded: false,
             trailing_marker: None,
         });
@@ -17334,7 +23945,7 @@ fn wheel_up_does_not_hide_collapsed_turns_when_history_fits() {
     for index in 0..2 {
         app.current_tab_mut().completed_turns.push(CompletedTurn {
             prompt: format!("FITTING_SCROLL_TURN_{index}"),
-            details: vec![ChatMessage::Agent("detail".into())],
+            details: vec![ChatMessage::Agent("detail".into())].into(),
             expanded: false,
             trailing_marker: None,
         });
@@ -17369,7 +23980,7 @@ fn chat_scrollbar_appears_only_for_overflow_and_tracks_scroll_position() {
         .completed_turns
         .push(CompletedTurn {
             prompt: "SCROLLBAR_FITTING_TURN".into(),
-            details: Vec::new(),
+            details: Vec::new().into(),
             expanded: false,
             trailing_marker: None,
         });
@@ -17390,7 +24001,7 @@ fn chat_scrollbar_appears_only_for_overflow_and_tracks_scroll_position() {
             .completed_turns
             .push(CompletedTurn {
                 prompt: format!("SCROLLBAR_OVERFLOW_TURN_{index}"),
-                details: Vec::new(),
+                details: Vec::new().into(),
                 expanded: false,
                 trailing_marker: None,
             });
@@ -17437,15 +24048,25 @@ fn chat_scrollbar_appears_only_for_overflow_and_tracks_scroll_position() {
 
 #[test]
 fn completed_turn_toggle_render_is_stable_after_first_frame() {
+    assert_completed_turn_toggle_render_is_stable(false);
+}
+
+#[test]
+fn completed_turn_toggle_markdown_render_is_stable_after_publication() {
+    assert_completed_turn_toggle_render_is_stable(true);
+}
+
+fn assert_completed_turn_toggle_render_is_stable(markdown: bool) {
     let _locale = crate::test_support::lock_locale();
     for height in 6..=16 {
         for selected_index in 0..4 {
             let mut app = test_app();
             app.state = ConnectionState::Connected;
+            app.render_agent_markdown = markdown;
             for index in 0..4 {
                 app.current_tab_mut().completed_turns.push(CompletedTurn {
                     prompt: format!("STABLE_TOGGLE_TURN_{index}"),
-                    details: vec![ChatMessage::Agent("detail\n".repeat(20))],
+                    details: vec![ChatMessage::Agent("detail\n".repeat(20))].into(),
                     expanded: false,
                     trailing_marker: None,
                 });
@@ -17454,7 +24075,18 @@ fn completed_turn_toggle_render_is_stable_after_first_frame() {
 
             app.current_tab_mut().select_completed_turn(selected_index);
             app.current_tab_mut().toggle_selected_completed_turn();
-            let first_expanded = render_to_text(&mut app, 80, height);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let first_expanded = loop {
+                let text = render_to_text(&mut app, 80, height);
+                if !markdown || !app.current_tab().agent_markdown.borrow().has_pending() {
+                    break text;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "Markdown did not settle"
+                );
+                std::thread::yield_now();
+            };
             let second_expanded = render_to_text(&mut app, 80, height);
             assert_eq!(
                 first_expanded, second_expanded,
@@ -17496,7 +24128,8 @@ fn completed_tool_output_update_invalidates_cached_turn_height() {
                 exit_code: None,
             }],
             locations: Vec::new(),
-        }],
+        }]
+        .into(),
         expanded: true,
         trailing_marker: None,
     });
@@ -17570,6 +24203,65 @@ fn render_permission_compact_shows_hint() {
     assert!(
         text.contains("[1/3]"),
         "the compact permission row must expose the pending count; rendered:\n{text}"
+    );
+}
+
+#[test]
+fn pending_permission_hides_slash_autocomplete_until_queue_is_empty() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let mut app = test_app();
+    app.state = ConnectionState::Connected;
+    app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    assert!(app.command_popup_state().is_some());
+    assert_eq!(app.current_tab().input, "/");
+
+    app.current_tab_mut()
+        .permission
+        .push_back(perm_with("FIRST_PERMISSION"));
+    app.current_tab_mut()
+        .permission
+        .push_back(perm_with("SECOND_PERMISSION"));
+
+    let first_pending = render_to_text(&mut app, 80, 7);
+    assert!(
+        first_pending.contains("FIRST_PERMISSION") || first_pending.contains("Y/N"),
+        "the short pane must keep the approval prompt or its compact hint visible; rendered:\n{first_pending}"
+    );
+    assert!(
+        !first_pending.contains("/help"),
+        "slash autocomplete must yield to the approval prompt; rendered:\n{first_pending}"
+    );
+    assert_eq!(
+        app.current_tab().input,
+        "/",
+        "the slash draft must be preserved"
+    );
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+    assert_eq!(app.current_tab().permission.len(), 1);
+    let second_pending = render_to_text(&mut app, 80, 7);
+    assert!(
+        !second_pending.contains("/help"),
+        "autocomplete must stay hidden until the last permission is resolved; rendered:\n{second_pending}"
+    );
+    assert_eq!(
+        app.current_tab().input,
+        "/",
+        "resolving a permission must preserve the draft"
+    );
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+    assert!(app.current_tab().permission.is_empty());
+    let after_resolution = render_to_text(&mut app, 80, 7);
+    assert!(
+        after_resolution.contains("/help"),
+        "slash autocomplete must return after the permission queue clears; rendered:\n{after_resolution}"
+    );
+    assert_eq!(
+        app.current_tab().input,
+        "/",
+        "the draft must remain unchanged"
     );
 }
 
@@ -17715,9 +24407,12 @@ fn fix_target_pane_is_late_bound_by_prompt_id() {
 #[test]
 fn manual_fix_uses_the_helpers_captured_source_target() {
     let mut app = test_app();
+    app.state = ConnectionState::Connected;
     app.source_session_id = Some("captured-source-pane".into());
 
     app.cmd_fix(false, String::new());
+    let tab_id = app.active_tab_key().to_owned();
+    complete_autofix_capture(&mut app, &tab_id);
 
     let prompt = app.current_tab().turn.prompt().unwrap();
     assert_eq!(
@@ -18568,7 +25263,8 @@ fn search_and_thought_hit_rows_follow_scrolling_and_skipped_active_content() {
                     duration_ms: None,
                 },
                 search_tool_message(&id, "Completed", "history query with wrapped words"),
-            ],
+            ]
+            .into(),
             expanded: true,
             trailing_marker: None,
         });
@@ -19217,7 +25913,8 @@ fn chat_reading_position_completed_history_survives_active_cleanup() {
                     .map(|i| format!("HISTORY_{i:03}"))
                     .collect::<Vec<_>>()
                     .join("\n"),
-            )],
+            )]
+            .into(),
             expanded: true,
             trailing_marker: None,
         });
@@ -19254,6 +25951,8 @@ fn chat_reading_position_background_cancel_preserves_viewport() {
             let mut app = test_app();
             app.state = ConnectionState::Connected;
             submit_autofix_prompt(&mut app, "pane-1");
+            app.current_tab_mut().prompt_queue.active_automatic_id =
+                app.current_tab().turn.prompt_id();
             let lines = |prefix| {
                 (0..90)
                     .map(|i| format!("{prefix}_{i:03}"))
@@ -19262,7 +25961,7 @@ fn chat_reading_position_background_cancel_preserves_viewport() {
             };
             app.current_tab_mut().completed_turns.push(CompletedTurn {
                 prompt: "history".into(),
-                details: vec![ChatMessage::System(lines("HISTORY"))],
+                details: vec![ChatMessage::System(lines("HISTORY"))].into(),
                 expanded: true,
                 trailing_marker: None,
             });
@@ -19341,7 +26040,8 @@ fn chat_reading_position_completed_marker_geometry_and_click() {
                 ChatMessage::System(first),
                 ChatMessage::System("LATER_MESSAGE".into()),
                 search_tool_message("later", "Completed", "LATER_QUERY"),
-            ],
+            ]
+            .into(),
             expanded: true,
             trailing_marker: Some("MARKER".into()),
         });
@@ -19381,7 +26081,8 @@ fn chat_reading_position_completed_marker_preserves_later_message() {
                     .join("\n"),
             ),
             search_tool_message("later", "Completed", "LATER_QUERY"),
-        ],
+        ]
+        .into(),
         expanded: true,
         trailing_marker: Some("MARKER".into()),
     });
@@ -19412,7 +26113,8 @@ fn chat_reading_position_completed_marker_preserves_thought_source() {
                 .join("\n"),
             expanded: true,
             duration_ms: Some(12345),
-        }],
+        }]
+        .into(),
         expanded: true,
         trailing_marker: Some("(canceled)".into()),
     });
@@ -20052,7 +26754,7 @@ fn chat_reading_position_is_tab_local_and_keeps_history_navigation_lazy() {
     for index in 0..200 {
         app.current_tab_mut().completed_turns.push(CompletedTurn {
             prompt: format!("HISTORY_{index:03}"),
-            details: vec![ChatMessage::Agent("detail".into())],
+            details: vec![ChatMessage::Agent("detail".into())].into(),
             expanded: true,
             trailing_marker: None,
         });
@@ -20503,7 +27205,8 @@ fn completed_tool_call_defaults_compact_and_expands_independently() {
                 path: r"C:\src\main.rs".into(),
                 line: Some(42),
             }],
-        }],
+        }]
+        .into(),
         expanded: true,
         trailing_marker: None,
     });
@@ -20541,6 +27244,7 @@ fn completed_tool_call_defaults_compact_and_expands_independently() {
 
 #[test]
 fn failed_completed_tool_keeps_bounded_diagnostic_preview() {
+    let _locale = crate::test_support::lock_locale();
     let mut app = test_app();
     app.state = ConnectionState::Connected;
     app.current_tab_mut().completed_turns.push(CompletedTurn {
@@ -20561,7 +27265,8 @@ fn failed_completed_tool_keeps_bounded_diagnostic_preview() {
             exit_code: Some(1),
             content: Vec::new(),
             locations: Vec::new(),
-        }],
+        }]
+        .into(),
         expanded: true,
         trailing_marker: None,
     });
@@ -20650,7 +27355,8 @@ fn completed_tool_expansion_preserves_its_header_row_and_rebuilds_height() {
                 locations: Vec::new(),
             },
             ChatMessage::Agent("answer below the tool".repeat(8)),
-        ],
+        ]
+        .into(),
         expanded: true,
         trailing_marker: None,
     });
@@ -20741,7 +27447,7 @@ fn completed_tool_disclosures_anchor_visible_headers_below_clipped_prompts() {
                 .map(|index| format!("CLIPPED_TOOL_PROMPT_{index}"))
                 .collect::<Vec<_>>()
                 .join("\n"),
-            details,
+            details: details.into(),
             expanded: true,
             trailing_marker: None,
         });
@@ -20813,7 +27519,7 @@ fn thinking_is_pinned_one_row_above_input() {
     let row = text
         .lines()
         .position(|line| line.contains(&label))
-        .expect("Thinking row must render");
+        .unwrap_or_else(|| panic!("Thinking row must render:\n{text}"));
     let expected_row = usize::from(HEIGHT - input_height - 1);
 
     assert_eq!(
@@ -21000,6 +27706,12 @@ fn cancelling_lazy_prompt_binds_its_tagged_session_and_becomes_resumable() {
     );
     app.request_turn_cancel_for_tab(DEFAULT_TAB_ID);
 
+    let observation_id = uuid::Uuid::new_v4();
+    app.handle_event(AppEvent::SessionTelemetryBound {
+        tab_id: DEFAULT_TAB_ID.into(),
+        session_id: "lazy-session".into(),
+        observation_id,
+    });
     app.handle_event(AppEvent::SessionAttached {
         tab_id: DEFAULT_TAB_ID.into(),
         session_id: "lazy-session".into(),
@@ -21008,6 +27720,10 @@ fn cancelling_lazy_prompt_binds_its_tagged_session_and_becomes_resumable() {
         current_model_id: None,
     });
 
+    assert_eq!(
+        app.current_tab().telemetry_observation,
+        Some(("lazy-session".into(), observation_id))
+    );
     assert_eq!(
         app.current_tab()
             .active_prompt_cancellation
@@ -21182,7 +27898,10 @@ fn reset_keeps_cancellation_barrier_and_preserves_next_draft() {
     assert_eq!(app.current_tab().input, "keep next draft");
 
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert_eq!(app.current_tab().input, "keep next draft");
+    assert_eq!(
+        app.current_tab().prompt_queue.entries[0].submission.text,
+        "keep next draft"
+    );
     assert_eq!(
         prompt_rx.try_recv().expect("old prompt remains queued").id,
         prompt_id
@@ -21864,6 +28583,538 @@ fn submit_proposal_prompt(app: &mut App, session_id: &str) {
 
 const TERMINAL_AGENT_PROPOSAL_PAYLOAD: &str = r#"{"schema_version":1,"origin":"terminal_agent","recommended_choice":1,"choices":[{"choice":1,"title":"restart service","rationale":"r","actions":[{"type":"send","input":"Restart-Service foo"}]}]}"#;
 
+fn stage_error_fix_telemetry_proposal(
+    app: &mut App,
+    is_autofix: bool,
+) -> (
+    String,
+    tokio::sync::oneshot::Receiver<
+        crate::agent_tools::action_proposal::channel::ProposalFinalStatus,
+    >,
+) {
+    use crate::agent_tools::action_proposal::{
+        channel::{ProposalChannelManager, ProposalValidationStatus},
+        pipe::ProposalPayloadSource,
+        schema::McpActionTool,
+    };
+    app.state = ConnectionState::Connected;
+    app.mode = AppMode::Chat;
+    stage_proposal_session(app, "fix-telemetry");
+    let generation = app.current_tab().autofix.generation;
+    app.turn_submit_prompt(
+        "fix-telemetry",
+        SubmittedPrompt {
+            id: 99,
+            text: "restart it".into(),
+            submitted_at_unix_s: 0.0,
+            context: TurnContext::with_target_pane("pane-9"),
+            autofix: is_autofix.then_some(AutofixContext { generation }),
+        },
+    );
+    let tab = app.current_tab_mut();
+    tab.pane_open = true;
+    let manager = Arc::new(ProposalChannelManager::new());
+    app.set_proposal_channels(Arc::clone(&manager));
+    let channel = manager
+        .issue(
+            "fix-telemetry".into(),
+            99,
+            Some("pane-9".into()),
+            is_autofix,
+        )
+        .unwrap();
+    let context = manager.begin_validation(&channel).unwrap();
+    let proposal_id = context.proposal_id.clone();
+    let decision = app.evaluate_direct_terminal_action_proposal(
+        &context,
+        r#"{"summary":"Repair the failure","command":"Get-Date"}"#,
+        ProposalPayloadSource::Mcp(McpActionTool::RunCommandInCurrentShell),
+    );
+    assert_eq!(decision.status, ProposalValidationStatus::Accepted);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    assert!(manager.accept_validation(&proposal_id, tx));
+    (proposal_id, rx)
+}
+
+fn flush_error_fix_telemetry_frame(app: &mut App, width: u16, height: u16) -> String {
+    let text = render_to_text(app, width, height);
+    app.log_error_fix_offered_if_visible();
+    text
+}
+
+#[test]
+fn error_fix_telemetry_requires_display_then_run_and_deduplicates() {
+    use crate::telemetry::capture::{take, Event};
+    take();
+    let mut app = test_app();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    app.recommendation_tx = tx;
+    let (proposal_id, mut final_rx) = stage_error_fix_telemetry_proposal(&mut app, true);
+    assert!(take().is_empty(), "validation is not an offer");
+    assert!(app.commit_terminal_action_proposal(&proposal_id));
+    assert!(!app.commit_terminal_action_proposal(&proposal_id));
+    assert!(take().is_empty(), "committing a hidden card is not display");
+    assert!(flush_error_fix_telemetry_frame(&mut app, 100, 30).contains("Get-Date"));
+    let offer_id = app.current_tab().autofix.offer.as_ref().unwrap().id;
+    assert_eq!(take(), vec![Event::ErrorFixOffered(offer_id)]);
+
+    flush_error_fix_telemetry_frame(&mut app, 100, 30);
+    app.project_active_tab_state();
+    app.turn_close("fix-telemetry");
+    flush_error_fix_telemetry_frame(&mut app, 100, 30);
+    assert!(
+        take().is_empty(),
+        "redraw, projection and completion are not offers"
+    );
+
+    app.turn_execute_card("fix-telemetry");
+    assert!(take().is_empty(), "acceptance belongs to the executor");
+    let execution = rx.try_recv().unwrap();
+    assert!(!execution.insert_only);
+    let run = execution.run.unwrap();
+    assert_eq!(run.offer_id, offer_id);
+    assert_eq!(run.source, "Manual");
+    assert!(app.current_tab().autofix.offer.as_ref().unwrap().accepted);
+    assert!(app.error_fix_run_identity("fix-telemetry").is_none());
+    assert_eq!(
+        final_rx.try_recv().unwrap(),
+        crate::agent_tools::action_proposal::channel::ProposalFinalStatus::Confirmed
+    );
+    app.turn_execute_card("fix-telemetry");
+    flush_error_fix_telemetry_frame(&mut app, 100, 30);
+    assert!(take().is_empty());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn error_fix_telemetry_queues_source_once_and_rejects_stale_identity() {
+    use crate::telemetry::capture::take;
+
+    for source in ["Manual", "Detection", "Unknown"] {
+        take();
+        let mut app = test_app();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.recommendation_tx = tx;
+        let (proposal_id, _final_rx) = stage_error_fix_telemetry_proposal(&mut app, true);
+        assert!(app.commit_terminal_action_proposal(&proposal_id));
+        app.current_tab_mut().autofix.offer.as_mut().unwrap().source = source;
+        assert!(app.error_fix_run_identity("fix-telemetry").is_none());
+        flush_error_fix_telemetry_frame(&mut app, 100, 30);
+        take();
+
+        let generation = app.current_tab().autofix.generation;
+        app.current_tab_mut().autofix.generation += 1;
+        assert!(app.error_fix_run_identity("fix-telemetry").is_none());
+        app.current_tab_mut().autofix.generation = generation;
+        let offer = app.current_tab_mut().autofix.offer.as_mut().unwrap();
+        let prompt_id = offer.prompt_id;
+        offer.prompt_id += 1;
+        assert!(app.error_fix_run_identity("fix-telemetry").is_none());
+        app.current_tab_mut()
+            .autofix
+            .offer
+            .as_mut()
+            .unwrap()
+            .prompt_id = prompt_id;
+
+        app.turn_execute_card("fix-telemetry");
+        let run = rx.try_recv().unwrap().run.unwrap();
+        assert_eq!(run.source, source);
+        assert_eq!(
+            run.offer_id,
+            app.current_tab().autofix.offer.as_ref().unwrap().id
+        );
+        assert_ne!(run.run_id, uuid::Uuid::nil());
+        assert!(app.current_tab().autofix.offer.as_ref().unwrap().accepted);
+        assert!(take().is_empty(), "the producer must not emit acceptance");
+        app.turn_execute_card("fix-telemetry");
+        assert!(
+            rx.try_recv().is_err(),
+            "a confirmed offer must not be retried"
+        );
+    }
+}
+
+#[test]
+fn error_fix_telemetry_nonoverlapping_autocomplete_allows_offer_and_enter_acceptance() {
+    use crate::telemetry::capture::{take, Event};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    take();
+    let mut app = test_app();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    app.recommendation_tx = tx;
+    let (proposal_id, mut final_rx) = stage_error_fix_telemetry_proposal(&mut app, true);
+    app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    assert!(app.command_popup_state().is_some());
+    assert!(app.commit_terminal_action_proposal(&proposal_id));
+    assert_eq!(
+        app.current_tab().recommendation_focus,
+        RecommendationFocus::Button
+    );
+    assert_eq!(app.current_tab().selected_button, 0);
+
+    let text = flush_error_fix_telemetry_frame(&mut app, 100, 40);
+    let command_row = text
+        .lines()
+        .position(|line| line.contains("Get-Date"))
+        .unwrap();
+    let popup_row = text
+        .lines()
+        .position(|line| line.contains("/help"))
+        .unwrap();
+    assert!(
+        command_row < popup_row,
+        "the card and autocomplete must both be visible"
+    );
+    assert!(app.command_popup_state().is_some());
+    let offer_id = app.current_tab().autofix.offer.as_ref().unwrap().id;
+    assert_eq!(take(), vec![Event::ErrorFixOffered(offer_id)]);
+    flush_error_fix_telemetry_frame(&mut app, 100, 40);
+    assert!(take().is_empty(), "redrawing must not offer twice");
+
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(take().is_empty(), "acceptance belongs to the executor");
+    let execution = rx.try_recv().unwrap();
+    let run = execution.run.unwrap();
+    assert_eq!(run.offer_id, offer_id);
+    assert_eq!(run.source, "Manual");
+    assert!(!execution.insert_only);
+    assert_eq!(execution.context.target_pane_id(), Some("pane-9"));
+    assert!(matches!(
+        execution.choice.actions.as_slice(),
+        [crate::coordinator::RecommendedAction::Send { input, .. }] if input == "Get-Date"
+    ));
+    assert_eq!(
+        final_rx.try_recv().unwrap(),
+        crate::agent_tools::action_proposal::channel::ProposalFinalStatus::Confirmed
+    );
+    assert_eq!(app.current_tab().input, "/", "Run must preserve the draft");
+    assert!(app.current_tab().turn.recommendations().is_none());
+    flush_error_fix_telemetry_frame(&mut app, 100, 40);
+    assert!(take().is_empty());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn error_fix_telemetry_overlapping_autocomplete_and_clipping_suppress_offer() {
+    use crate::telemetry::capture::{take, Event};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    take();
+    let mut app = test_app();
+    let (proposal_id, _final_rx) = stage_error_fix_telemetry_proposal(&mut app, true);
+    app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    assert!(app.commit_terminal_action_proposal(&proposal_id));
+    for (width, height) in [(100, 12), (1, 1)] {
+        assert!(app.command_popup_state().is_some());
+        let text = flush_error_fix_telemetry_frame(&mut app, width, height);
+        // Literal chat may remain visible behind the popup; offer telemetry
+        // still requires the recommendation card itself to be unobscured.
+        if width == 1 {
+            assert!(!text.contains("Get-Date"), "one-cell frame clips the text");
+        }
+        assert!(!app.recommendation_rendered);
+        assert!(take().is_empty(), "no offer at {width}x{height}");
+    }
+    let offer_id = app.current_tab().autofix.offer.as_ref().unwrap().id;
+    assert!(flush_error_fix_telemetry_frame(&mut app, 100, 40).contains("Get-Date"));
+    assert_eq!(take(), vec![Event::ErrorFixOffered(offer_id)]);
+}
+
+#[test]
+fn error_fix_telemetry_waits_for_unobscured_open_card() {
+    use crate::telemetry::capture::{take, Event};
+    take();
+    let mut app = test_app();
+    let (proposal_id, _final_rx) = stage_error_fix_telemetry_proposal(&mut app, true);
+    assert!(app.commit_terminal_action_proposal(&proposal_id));
+    app.current_tab_mut().pane_open = false;
+    flush_error_fix_telemetry_frame(&mut app, 100, 30);
+    assert!(take().is_empty(), "stashed pane");
+    app.current_tab_mut().pane_open = true;
+    app.current_tab_mut().current_view = View::Agents;
+    flush_error_fix_telemetry_frame(&mut app, 100, 30);
+    assert!(take().is_empty(), "session picker");
+    app.current_tab_mut().current_view = View::Chat;
+    app.help_overlay_visible = true;
+    flush_error_fix_telemetry_frame(&mut app, 100, 30);
+    assert!(take().is_empty(), "help overlay");
+    app.help_overlay_visible = false;
+    flush_error_fix_telemetry_frame(&mut app, 1, 1);
+    assert!(take().is_empty(), "no space for card content");
+    flush_error_fix_telemetry_frame(&mut app, 100, 6);
+    let offer_id = app.current_tab().autofix.offer.as_ref().unwrap().id;
+    assert_eq!(
+        take(),
+        vec![Event::ErrorFixOffered(offer_id)],
+        "compact card"
+    );
+}
+
+#[test]
+fn error_fix_telemetry_excludes_insert_cancel_and_failed_dispatch() {
+    use crate::telemetry::capture::take;
+    for action in ["insert", "cancel", "failed", "revoked"] {
+        take();
+        let mut app = test_app();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        app.recommendation_tx = tx;
+        let mut rx = Some(rx);
+        if action == "failed" {
+            drop(rx.take());
+        }
+        let (proposal_id, mut final_rx) = stage_error_fix_telemetry_proposal(&mut app, true);
+        assert!(app.commit_terminal_action_proposal(&proposal_id));
+        flush_error_fix_telemetry_frame(&mut app, 100, 30);
+        assert_eq!(take().len(), 1);
+        match action {
+            "cancel" => app.turn_cancel("fix-telemetry"),
+            "revoked" => {
+                app.proposal_channels.resolve_final(
+                    &proposal_id,
+                    crate::agent_tools::action_proposal::channel::ProposalFinalStatus::Superseded,
+                );
+                app.turn_execute_card("fix-telemetry");
+            }
+            _ => {
+                app.current_tab_mut().selected_button = usize::from(action == "insert");
+                app.turn_execute_card("fix-telemetry");
+            }
+        }
+        flush_error_fix_telemetry_frame(&mut app, 100, 30);
+        assert!(
+            take().is_empty(),
+            "{action} must not count as Run acceptance"
+        );
+        if action == "insert" {
+            let execution = rx.as_mut().unwrap().try_recv().unwrap();
+            assert!(execution.insert_only);
+            assert!(execution.run.is_none());
+            assert_eq!(
+                final_rx.try_recv().unwrap(),
+                crate::agent_tools::action_proposal::channel::ProposalFinalStatus::Confirmed
+            );
+        } else if action == "failed" {
+            assert_eq!(
+                final_rx.try_recv().unwrap(),
+                crate::agent_tools::action_proposal::channel::ProposalFinalStatus::Unavailable
+            );
+            assert!(app.recommendation_tx.is_closed());
+        } else {
+            assert!(rx.as_mut().unwrap().try_recv().is_err());
+        }
+    }
+}
+
+#[test]
+fn error_fix_telemetry_excludes_generic_actions_and_undisplayed_acceptance() {
+    use crate::telemetry::capture::take;
+    for is_autofix in [false, true] {
+        take();
+        let mut app = test_app();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.recommendation_tx = tx;
+        let (proposal_id, _final_rx) = stage_error_fix_telemetry_proposal(&mut app, is_autofix);
+        assert!(app.commit_terminal_action_proposal(&proposal_id));
+        if !is_autofix {
+            flush_error_fix_telemetry_frame(&mut app, 100, 30);
+        }
+        app.turn_execute_card("fix-telemetry");
+        let execution = rx
+            .try_recv()
+            .expect("existing execution behavior preserved");
+        assert!(execution.run.is_none());
+        assert!(take().is_empty());
+    }
+}
+
+#[test]
+fn error_fix_telemetry_excludes_analysis_explanation_and_stale_proposals() {
+    use crate::telemetry::capture::take;
+    take();
+    let mut app = test_app();
+    let (proposal_id, _final_rx) = stage_error_fix_telemetry_proposal(&mut app, true);
+    flush_error_fix_telemetry_frame(&mut app, 100, 30);
+    assert!(take().is_empty(), "analysis is not a recommendation");
+    app.turn_observe_chunk(
+        "fix-telemetry",
+        ChunkKind::Message,
+        "Here is why it failed.",
+    );
+    app.turn_close("fix-telemetry");
+    flush_error_fix_telemetry_frame(&mut app, 100, 30);
+    assert!(take().is_empty(), "explanation is not executable");
+    assert!(!app.commit_terminal_action_proposal(&proposal_id));
+    assert!(take().is_empty(), "stale commit is not an offer");
+}
+
+#[test]
+fn error_fix_telemetry_ignores_stale_generation_and_new_turn_gets_new_id() {
+    use crate::telemetry::capture::{take, Event};
+    take();
+    let mut app = test_app();
+    let (proposal_id, _final_rx) = stage_error_fix_telemetry_proposal(&mut app, true);
+    assert!(app.commit_terminal_action_proposal(&proposal_id));
+    let old_id = app.current_tab().autofix.offer.as_ref().unwrap().id;
+    app.current_tab_mut().autofix.generation += 1;
+    flush_error_fix_telemetry_frame(&mut app, 100, 30);
+    assert!(take().is_empty(), "invalidated autofix generation");
+    let (proposal_id, _final_rx) = stage_error_fix_telemetry_proposal(&mut app, true);
+    assert!(app.commit_terminal_action_proposal(&proposal_id));
+    let new_id = app.current_tab().autofix.offer.as_ref().unwrap().id;
+    assert_ne!(old_id, new_id);
+    flush_error_fix_telemetry_frame(&mut app, 100, 30);
+    assert_eq!(take(), vec![Event::ErrorFixOffered(new_id)]);
+}
+
+#[test]
+fn error_fix_telemetry_blocked_shell_failure_never_arms_ui_or_analysis() {
+    use crate::telemetry::{
+        capture::{take, Event},
+        AutoFixPolicyState,
+    };
+    take();
+    let mut app = test_app();
+    app.owner_tab_id = Some(DEFAULT_TAB_ID.to_string());
+    app.autofix_enabled = true;
+    app.autofix_policy_state = AutoFixPolicyState::Enabled;
+    app.handle_event(AppEvent::WtEvent {
+        method: "shell_command_failed".into(),
+        pane_id: "blocked-shell".into(),
+        tab_id: Some(DEFAULT_TAB_ID.into()),
+        params: json!({"autofix_policy_state": "disabled", "autofix_enabled": false}),
+    });
+    assert_eq!(
+        take(),
+        vec![Event::ErrorDetected {
+            policy: AutoFixPolicyState::Disabled,
+            enabled: false,
+        }]
+    );
+    assert!(!app.show_notification_banner);
+    assert!(app.wt_notifications.is_empty());
+    assert!(app.current_tab().autofix.detected_offer.is_none());
+    assert!(app.current_tab().autofix.offer.is_none());
+    assert!(matches!(
+        app.current_tab().autofix.bar_snapshot,
+        AutofixBarSnapshot::Idle
+    ));
+}
+
+#[test]
+fn error_fix_telemetry_blocked_shell_failure_rejects_unscoped_or_invalid_events() {
+    use crate::telemetry::capture::take;
+    let mut app = test_app();
+    app.owner_tab_id = Some(DEFAULT_TAB_ID.to_string());
+    for (pane, tab, params) in [
+        (
+            "pane",
+            Some("other-tab"),
+            json!({"autofix_policy_state": "disabled", "autofix_enabled": false}),
+        ),
+        (
+            "pane",
+            None,
+            json!({"autofix_policy_state": "disabled", "autofix_enabled": false}),
+        ),
+        (
+            "",
+            Some(DEFAULT_TAB_ID),
+            json!({"autofix_policy_state": "disabled", "autofix_enabled": false}),
+        ),
+        (
+            "pane",
+            Some(DEFAULT_TAB_ID),
+            json!({"autofix_policy_state": "enabled", "autofix_enabled": false}),
+        ),
+        (
+            "pane",
+            Some(DEFAULT_TAB_ID),
+            json!({"autofix_policy_state": "disabled", "autofix_enabled": true}),
+        ),
+        (
+            "pane",
+            Some(DEFAULT_TAB_ID),
+            json!({"autofix_policy_state": "disabled", "autofix_enabled": "false"}),
+        ),
+    ] {
+        take();
+        app.handle_event(AppEvent::WtEvent {
+            method: "shell_command_failed".into(),
+            pane_id: pane.into(),
+            tab_id: tab.map(str::to_string),
+            params,
+        });
+        assert!(take().is_empty());
+        assert!(!app.show_notification_banner);
+        assert!(app.current_tab().autofix.detected_offer.is_none());
+    }
+}
+
+#[test]
+fn error_fix_telemetry_policy_is_independent_of_effective_setting() {
+    use crate::telemetry::{
+        capture::{take, Event},
+        AutoFixPolicyState,
+    };
+    let mut app = test_app();
+    assert_eq!(app.autofix_policy_state, AutoFixPolicyState::Unknown);
+    for (wire, policy) in [
+        ("disabled", AutoFixPolicyState::Disabled),
+        ("notConfigured", AutoFixPolicyState::NotConfigured),
+        ("enabled", AutoFixPolicyState::Enabled),
+        ("invalid-private-string", AutoFixPolicyState::Unknown),
+    ] {
+        take();
+        app.handle_event(AppEvent::WtEvent {
+            method: "agent_config_changed".into(),
+            pane_id: String::new(),
+            tab_id: None,
+            params: json!({"autofix_enabled": false, "autofix_policy_state": wire}),
+        });
+        app.handle_event(AppEvent::WtEvent {
+            method: "vt_sequence".into(),
+            pane_id: "failing-pane".into(),
+            tab_id: Some(DEFAULT_TAB_ID.into()),
+            params: json!({"sequence": "osc:133;D;1"}),
+        });
+        assert_eq!(
+            take(),
+            vec![Event::ErrorDetected {
+                policy,
+                enabled: false
+            }]
+        );
+        assert!(!app.autofix_enabled);
+    }
+}
+
+#[test]
+fn error_fix_telemetry_detection_flow_is_not_replaced_by_a_busy_detection() {
+    let mut app = test_app();
+    app.state = ConnectionState::Connected;
+    app.autofix_enabled = true;
+    stage_proposal_session(&mut app, "fix-telemetry");
+    let failure = || AppEvent::WtEvent {
+        method: "vt_sequence".into(),
+        pane_id: "pane-9".into(),
+        tab_id: Some(DEFAULT_TAB_ID.into()),
+        params: json!({"sequence": "osc:133;D;1"}),
+    };
+    app.handle_event(failure());
+    complete_autofix_capture(&mut app, DEFAULT_TAB_ID);
+    let tab = app.current_tab();
+    let detected = tab.autofix.detected_offer.as_ref().unwrap().1;
+    let flow = tab.autofix.offer.as_ref().unwrap();
+    assert_eq!(flow.id, detected);
+    assert_eq!(flow.source, "Detection");
+    app.handle_event(failure());
+    let tab = app.current_tab();
+    assert_ne!(tab.autofix.detected_offer.as_ref().unwrap().1, detected);
+    assert_eq!(tab.autofix.offer.as_ref().unwrap().id, detected);
+}
+
 fn stage_direct_proposal(
     app: &mut App,
     manager: &std::sync::Arc<crate::agent_tools::action_proposal::channel::ProposalChannelManager>,
@@ -21968,10 +29219,14 @@ fn executing_committed_recommendation_keeps_compact_summary() {
     app.handle_event(AppEvent::AgentMessageEnd {
         session_id: session_id.into(),
     });
-    assert!(matches!(
-        app.session_tab(session_id).completed_turns[0].details.last(),
-        Some(ChatMessage::Agent(text)) if text == "Restart-Service foo"
-    ));
+    assert!(!app.session_tab(session_id).completed_turns[0]
+        .details
+        .iter()
+        .any(|message| matches!(message, ChatMessage::Agent(text)
+            if text.contains("Restart-Service foo"))));
+    // Producer completion is not command confirmation: the authoritative
+    // proposal is still visible, but is not yet a permanent history summary.
+    assert!(render_to_text(&mut app, 80, 24).contains("Restart-Service foo"));
 
     app.turn_execute_card(session_id);
 
@@ -22056,6 +29311,61 @@ fn direct_proposal_history_distinguishes_localized_insert_and_run() {
 }
 
 #[test]
+fn disconnected_recommendation_teardown_is_not_user_cancellation() {
+    let _locale = crate::test_support::lock_locale();
+    rust_i18n::set_locale("en-US");
+    for end_before_action in [false, true] {
+        let mut app = test_app();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        app.recommendation_tx = tx;
+        drop(rx);
+        let manager = std::sync::Arc::new(
+            crate::agent_tools::action_proposal::channel::ProposalChannelManager::new(),
+        );
+        app.set_proposal_channels(std::sync::Arc::clone(&manager));
+        let session = "disconnected-action";
+        stage_proposal_session(&mut app, session);
+        submit_proposal_prompt(&mut app, session);
+        let (proposal_id, mut final_rx) = stage_direct_proposal(&mut app, &manager, session);
+        let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
+        app.handle_event(AppEvent::DirectTerminalActionProposalCommit {
+            proposal_id,
+            responder: commit_tx,
+        });
+        assert!(commit_rx.blocking_recv().unwrap());
+        if end_before_action {
+            app.turn_close(session);
+        }
+        app.turn_execute_card(session);
+        assert_eq!(
+            final_rx.try_recv().unwrap(),
+            crate::agent_tools::action_proposal::channel::ProposalFinalStatus::Unavailable
+        );
+        let tab = app.session_tab(session);
+        assert!(tab.pending_queue_action.is_none());
+        assert!(tab
+            .messages
+            .iter()
+            .chain(tab.completed_turns.iter().flat_map(|turn| &turn.details))
+            .any(
+                |m| matches!(m, ChatMessage::Error(text) if text == t!("connection.lost").as_ref())
+            ));
+        assert_eq!(tab.completed_turns.len(), 1);
+        assert_eq!(tab.completed_turns[0].trailing_marker, None);
+        assert!(!format!("{:?}", tab.completed_turns).contains("(canceled)"));
+        assert_eq!(tab.turn.is_cancelling(), !end_before_action);
+        if !end_before_action {
+            assert!(tab
+                .active_prompt_cancellation
+                .as_ref()
+                .unwrap()
+                .token
+                .is_cancelled());
+        }
+    }
+}
+
+#[test]
 fn direct_proposal_cancel_history_marks_action_not_title() {
     let _locale = crate::test_support::lock_locale();
     for (locale, canceled) in [("en-US", "(canceled)"), ("zh-CN", "(已取消)")] {
@@ -22130,6 +29440,38 @@ fn direct_proposal_cancel_history_marks_action_not_title() {
 }
 
 #[test]
+fn replayed_legacy_shell_text_keeps_plain_summary_without_live_validation() {
+    let _locale = crate::test_support::lock_locale();
+    rust_i18n::set_locale("en-US");
+    for input in ["echo first\necho second", "echo\tvalue", "git status\r\n"] {
+        let mut tab = TabSession::default();
+        tab.messages = vec![
+            ChatMessage::User("saved request".into()),
+            ChatMessage::Agent(
+                json!({
+                    "choices": [{
+                        "choice": 1, "title": "Saved command", "rationale": "",
+                        "actions": [{"type": "send", "parent": "", "input": input}]
+                    }]
+                })
+                .to_string(),
+            ),
+        ]
+        .into();
+        tab.pack_replayed_messages_into_turns();
+        assert_eq!(
+            tab.completed_turns[0].details,
+            vec![ChatMessage::Agent(input.into())],
+            "history must decode old shell text rather than expose its JSON"
+        );
+        assert!(
+            tab.turn.recommendations().is_none(),
+            "replay is not a live proposal"
+        );
+    }
+}
+
+#[test]
 fn replayed_recommendations_do_not_assume_run_or_insert() {
     let _locale = crate::test_support::lock_locale();
     for locale in ["en-US", "zh-CN"] {
@@ -22149,7 +29491,8 @@ fn replayed_recommendations_do_not_assume_run_or_insert() {
                 })
                 .to_string(),
             ),
-        ];
+        ]
+        .into();
         tab.pack_replayed_messages_into_turns();
         assert_eq!(
             tab.completed_turns[0].details,
@@ -22814,13 +30157,13 @@ fn message_list_focus_routes_arrows_to_completed_turn_selection() {
     tab.record_input_history("historical prompt");
     tab.completed_turns.push(CompletedTurn {
         prompt: "older prompt".into(),
-        details: Vec::new(),
+        details: Vec::new().into(),
         expanded: false,
         trailing_marker: None,
     });
     tab.completed_turns.push(CompletedTurn {
         prompt: "newer prompt".into(),
-        details: Vec::new(),
+        details: Vec::new().into(),
         expanded: false,
         trailing_marker: None,
     });
@@ -22864,7 +30207,8 @@ fn render_chat_keeps_keyboard_selected_completed_turn_visible() {
             prompt: format!("SELECT_SCROLL_TURN_{index:02}"),
             details: vec![ChatMessage::Agent(format!(
                 "ACK_SELECT_SCROLL_TURN_{index:02}"
-            ))],
+            ))]
+            .into(),
             expanded: true,
             trailing_marker: None,
         });
@@ -23119,7 +30463,7 @@ fn recommendation_card_enter_wins_over_draft_input() {
 }
 
 #[test]
-fn recommendation_input_focus_submits_draft_instead_of_executing_card() {
+fn recommendation_input_focus_queues_draft_without_dismissing_card() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let mut app = test_app();
     app.state = ConnectionState::Connected;
@@ -23135,12 +30479,12 @@ fn recommendation_input_focus_submits_draft_instead_of_executing_card() {
 
     assert!(app.current_tab().input.is_empty());
     assert!(
-        app.current_tab().turn.recommendations().is_none(),
-        "submitting from the input must dismiss the old recommendation",
+        app.current_tab().turn.recommendations().is_some(),
+        "queued input must preserve the unresolved recommendation",
     );
     assert!(
-        matches!(app.current_tab().turn, TurnState::Submitted(_)),
-        "Enter must submit the draft instead of executing the selected card",
+        app.current_tab().prompt_queue.entries.len() == 1,
+        "Enter must queue the draft without executing the selected card",
     );
 }
 
@@ -23170,7 +30514,7 @@ fn typing_is_ignored_while_a_past_turn_is_selected() {
     let mut app = test_app();
     app.current_tab_mut().completed_turns.push(CompletedTurn {
         prompt: "old prompt".into(),
-        details: Vec::new(),
+        details: Vec::new().into(),
         expanded: false,
         trailing_marker: None,
     });
@@ -23197,7 +30541,7 @@ fn typing_returns_to_input_after_clearing_selection() {
     let mut app = test_app();
     app.current_tab_mut().completed_turns.push(CompletedTurn {
         prompt: "old prompt".into(),
-        details: Vec::new(),
+        details: Vec::new().into(),
         expanded: false,
         trailing_marker: None,
     });
@@ -23261,6 +30605,7 @@ fn stage_surfaced_recommendation(
         submitted_at_unix_s: 0.0,
         context: TurnContext {
             target_pane_id: target_pane_id.map(str::to_string),
+            ..TurnContext::default()
         },
         autofix: target_pane_id.map(|_| AutofixContext { generation: 0 }),
     };
@@ -23287,6 +30632,254 @@ fn send_choice(parent: &str, input: &str) -> crate::coordinator::RecommendationC
             input: input.into(),
         }],
     }
+}
+
+#[test]
+fn recommendation_history_preserves_queue_barrier_for_both_end_timings() {
+    let _locale = crate::test_support::lock_locale();
+    for insert_only in [false, true] {
+        for ended_before_click in [false, true] {
+            let mut app = test_app();
+            app.state = ConnectionState::Connected;
+            app.current_tab_mut().session_id = Some(DEFAULT_TAB_ID.into());
+            app.session_to_tab
+                .insert(DEFAULT_TAB_ID.into(), DEFAULT_TAB_ID.into());
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            app.prompt_tx = tx;
+            let (action_tx, mut action_rx) = mpsc::unbounded_channel();
+            app.recommendation_tx = action_tx;
+            stage_surfaced_recommendation(
+                &mut app,
+                vec![send_choice("pane", "echo merged")],
+                0,
+                Some("pane"),
+            );
+            if let TurnState::Surfaced { end_pending, .. } = &mut app.current_tab_mut().turn {
+                *end_pending = true;
+            }
+            let prompt_id = app.current_tab().turn.prompt_id().unwrap();
+            app.current_tab_mut().selected_button = usize::from(insert_only);
+            app.current_tab_mut().replace_input("follow-up".into());
+            app.enqueue_input(None);
+            if ended_before_click {
+                app.handle_event(AppEvent::AgentMessageEnd {
+                    session_id: DEFAULT_TAB_ID.into(),
+                });
+            }
+            app.turn_execute_card(DEFAULT_TAB_ID);
+            assert_eq!(
+                action_rx.try_recv().unwrap().completion,
+                Some((DEFAULT_TAB_ID.into(), prompt_id))
+            );
+            if !ended_before_click {
+                app.handle_event(AppEvent::AgentMessageEnd {
+                    session_id: DEFAULT_TAB_ID.into(),
+                });
+            }
+            let label = if insert_only {
+                t!("chat.tool_kind.insert")
+            } else {
+                t!("chat.tool_kind.run")
+            };
+            let completed = app.current_tab().completed_turns.last().unwrap();
+            assert!(completed.details.iter().any(|message| matches!(message,
+                ChatMessage::Agent(text) if text == &format!("{label}: echo merged"))));
+            assert!(completed.trailing_marker.is_none());
+            assert_eq!(app.current_tab().pending_queue_action, Some(prompt_id));
+            assert!(rx.try_recv().is_err());
+            app.handle_event(AppEvent::RecommendationExecutionSettled {
+                tab_id: DEFAULT_TAB_ID.into(),
+                prompt_id,
+                success: true,
+            });
+            assert_eq!(rx.try_recv().unwrap().text, "follow-up");
+        }
+    }
+}
+
+#[test]
+fn recommendation_action_handoff_blocks_queue_until_correlated_completion() {
+    let _locale = crate::test_support::lock_locale();
+    let mut app = test_app();
+    app.state = ConnectionState::Connected;
+    app.tab_id = Some(DEFAULT_TAB_ID.into());
+    app.current_tab_mut().session_id = Some(DEFAULT_TAB_ID.into());
+    app.session_to_tab
+        .insert(DEFAULT_TAB_ID.into(), DEFAULT_TAB_ID.into());
+    let (recommendation_tx, mut recommendation_rx) = mpsc::unbounded_channel();
+    app.recommendation_tx = recommendation_tx;
+    let (prompt_tx, mut prompt_rx) = mpsc::unbounded_channel();
+    app.prompt_tx = prompt_tx;
+    stage_surfaced_recommendation(
+        &mut app,
+        vec![send_choice("pane", "echo test")],
+        0,
+        Some("pane"),
+    );
+    let card_id = PromptSubmission::new("card".into(), None).id;
+    if let TurnState::Surfaced { prompt, .. } = &mut app.current_tab_mut().turn {
+        prompt.id = card_id;
+    }
+    app.current_tab_mut().input = "next queued request".into();
+    app.enqueue_input(None);
+    app.turn_execute_card(DEFAULT_TAB_ID);
+    let execution = recommendation_rx
+        .try_recv()
+        .expect("confirmed action dispatch");
+    assert_eq!(execution.completion, Some((DEFAULT_TAB_ID.into(), card_id)));
+    assert!(app.current_tab().turn.recommendations().is_none());
+    assert_eq!(app.current_tab().pending_queue_action, Some(card_id));
+
+    app.handle_event(AppEvent::Tick);
+    assert!(
+        prompt_rx.try_recv().is_err(),
+        "resolving a card must not release the action barrier"
+    );
+    app.cmd_clear();
+    assert_eq!(
+        app.current_tab().pending_queue_action,
+        Some(card_id),
+        "/clear must retain the action handoff"
+    );
+    app.handle_event(AppEvent::RecommendationExecutionSettled {
+        tab_id: DEFAULT_TAB_ID.into(),
+        prompt_id: card_id.wrapping_add(1),
+        success: false,
+    });
+    assert_eq!(app.current_tab().pending_queue_action, Some(card_id));
+    assert_eq!(
+        app.current_tab().prompt_queue.entries.len(),
+        1,
+        "stale failure must not discard the owning queue"
+    );
+    assert!(prompt_rx.try_recv().is_err());
+
+    app.rename_tab_session(DEFAULT_TAB_ID, "renamed-action-tab", Some("window"));
+    app.handle_event(AppEvent::RecommendationExecutionSettled {
+        tab_id: DEFAULT_TAB_ID.into(),
+        prompt_id: card_id,
+        success: true,
+    });
+    assert!(app.current_tab().pending_queue_action.is_none());
+    assert_eq!(prompt_rx.try_recv().unwrap().text, "next queued request");
+}
+
+#[test]
+fn recommendation_action_failure_pauses_queue_and_retired_completion_is_ignored() {
+    let _locale = crate::test_support::lock_locale();
+    let mut app = test_app();
+    app.state = ConnectionState::Connected;
+    let (prompt_tx, mut prompt_rx) = mpsc::unbounded_channel();
+    app.prompt_tx = prompt_tx;
+    app.current_tab_mut().pending_queue_action = Some(701);
+    app.current_tab_mut().input = "wait for action".into();
+    app.enqueue_input(None);
+    app.handle_event(AppEvent::RecommendationExecutionSettled {
+        tab_id: DEFAULT_TAB_ID.into(),
+        prompt_id: 701,
+        success: false,
+    });
+    assert!(app.current_tab().pending_queue_action.is_none());
+    assert_eq!(app.current_tab().prompt_queue.entries.len(), 1);
+    assert!(app.pending_queue_paused());
+    assert!(prompt_rx.try_recv().is_err());
+    app.discard_pending_inputs();
+    app.current_tab_mut().input = "fresh request after failure".into();
+    app.enqueue_input(None);
+    let fresh = prompt_rx.try_recv().unwrap();
+    assert_eq!(fresh.text, "fresh request after failure");
+    app.current_tab_mut().pending_queue_action = Some(702);
+    app.reset_tab_session_for(DEFAULT_TAB_ID);
+    assert!(app.current_tab().pending_queue_action.is_none());
+    app.current_tab_mut().pending_queue_action = Some(703);
+    app.current_tab_mut().input = "survives retired failure".into();
+    app.enqueue_input(None);
+    app.handle_event(AppEvent::RecommendationExecutionSettled {
+        tab_id: DEFAULT_TAB_ID.into(),
+        prompt_id: 702,
+        success: false,
+    });
+    assert_eq!(app.current_tab().pending_queue_action, Some(703));
+    assert_eq!(app.current_tab().prompt_queue.entries.len(), 1);
+    assert!(prompt_rx.try_recv().is_err());
+    app.handle_event(AppEvent::RecommendationExecutionSettled {
+        tab_id: DEFAULT_TAB_ID.into(),
+        prompt_id: 703,
+        success: true,
+    });
+    assert!(prompt_rx.try_recv().is_err());
+    assert!(app.current_tab().turn.is_cancelling());
+    app.handle_event(AppEvent::PromptCancellationSettled {
+        prompt_id: fresh.id,
+        started: false,
+    });
+    assert_eq!(
+        prompt_rx.try_recv().unwrap().text,
+        "survives retired failure"
+    );
+}
+
+#[test]
+fn recommendation_action_rejected_locally_is_not_marked_executed() {
+    let _locale = crate::test_support::lock_locale();
+    let mut app = test_app();
+    app.state = ConnectionState::Connected;
+    app.test_recommendation_rx.take();
+    stage_surfaced_recommendation(
+        &mut app,
+        vec![send_choice("pane", "echo test")],
+        0,
+        Some("pane"),
+    );
+    app.current_tab_mut().input = "wait for confirmed action".into();
+    app.enqueue_input(None);
+    app.turn_execute_card(DEFAULT_TAB_ID);
+    assert!(app.current_tab().pending_queue_action.is_none());
+    assert!(app.current_tab().turn.is_idle());
+    assert_eq!(app.current_tab().prompt_queue.entries.len(), 1);
+    assert!(app.pending_queue_paused());
+    assert!(app.current_tab().messages.iter().any(|message| {
+        matches!(message, ChatMessage::Error(text) if text == t!("connection.lost").as_ref())
+    }));
+}
+
+#[test]
+fn queue_preserves_new_input_when_an_earlier_cancellation_settles_as_an_error() {
+    let _locale = crate::test_support::lock_locale();
+    let mut app = test_app();
+    app.state = ConnectionState::Connected;
+    app.current_tab_mut().session_id = Some("queue-cancel-session".into());
+    app.session_to_tab
+        .insert("queue-cancel-session".into(), DEFAULT_TAB_ID.into());
+    let (prompt_tx, mut prompt_rx) = mpsc::unbounded_channel();
+    app.prompt_tx = prompt_tx;
+    app.current_tab_mut().input = "active request".into();
+    app.enqueue_input(None);
+    prompt_rx.try_recv().unwrap();
+    app.handle_event(AppEvent::AgentMessageChunk {
+        session_id: "queue-cancel-session".into(),
+        text: "started".into(),
+    });
+    app.current_tab_mut().input = "old pending request".into();
+    app.enqueue_input(None);
+    app.cmd_stop(true, false);
+    assert_eq!(app.current_tab().prompt_queue.entries.len(), 1);
+    app.current_tab_mut().input = "new request after stop".into();
+    app.enqueue_input(None);
+    assert!(prompt_rx.try_recv().is_err());
+    app.handle_event(AppEvent::AgentError {
+        session_id: Some("queue-cancel-session".into()),
+        failure: crate::protocol::acp::failure::AgentFailure::Cancelled,
+        message: "cancelled".into(),
+    });
+    assert!(prompt_rx.try_recv().is_err());
+    assert!(app.pending_queue_paused());
+    app.resume_pending_inputs();
+    assert_eq!(prompt_rx.try_recv().unwrap().text, "old pending request");
+    app.handle_event(AppEvent::AgentMessageEnd {
+        session_id: "queue-cancel-session".into(),
+    });
+    assert_eq!(prompt_rx.try_recv().unwrap().text, "new request after stop");
 }
 
 fn open_choice() -> crate::coordinator::RecommendationChoice {
@@ -23415,6 +31008,7 @@ fn known_cli_id_returns_some_for_all_first_party_clis() {
     assert_eq!(known_cli_id(&CliSource::Copilot), Some("copilot"));
     assert_eq!(known_cli_id(&CliSource::Gemini), Some("gemini"));
     assert_eq!(known_cli_id(&CliSource::OpenCode), Some("opencode"));
+    assert_eq!(known_cli_id(&CliSource::Antigravity), Some("antigravity"));
 }
 
 #[test]
@@ -23424,6 +31018,218 @@ fn known_cli_id_returns_none_for_unknown_variant() {
         known_cli_id(&CliSource::Unknown("anything".to_string())),
         None
     );
+}
+
+#[test]
+fn antigravity_resume_keeps_acp_and_cli_sessions_in_their_own_stores() {
+    use crate::agent_sessions::{
+        AgentSession, AgentStatus, CliSource, SessionLocation, SessionOrigin,
+    };
+    for origin in [SessionOrigin::AgentPane, SessionOrigin::Unknown] {
+        let _capture = crate::wt_protocol_events::capture_test_published_events();
+        let row = AgentSession {
+            key: "antigravity-history".into(),
+            cli_source: CliSource::Antigravity,
+            pane_session_id: None,
+            window_id: None,
+            tab_id: None,
+            title: "Antigravity history".into(),
+            cwd: std::path::PathBuf::from("/home/u/project with spaces"),
+            started_at: std::time::SystemTime::UNIX_EPOCH,
+            last_activity_at: std::time::SystemTime::UNIX_EPOCH,
+            status: AgentStatus::Historical,
+            last_error: None,
+            current_tool: None,
+            attention_reason: None,
+            attention_timestamp_ms: None,
+            attention_cooldown_until_ms: None,
+            log_path: None,
+            origin: origin.clone(),
+            location: SessionLocation::Wsl {
+                distro: "Ubuntu".into(),
+            },
+        };
+        let mut app = test_app();
+        app.owner_tab_id = Some("caller-tab".into());
+        app.window_id = Some("41".into());
+        app.current_agent_id = "copilot".into();
+        app.agent_supports_load_session = false;
+        app.agent_sessions.merge_historical(vec![row.clone()]);
+        app.activate_agent_session_routed(&row);
+        let command = app.last_dispatched_command_for_test().unwrap();
+        let events = crate::wt_protocol_events::take_test_published_events();
+        if origin == SessionOrigin::AgentPane {
+            assert_eq!(command.kind, DispatchedCommandKind::ResumeInAgentPane);
+            let event = events
+                .iter()
+                .map(|event| serde_json::from_str::<serde_json::Value>(event).unwrap())
+                .find(|event| event["method"] == "resume_in_new_agent_tab")
+                .expect("ACP resume must publish the actual new-agent-tab event");
+            assert_eq!(event["params"]["agent_id"], "antigravity");
+            assert_eq!(event["params"]["agent_source"], "wsl");
+            assert_eq!(event["params"]["wsl_distro"], "Ubuntu");
+            assert_eq!(event["params"]["cwd"], "/home/u/project with spaces");
+            assert_eq!(event["params"]["session_id"], "antigravity-history");
+            assert_eq!(event["params"]["tab_id"], "caller-tab");
+            assert_eq!(event["params"]["window_id"], "41");
+        } else {
+            assert_eq!(command.kind, DispatchedCommandKind::NewTabResume);
+            assert!(command.argv.join(" ").contains(
+                "wsl.exe -d Ubuntu --cd \"/home/u/project with spaces\" -- bash -lc \"exec 'agy' '--conversation' 'antigravity-history'\""
+            ));
+            assert!(!events
+                .iter()
+                .any(|event| event.contains("resume_in_new_agent_tab")));
+        }
+    }
+}
+
+#[test]
+fn antigravity_wsl_cli_resume_preserves_literal_cwd_arguments() {
+    use crate::agent_sessions::{
+        AgentSession, AgentStatus, CliSource, SessionLocation, SessionOrigin,
+    };
+
+    for (cwd, argument) in [
+        ("/home/u/%CD%", "/home/u/%CD%"),
+        (
+            "/home/u/project with spaces",
+            r#""/home/u/project with spaces""#,
+        ),
+        (r#"/home/u/a"b\"#, r#""/home/u/a\"b\\""#),
+    ] {
+        let row = AgentSession {
+            key: "antigravity-history".into(),
+            cli_source: CliSource::Antigravity,
+            pane_session_id: None,
+            window_id: None,
+            tab_id: None,
+            title: "Antigravity CLI conversation".into(),
+            cwd: std::path::PathBuf::from(cwd),
+            started_at: std::time::SystemTime::UNIX_EPOCH,
+            last_activity_at: std::time::SystemTime::UNIX_EPOCH,
+            status: AgentStatus::Historical,
+            last_error: None,
+            current_tool: None,
+            attention_reason: None,
+            attention_timestamp_ms: None,
+            attention_cooldown_until_ms: None,
+            log_path: None,
+            origin: SessionOrigin::Unknown,
+            location: SessionLocation::Wsl {
+                distro: "Ubuntu".into(),
+            },
+        };
+        let mut app = test_app();
+        app.window_id = Some("41".into());
+        app.agent_sessions.merge_historical(vec![row.clone()]);
+        app.activate_agent_session_routed(&row);
+        let dispatched = app.last_dispatched_command_for_test().unwrap();
+        assert_eq!(dispatched.kind, DispatchedCommandKind::NewTabResume);
+        let command = dispatched
+            .argv
+            .windows(2)
+            .find(|args| args[0] == "-c")
+            .unwrap();
+        assert_eq!(
+            command[1],
+            format!(
+                "wsl.exe -d Ubuntu --cd {argument} -- bash -lc \"exec 'agy' '--conversation' 'antigravity-history'\""
+            ),
+            "WSL cwd must remain literal without an outer command shell: {cwd:?}"
+        );
+        assert!(!dispatched.argv.iter().any(|arg| arg == "-d"));
+        assert!(dispatched
+            .argv
+            .windows(2)
+            .any(|args| { args[0] == "--title" && args[1] == "Antigravity CLI conversation" }));
+    }
+}
+
+#[test]
+fn cli_resume_rejects_unsafe_session_ids_before_dispatch() {
+    use crate::agent_sessions::{AgentStatus, CliSource, SessionEvent, SessionLocation};
+    for key in [
+        "bad;echo marker",
+        "bad&echo marker",
+        "$(echo marker)",
+        "`echo marker`",
+        "id%PATH%",
+        "bad\nid",
+        "",
+        "sidekick-child",
+    ] {
+        for location in [
+            SessionLocation::Host,
+            SessionLocation::Wsl {
+                distro: "Ubuntu".into(),
+            },
+        ] {
+            let mut app = test_app();
+            let event = SessionEvent::SessionStarted {
+                key: key.to_string(),
+                cli_source: CliSource::Antigravity,
+                pane_session_id: "owner-pane".into(),
+                cwd: std::path::PathBuf::from("/tmp/owned"),
+                title: "untrusted identifier".into(),
+            };
+            app.agent_sessions.apply(event);
+            app.agent_sessions.apply(SessionEvent::SessionStopped {
+                key: key.to_string(),
+                reason: "test".into(),
+            });
+            let mut row = app.agent_sessions.get(&key.to_string()).unwrap().clone();
+            row.location = location;
+            app.dispatch_resume(&row);
+            assert!(
+                app.last_dispatched_command_for_test().is_none(),
+                "unsafe id was dispatched: {key:?}"
+            );
+            assert_eq!(
+                app.agent_sessions.get(&key.to_string()).unwrap().status,
+                AgentStatus::Ended
+            );
+        }
+    }
+}
+
+#[test]
+fn cli_resume_rejects_unsafe_wsl_distro_before_dispatch() {
+    use crate::agent_sessions::{CliSource, SessionEvent, SessionLocation};
+    for distro in [
+        "Ubuntu&echo marker",
+        "Ubuntu;echo marker",
+        "Ubuntu extra",
+        "Ubuntu\"x",
+        "$(echo marker)",
+        "",
+    ] {
+        let mut app = test_app();
+        app.agent_sessions.apply(SessionEvent::SessionStarted {
+            key: "safe-session".into(),
+            cli_source: CliSource::Antigravity,
+            pane_session_id: "owner".into(),
+            cwd: std::path::PathBuf::from("/tmp/owned"),
+            title: "source validation".into(),
+        });
+        app.agent_sessions.apply(SessionEvent::SessionStopped {
+            key: "safe-session".into(),
+            reason: "test".into(),
+        });
+        let mut row = app
+            .agent_sessions
+            .get(&"safe-session".to_string())
+            .unwrap()
+            .clone();
+        row.location = SessionLocation::Wsl {
+            distro: distro.into(),
+        };
+        app.dispatch_resume(&row);
+        assert!(
+            app.last_dispatched_command_for_test().is_none(),
+            "{distro:?}"
+        );
+    }
 }
 
 #[test]
@@ -23444,6 +31250,8 @@ fn enter_on_wsl_history_row_resumes_inside_distro() {
         last_error: None,
         current_tool: None,
         attention_reason: None,
+        attention_timestamp_ms: None,
+        attention_cooldown_until_ms: None,
         log_path: None,
         origin: SessionOrigin::Unknown,
         location: SessionLocation::Wsl {
@@ -23451,6 +31259,7 @@ fn enter_on_wsl_history_row_resumes_inside_distro() {
         },
     };
     let mut app = test_app();
+    app.window_id = Some("42".into());
     app.current_agent_source = crate::agent_source::AgentSource::Wsl {
         distro: "Ubuntu".into(),
     };
@@ -23559,7 +31368,7 @@ fn usage_cleared_removes_only_owner_snapshot_without_changing_chat() {
     app.tab_sessions.insert(
         "OWNER-TAB".to_string(),
         TabSession {
-            messages: vec![ChatMessage::System("keep this message".to_string())],
+            messages: vec![ChatMessage::System("keep this message".to_string())].into(),
             usage: Some(snapshot.clone()),
             session_id: Some("usage-session".to_string()),
             ..Default::default()
@@ -23831,4 +31640,531 @@ fn a_turn_with_no_chunks_still_makes_the_session_resumable() {
         app.tab_mut(DEFAULT_TAB_ID).resumable_session_id(),
         Some("fresh-session")
     );
+}
+
+mod five_file_projection_requirements {
+    use super::*;
+    use crate::agent_tools::action_proposal::{
+        channel::{ProposalChannelManager, ProposalValidationStatus},
+        pipe::ProposalPayloadSource,
+        schema::McpActionTool,
+    };
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn key(app: &mut App, code: KeyCode) {
+        app.handle_event(AppEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+
+    // Keep recommendation chrome out of copy-count assertions.
+    fn chat_only(app: &mut App, width: u16, height: u16) -> String {
+        use ratatui::{backend::TestBackend, layout::Rect, Terminal};
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::chat::render(
+                    frame,
+                    app,
+                    Rect::new(0, 0, width - 1, height),
+                    Rect::new(width - 1, 0, 1, height),
+                );
+            })
+            .unwrap();
+        buffer_to_text(terminal.backend().buffer())
+    }
+
+    fn active_choices(app: &mut App, choices: Vec<crate::coordinator::RecommendationChoice>) {
+        app.state = ConnectionState::Connected;
+        stage_proposal_session(app, DEFAULT_TAB_ID);
+        submit_proposal_prompt(app, DEFAULT_TAB_ID);
+        stage_surfaced_recommendation(app, choices, 1, Some("pane-9"));
+        if let TurnState::Surfaced { end_pending, .. } = &mut app.current_tab_mut().turn {
+            *end_pending = true;
+        }
+        app.current_tab_mut().pane_open = true;
+    }
+
+    #[test]
+    fn active_selected_choice_projects_all_actions_literally_once() {
+        let _locale = crate::test_support::lock_locale();
+        rust_i18n::set_locale("en-US");
+        let mut app = test_app();
+        let selected = serde_json::from_value(json!({
+            "choice": 2, "title": "selected", "actions": [
+                {"type":"send","input":"  echo  `literal` **stars** λ中  "},
+                {"type":"open_and_send","target":"tab","agent":"copilot",
+                 "input":"SECOND_ACTION <tag> [link](literal)"},
+                {"type":"open","target":"panel","direction":"right",
+                 "cwd":"C:\\literal path","title":"THIRD_ACTION"}
+            ]
+        }))
+        .unwrap();
+        active_choices(
+            &mut app,
+            vec![send_choice("", "UNSELECTED_SENTINEL"), selected],
+        );
+        for ended in [false, true] {
+            if ended {
+                app.handle_event(AppEvent::AgentMessageEnd {
+                    session_id: DEFAULT_TAB_ID.into(),
+                });
+            }
+            let chat = chat_only(&mut app, 160, 30);
+            assert!(chat.contains("  echo  `literal` **stars** λ"), "{chat}");
+            assert!(chat.contains('中'), "{chat}");
+            for marker in ["SECOND_ACTION", "THIRD_ACTION", "C:\\literal path"] {
+                assert_eq!(chat.matches(marker).count(), 1, "{chat}");
+            }
+            assert_eq!(chat.matches("`literal`").count(), 1, "{chat}");
+            assert!(!chat.contains("UNSELECTED_SENTINEL"), "{chat}");
+            assert!(
+                !app.current_tab().completed_turns.iter().any(|turn| {
+                    turn.details.iter().any(|message| {
+                        matches!(message,
+                    ChatMessage::Agent(text) if text.contains("UNSELECTED_SENTINEL")
+                        || text.contains("SECOND_ACTION"))
+                    })
+                }),
+                "an unresolved card must not become an all-choice history copy"
+            );
+        }
+    }
+
+    #[test]
+    fn unbroken_command_head_and_tail_are_reachable_with_existing_page_keys() {
+        let _locale = crate::test_support::lock_locale();
+        rust_i18n::set_locale("en-US");
+        let mut app = test_app();
+        let command = format!("HEAD_MARKER{}TAIL_MARKER", "x".repeat(2400));
+        active_choices(
+            &mut app,
+            vec![
+                send_choice("", "UNSELECTED_SENTINEL"),
+                send_choice("", &command),
+            ],
+        );
+        let mut saw_head = false;
+        let mut saw_tail = false;
+        for code in [KeyCode::PageUp, KeyCode::PageDown] {
+            for _ in 0..100 {
+                let chat = chat_only(&mut app, 48, 10);
+                saw_head |= chat.contains("HEAD_MARKER");
+                saw_tail |= chat.contains("TAIL_MARKER");
+                key(&mut app, code);
+            }
+        }
+        assert!(saw_head && saw_tail, "head={saw_head}, tail={saw_tail}");
+        assert!(app
+            .test_recommendation_rx
+            .as_mut()
+            .unwrap()
+            .try_recv()
+            .is_err());
+    }
+
+    #[test]
+    fn run_and_insert_dispatch_selected_bytes_and_history_before_and_after_end() {
+        let _locale = crate::test_support::lock_locale();
+        rust_i18n::set_locale("en-US");
+        let first = "  echo  `literal` **stars** λ中  ";
+        let second = "echo SECOND_ACTION";
+        for ended_before_action in [false, true] {
+            for insert in [false, true] {
+                let mut app = test_app();
+                let mut selected = send_choice("pane-9", first);
+                selected
+                    .actions
+                    .push(crate::coordinator::RecommendedAction::Send {
+                        parent: "pane-9".into(),
+                        input: second.into(),
+                    });
+                let expected_actions = selected.actions.clone();
+                active_choices(
+                    &mut app,
+                    vec![send_choice("", "UNSELECTED_SENTINEL"), selected],
+                );
+                app.current_tab_mut().replace_input("draft stays λ".into());
+                if ended_before_action {
+                    app.handle_event(AppEvent::AgentMessageEnd {
+                        session_id: DEFAULT_TAB_ID.into(),
+                    });
+                }
+                render_to_text(&mut app, 120, 35);
+                if insert {
+                    key(&mut app, KeyCode::Right);
+                }
+                key(&mut app, KeyCode::Enter);
+                let execution = app
+                    .test_recommendation_rx
+                    .as_mut()
+                    .unwrap()
+                    .try_recv()
+                    .unwrap();
+                assert_eq!(execution.choice.actions, expected_actions);
+                assert_eq!(execution.insert_only, insert);
+                assert_eq!(execution.context.target_pane_id(), Some("pane-9"));
+                assert_eq!(app.current_tab().input, "draft stays λ");
+                if !ended_before_action {
+                    app.handle_event(AppEvent::AgentMessageEnd {
+                        session_id: DEFAULT_TAB_ID.into(),
+                    });
+                }
+                let label = if insert {
+                    t!("chat.tool_kind.insert")
+                } else {
+                    t!("chat.tool_kind.run")
+                };
+                let expected = format!("{label}: {first}");
+                let details = &app.current_tab().completed_turns.last().unwrap().details;
+                assert_eq!(
+                    details
+                        .iter()
+                        .filter(|message| matches!(message,
+                        ChatMessage::Agent(text) if text == &expected))
+                        .count(),
+                    1,
+                    "history must retain exact selected command bytes: {details:?}",
+                );
+                assert!(!format!("{details:?}").contains("UNSELECTED_SENTINEL"));
+                assert!(app
+                    .test_recommendation_rx
+                    .as_mut()
+                    .unwrap()
+                    .try_recv()
+                    .is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn escape_cancels_card_before_clearing_draft() {
+        let _locale = crate::test_support::lock_locale();
+        rust_i18n::set_locale("en-US");
+        for ended_before_cancel in [false, true] {
+            let mut app = test_app();
+            let (proposal_id, mut final_rx) = stage_error_fix_telemetry_proposal(&mut app, false);
+            assert!(app.commit_terminal_action_proposal(&proposal_id));
+            if ended_before_cancel {
+                app.handle_event(AppEvent::AgentMessageEnd {
+                    session_id: "fix-telemetry".into(),
+                });
+            }
+            app.current_tab_mut().replace_input("keep draft".into());
+            render_to_text(&mut app, 100, 30);
+            key(&mut app, KeyCode::Esc);
+            assert_eq!(
+                final_rx.try_recv().unwrap(),
+                crate::agent_tools::action_proposal::channel::ProposalFinalStatus::Cancelled
+            );
+            assert!(app.current_tab().turn.recommendations().is_none());
+            assert_eq!(app.current_tab().input, "keep draft");
+            assert!(app.close_pane_armed_at.is_none());
+            assert!(app
+                .test_recommendation_rx
+                .as_mut()
+                .unwrap()
+                .try_recv()
+                .is_err());
+            key(&mut app, KeyCode::Esc);
+            assert!(
+                app.current_tab().input.is_empty(),
+                "only the next Escape clears the draft"
+            );
+            if !ended_before_cancel {
+                app.handle_event(AppEvent::AgentMessageEnd {
+                    session_id: "fix-telemetry".into(),
+                });
+            }
+            let details = &app.current_tab().completed_turns.last().unwrap().details;
+            assert_eq!(
+                details
+                    .iter()
+                    .filter(|message| matches!(message,
+                    ChatMessage::Agent(text) if text == "Get-Date (canceled)"))
+                    .count(),
+                1,
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn normal_mcp_line_break_feedback_is_retryable_without_card_or_dispatch() {
+        async fn dispatch(
+            app: &mut App,
+            manager: &ProposalChannelManager,
+            tool: &str,
+            arguments: serde_json::Value,
+        ) -> serde_json::Value {
+            use crate::agent_tools::action_proposal::pipe::{
+                ProposalValidationResponse, ValidationPhase,
+            };
+            crate::agent_tools::session_mcp::dispatch(
+                json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+                    "params":{"name":tool, "arguments":arguments}}),
+                |tool, arguments| async move {
+                    let context = manager.begin_mcp_validation(DEFAULT_TAB_ID).unwrap();
+                    let proposal_id = context.proposal_id.clone();
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    app.handle_event(AppEvent::DirectTerminalActionProposal {
+                        context,
+                        payload: arguments.to_string(),
+                        source: ProposalPayloadSource::Mcp(tool),
+                        responder: tx,
+                    });
+                    let decision = rx.await.unwrap();
+                    let accepted = decision.status == ProposalValidationStatus::Accepted;
+                    let retryable = if accepted {
+                        assert!(manager.accept_validation_detached(&proposal_id));
+                        assert!(app.commit_terminal_action_proposal(&proposal_id));
+                        false
+                    } else {
+                        manager.reject_validation(&proposal_id, decision.retryable)
+                    };
+                    Ok(ProposalValidationResponse {
+                        phase: ValidationPhase::Validation,
+                        status: decision.status,
+                        proposal_id: accepted.then_some(proposal_id),
+                        reason: decision.reason,
+                        retryable,
+                    })
+                },
+                |_| async { panic!("command proposal must not request clarification") },
+            )
+            .await
+            .unwrap()
+        }
+        let task = format!(
+            "HEAD \"50%!\r\n{} MIDDLE {} TAIL",
+            "abc ".repeat(300),
+            "xyz ".repeat(300)
+        );
+        for (exe, replacement) in [
+            ("copilot.cmd", "copilot.exe"),
+            ("copilot.exe", "copilot.cmd"),
+        ] {
+            let mut app = test_app();
+            app.state = ConnectionState::Connected;
+            app.current_tab_mut().pane_open = true;
+            app.delegate_agents = Some(Arc::new(std::sync::Mutex::new(
+                crate::coordinator::default_delegate_agent_runtimes(Some(exe), None, None),
+            )));
+            stage_proposal_session(&mut app, DEFAULT_TAB_ID);
+            submit_proposal_prompt(&mut app, DEFAULT_TAB_ID);
+            let manager = Arc::new(ProposalChannelManager::new());
+            app.set_proposal_channels(Arc::clone(&manager));
+            manager
+                .issue(DEFAULT_TAB_ID.into(), 99, Some("pane-9".into()), false)
+                .unwrap();
+            if exe == "copilot.cmd" {
+                let long_path = format!(r"C:\{}\copilot.cmd", "folder".repeat(34));
+                app.apply_delegate_config(&long_path, "", Some("copilot"));
+                let too_long = dispatch(
+                    &mut app,
+                    &manager,
+                    "delegate_task_in_new_workspace",
+                    json!({"summary":"Check", "task":format!("Check\n{}", "a".repeat(7994)), "placement":"new_tab"}),
+                )
+                .await;
+                assert_eq!(too_long["result"]["structuredContent"]["retryable"], true);
+                assert!(too_long["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("8191"));
+                assert!(app.current_tab().turn.recommendations().is_none());
+                app.apply_delegate_config(exe, "", Some("copilot"));
+            }
+            let response = dispatch(
+                &mut app,
+                &manager,
+                "delegate_task_in_new_workspace",
+                json!({"summary":"Investigate", "task":task, "placement":"new_tab"}),
+            )
+            .await;
+            assert_eq!(
+                response["result"]["structuredContent"]["status"],
+                "accepted"
+            );
+            let (head, expected) = if exe == "copilot.cmd" {
+                ("HEAD '50'''", task.replace("\"50%!\r\n", "'50'''"))
+            } else {
+                ("HEAD \"50%!", task.clone())
+            };
+            app.apply_delegate_config(replacement, "", Some("copilot"));
+            let mut visible = String::new();
+            for code in [KeyCode::PageUp, KeyCode::PageDown] {
+                for _ in 0..30 {
+                    visible.push_str(&chat_only(&mut app, 64, 10));
+                    key(&mut app, code);
+                }
+            }
+            for marker in [head, "MIDDLE", "TAIL"] {
+                assert!(visible.contains(marker), "{exe}: {marker}");
+            }
+            assert!(app
+                .test_recommendation_rx
+                .as_mut()
+                .unwrap()
+                .try_recv()
+                .is_err());
+            key(&mut app, KeyCode::Enter);
+            let execution = app
+                .test_recommendation_rx
+                .as_mut()
+                .unwrap()
+                .try_recv()
+                .unwrap();
+            assert_eq!(
+                execution.context.delegate.as_ref().unwrap().commandline,
+                exe
+            );
+            assert!(matches!(&execution.choice.actions[0],
+                crate::coordinator::RecommendedAction::OpenAndSend { input, .. } if input == &expected));
+        }
+
+        let line_break_expected = "Terminal action request rejected: malformed payload: This command contains a line break. Provide a single-line command, or, if the task needs multiple steps and the tool is available, propose delegating it with `delegate_task_in_new_workspace`.";
+        let control_expected = "Terminal action request rejected: malformed payload: shell commands must not contain ASCII control characters (U+0000–U+001F or U+007F)";
+        let separators = ["\r", "\n", "\r\n"].into_iter().map(str::to_string).chain(
+            (0u8..=0x1f)
+                .chain([0x7f])
+                .filter(|ch| !matches!(ch, b'\r' | b'\n'))
+                .map(|ch| char::from(ch).to_string()),
+        );
+        let mut invalid_commands: Vec<(String, String)> = separators
+            .map(|separator| {
+                let expected = if separator.contains(['\r', '\n']) {
+                    line_break_expected
+                } else {
+                    control_expected
+                };
+                (
+                    format!("echo first{separator}echo second"),
+                    expected.to_string(),
+                )
+            })
+            .collect();
+        let empty_expected = "Terminal action request rejected: malformed payload: field `command` must not be empty or whitespace-only";
+        for input in [
+            "", " ", "\t", "\u{b}", "\u{c}", "\r", "\n", "\r\n", " \r\n\t",
+        ] {
+            invalid_commands.push((input.to_string(), empty_expected.to_string()));
+        }
+        let max = crate::agent_tools::action_proposal::schema::MAX_INPUT_CHARS;
+        let length_expected = format!(
+            "Terminal action request rejected: malformed payload: field `command` exceeds {max} characters"
+        );
+        for input in ["x".repeat(max + 1), format!("{}\n", "x".repeat(max))] {
+            invalid_commands.push((input, length_expected.clone()));
+        }
+        invalid_commands.push((" ".repeat(max + 1), empty_expected.to_string()));
+        assert_eq!(invalid_commands.len(), 46);
+        for (command, expected) in invalid_commands {
+            for tool in ["run_command_in_current_shell", "create_workspace"] {
+                let mut app = test_app();
+                stage_proposal_session(&mut app, DEFAULT_TAB_ID);
+                submit_proposal_prompt(&mut app, DEFAULT_TAB_ID);
+                let manager = Arc::new(ProposalChannelManager::new());
+                app.set_proposal_channels(Arc::clone(&manager));
+                let channel = manager
+                    .issue(DEFAULT_TAB_ID.into(), 99, Some("pane-9".into()), false)
+                    .unwrap();
+                let mut payload = json!({
+                    "summary":"Invalid command", "command": &command
+                });
+                if tool == "create_workspace" {
+                    payload["placement"] = json!("new_tab");
+                }
+                let response = dispatch(&mut app, &manager, tool, payload.clone()).await;
+                assert_eq!(response["result"]["content"][0]["text"], expected.as_str());
+                assert_eq!(response["result"]["isError"], true);
+                assert_eq!(
+                    response["result"]["structuredContent"]["status"],
+                    "rejected"
+                );
+                assert_eq!(response["result"]["structuredContent"]["retryable"], true);
+                assert!(app.current_tab().pending_terminal_action_proposal.is_none());
+                assert!(app.current_tab().turn.recommendations().is_none());
+                assert!(app
+                    .test_recommendation_rx
+                    .as_mut()
+                    .unwrap()
+                    .try_recv()
+                    .is_err());
+                manager
+                    .validate_permission(DEFAULT_TAB_ID, &channel)
+                    .unwrap();
+                payload["command"] = json!("echo corrected");
+                let corrected = dispatch(&mut app, &manager, tool, payload).await;
+                assert_eq!(
+                    corrected["result"]["structuredContent"]["status"],
+                    "accepted"
+                );
+                assert_eq!(corrected["result"]["isError"], false);
+                assert!(app
+                    .test_recommendation_rx
+                    .as_mut()
+                    .unwrap()
+                    .try_recv()
+                    .is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn visual_wrap_and_unicode_delegate_text_remain_valid() {
+        let _locale = crate::test_support::lock_locale();
+        rust_i18n::set_locale("en-US");
+        let mut app = test_app();
+        app.state = ConnectionState::Connected;
+        app.current_tab_mut().pane_open = true;
+        stage_proposal_session(&mut app, DEFAULT_TAB_ID);
+        submit_proposal_prompt(&mut app, DEFAULT_TAB_ID);
+        let command = format!("echo HEAD{}TAIL", "x".repeat(290));
+        let manager = Arc::new(ProposalChannelManager::new());
+        app.set_proposal_channels(Arc::clone(&manager));
+        let channel = manager
+            .issue(DEFAULT_TAB_ID.into(), 99, Some("pane-9".into()), false)
+            .unwrap();
+        let context = manager.begin_validation(&channel).unwrap();
+        let proposal_id = context.proposal_id.clone();
+        let accepted = app.evaluate_direct_terminal_action_proposal(
+            &context,
+            &json!({"summary":"Long command", "command":command}).to_string(),
+            ProposalPayloadSource::Mcp(McpActionTool::RunCommandInCurrentShell),
+        );
+        assert_eq!(accepted.status, ProposalValidationStatus::Accepted);
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        assert!(manager.accept_validation(&proposal_id, tx));
+        assert!(app.commit_terminal_action_proposal(&proposal_id));
+        let chat = chat_only(&mut app, 40, 20);
+        assert!(chat.contains("HEAD") && chat.contains("TAIL"), "{chat}");
+        key(&mut app, KeyCode::Enter);
+        let execution = app
+            .test_recommendation_rx
+            .as_mut()
+            .unwrap()
+            .try_recv()
+            .unwrap();
+        assert!(matches!(&execution.choice.actions[0],
+            crate::coordinator::RecommendedAction::Send { input, .. } if input == &command));
+
+        let task = "检查 (版本２) & cafe\u{301} Ⅲ. What's next? 🙂\nC:\\src\\release_1-file.rs";
+        let wire = crate::agent_tools::action_proposal::schema::parse_mcp_action_payload(
+            McpActionTool::DelegateTaskInNewWorkspace,
+            json!({"summary":"Investigate", "task":task, "placement":"new_tab"})
+                .to_string()
+                .as_bytes(),
+            false,
+        )
+        .unwrap();
+        let recommendations =
+            crate::agent_tools::action_proposal::schema::build_recommendation_set(
+                &wire,
+                false,
+                Some("copilot"),
+                Some("pane-9"),
+                None,
+            )
+            .unwrap();
+        assert!(matches!(&recommendations.choices[0].actions[0],
+            crate::coordinator::RecommendedAction::OpenAndSend { input, .. } if input == task));
+    }
 }

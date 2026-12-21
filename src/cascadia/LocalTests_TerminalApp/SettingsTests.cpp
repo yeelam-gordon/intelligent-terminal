@@ -3,11 +3,16 @@
 
 #include "pch.h"
 
+#include <winrt/Microsoft.Terminal.Settings.Editor.h>
+
 #include "../inc/AgentYoloPolicy.h"
+#include "../inc/AgentHooksRestore.h"
 #include "../TerminalApp/TerminalPage.h"
 #include "../inc/AgentAvailability.h"
+#include "../inc/CustomAcpAgentCommands.h"
 #include "../UnitTests_SettingsModel/TestUtils.h"
 #include "../TerminalSettingsAppAdapterLib/TerminalSettings.h"
+#include "CppWinrtTailored.h"
 
 using namespace Microsoft::Console;
 using namespace WEX::Logging;
@@ -72,10 +77,20 @@ namespace TerminalAppLocalTests
         TEST_METHOD(TestMixedNestedAndIterableCommand);
 
         TEST_METHOD(TestIterableColorSchemeCommands);
+        TEST_METHOD(TestNewTabMenuExcludesInternalAgentPaneProfile);
+        TEST_METHOD(TestAgentSettingsReloadReusesUnchangedViewModel);
+        TEST_METHOD(TestAgentSettingsReloadRejectsAgentConfigurationChanges);
+        TEST_METHOD(TestAgentSettingsReloadNormalizesLegacyCommands);
+        TEST_METHOD(TestAgentSettingsReloadReconcilesStaleModel);
 
         TEST_METHOD(TestElevateArg);
         TEST_METHOD(TestAgentSettingsChangeClassification);
         TEST_METHOD(TestAgentHooksReconciliationClassification);
+        TEST_METHOD(TestSessionsHookRestoreRequiresCommittedOffToOn);
+        TEST_METHOD(TestSessionsHookRestoreOnlyNamesVerifiedChanges);
+        TEST_METHOD(TestSessionsHookRestoreReportRespectsCancellationAndSaveRetry);
+        TEST_METHOD(TestSessionsHookMaintenanceWaitsForPublishedRestore);
+        TEST_METHOD(TestSessionsHookMaintenanceWaitsForReplacementRestore);
         TEST_METHOD(TestHostAgentSnapshotParsing);
         TEST_METHOD(TestHostAgentSnapshotRejectsInvalidPayload);
         TEST_METHOD(TestFreAgentCandidatesFromKnownSnapshot);
@@ -137,6 +152,256 @@ namespace TerminalAppLocalTests
             }
         }
     };
+
+    void SettingsTests::TestNewTabMenuExcludesInternalAgentPaneProfile()
+    {
+        static constexpr std::wstring_view settingsJson{ LR"({
+            "defaultProfile": "{6239a42c-0000-49a3-80bd-e8fdd045185c}",
+            "profiles": [
+                {
+                    "guid": "{fd19208a-412b-4857-8a2d-9ca592b4b16e}",
+                    "name": "Renamed internal helper",
+                    "hidden": true
+                },
+                {
+                    "guid": "{6239a42c-0000-49a3-80bd-e8fdd045185c}",
+                    "name": "Agent Pane",
+                    "commandline": "cmd.exe"
+                },
+                {
+                    "guid": "{6239a42c-1111-49a3-80bd-e8fdd045185c}",
+                    "name": "Hidden user profile",
+                    "commandline": "pwsh.exe",
+                    "hidden": true
+                }
+            ],
+            "newTabMenu": []
+        })" };
+        CascadiaSettings settings{ settingsJson, inboxSettings };
+        const Editor::NewTabMenuViewModel viewModel{ settings };
+        const auto allProfiles = settings.AllProfiles();
+
+        VERIFY_ARE_EQUAL(3u, allProfiles.Size());
+        VERIFY_ARE_EQUAL(2u, viewModel.AvailableProfiles().Size());
+        VERIFY_ARE_EQUAL(allProfiles.GetAt(1), viewModel.AvailableProfiles().GetAt(0));
+        VERIFY_ARE_EQUAL(allProfiles.GetAt(2), viewModel.AvailableProfiles().GetAt(1));
+        VERIFY_ARE_EQUAL(allProfiles.GetAt(1), viewModel.SelectedProfile());
+        VERIFY_IS_NOT_NULL(viewModel.RequestAddSelectedProfileEntry());
+        VERIFY_ARE_EQUAL(allProfiles.GetAt(1), viewModel.CurrentView().GetAt(0).as<Editor::ProfileEntryViewModel>().ProfileEntry().Profile());
+
+        bool profilesChanged = false;
+        const auto token = viewModel.PropertyChanged([&](auto&&, const auto& args) {
+            if (args.PropertyName() == L"AvailableProfiles")
+            {
+                profilesChanged = true;
+            }
+        });
+        allProfiles.RemoveAtEnd();
+        VERIFY_IS_TRUE(profilesChanged);
+        VERIFY_ARE_EQUAL(1u, viewModel.AvailableProfiles().Size());
+        viewModel.PropertyChanged(token);
+        allProfiles.RemoveAtEnd();
+        viewModel.UpdateSettings(settings);
+        VERIFY_ARE_EQUAL(1u, allProfiles.Size());
+        VERIFY_ARE_EQUAL(0u, viewModel.AvailableProfiles().Size());
+        VERIFY_IS_NULL(viewModel.SelectedProfile());
+        VERIFY_IS_NULL(viewModel.RequestAddSelectedProfileEntry());
+    }
+
+    void SettingsTests::TestAgentSettingsReloadReusesUnchangedViewModel()
+    {
+        VERIFY_SUCCEEDED(RunOnUIThread([&]() {
+            const CascadiaSettings settings{ LR"({"acpAgent":"","delegateAgent":"","profiles":[]})", {} };
+            const CustomModelProvider provider{ L"provider", L"Provider", L"http://localhost:1234" };
+            provider.ApiKeyRequired(false);
+            provider.Models(winrt::single_threaded_vector<CustomModel>({ CustomModel{ L"model", L"Model" } }));
+            settings.GlobalSettings().CustomModelProviders(winrt::single_threaded_vector<CustomModelProvider>({ provider }));
+            settings.GlobalSettings().AcpCustomCommands(winrt::single_threaded_vector<winrt::hstring>({ L"custom-agent --acp" }));
+            const auto editing = settings.Copy();
+            const Editor::AIAgentsViewModel viewModel{ editing.GlobalSettings() };
+            const auto agents = viewModel.AcpAgentList();
+            const auto models = viewModel.AcpModelList();
+            const Editor::AcpModelEntry model{ L"retained-model", L"Retained model", L"" };
+            models.Append(model);
+            uint32_t preparationChanges = 0;
+            const auto token = viewModel.PropertyChanged([&](auto&&, const auto& args) {
+                if (args.PropertyName() == L"IsAcpPreparing")
+                {
+                    ++preparationChanges;
+                }
+            });
+            const auto revoke = wil::scope_exit([&]() { viewModel.PropertyChanged(token); });
+
+            for (const auto agentsOnly : { false, true, false })
+            {
+                const auto reloaded = settings.Copy();
+                reloaded.GlobalSettings().SidebarShowAgentsOnly(agentsOnly);
+                reloaded.GlobalSettings().SidebarShowRecentAgentSessions(!agentsOnly);
+                VERIFY_IS_TRUE(viewModel.TryUpdateSettings(reloaded.GlobalSettings()));
+                VERIFY_ARE_EQUAL(agents, viewModel.AcpAgentList());
+                VERIFY_ARE_EQUAL(models, viewModel.AcpModelList());
+                VERIFY_ARE_EQUAL(model, models.GetAt(0));
+                VERIFY_ARE_EQUAL(0u, preparationChanges);
+
+                viewModel.RenderAgentMarkdown(false);
+                VERIFY_IS_FALSE(reloaded.GlobalSettings().RenderAgentMarkdown());
+                VERIFY_IS_TRUE(settings.GlobalSettings().RenderAgentMarkdown());
+                reloaded.GlobalSettings().ClearRenderAgentMarkdown();
+            }
+        }));
+    }
+
+    void SettingsTests::TestAgentSettingsReloadRejectsAgentConfigurationChanges()
+    {
+        VERIFY_SUCCEEDED(RunOnUIThread([&]() {
+            const CascadiaSettings settings{ LR"({"acpAgent":"","delegateAgent":"","profiles":[]})", {} };
+            const CustomModelProvider provider{ L"provider", L"Provider", L"http://localhost:1234" };
+            provider.ApiKeyRequired(false);
+            provider.Models(winrt::single_threaded_vector<CustomModel>({ CustomModel{ L"model", L"Model" } }));
+            settings.GlobalSettings().CustomModelProviders(winrt::single_threaded_vector<CustomModelProvider>({ provider }));
+            settings.GlobalSettings().AcpCustomCommands(winrt::single_threaded_vector<winrt::hstring>({ L"custom-agent --acp" }));
+            const auto editing = settings.Copy();
+            const Editor::AIAgentsViewModel viewModel{ editing.GlobalSettings() };
+            const auto checkChanged = [&](const auto& change) {
+                const auto reloaded = settings.Copy();
+                change(reloaded.GlobalSettings());
+                VERIFY_IS_FALSE(viewModel.TryUpdateSettings(reloaded.GlobalSettings()));
+            };
+            checkChanged([](const auto& globals) { globals.AcpAgent(L"copilot"); });
+            checkChanged([](const auto& globals) { globals.AcpModel(L"changed-model"); });
+            checkChanged([](const auto& globals) { globals.AcpCustomCommand(L"custom-agent --changed-command"); });
+            checkChanged([](const auto& globals) { globals.DelegateAgent(L"claude"); });
+            checkChanged([](const auto& globals) { globals.AgentSessionManagementEnabled(false); });
+            checkChanged([](const auto& globals) {
+                globals.AcpCustomCommands(winrt::single_threaded_vector<winrt::hstring>({ L"different-agent --acp" }));
+            });
+            checkChanged([](const auto& globals) { globals.CustomModelProviders().GetAt(0).BaseUrl(L"http://localhost:5678"); });
+            checkChanged([](const auto& globals) { globals.CustomModelProviders().GetAt(0).ApiKeyCredential(L"different-credential-reference"); });
+            checkChanged([](const auto& globals) { globals.CustomModelProviders().GetAt(0).Models().GetAt(0).Name(L"Renamed model"); });
+            checkChanged([](const auto& globals) { globals.RenderAgentMarkdown(true); });
+        }));
+    }
+
+    void SettingsTests::TestAgentSettingsReloadNormalizesLegacyCommands()
+    {
+        VERIFY_SUCCEEDED(RunOnUIThread([&]() {
+            for (const auto acp : { true, false })
+            {
+                const CascadiaSettings source{ LR"({"acpAgent":"","delegateAgent":"","profiles":[]})", {} };
+                const auto original = source.GlobalSettings();
+                const winrt::hstring command{ L"legacy-agent --acp" };
+                if (acp)
+                {
+                    original.AcpCustomCommand(command);
+                }
+                else
+                {
+                    original.DelegateCustomCommand(command);
+                }
+
+                const auto verifyRawSource = [&]() {
+                    VERIFY_IS_FALSE(original.HasAcpCustomCommands());
+                    VERIFY_IS_FALSE(original.HasDelegateCustomCommands());
+                    VERIFY_IS_TRUE(acp ? original.HasAcpCustomCommand() : original.HasDelegateCustomCommand());
+                    VERIFY_ARE_EQUAL(command, acp ? original.AcpCustomCommand() : original.DelegateCustomCommand());
+                };
+                const auto verifyNormalized = [&](const auto& globals) {
+                    const auto commands = acp ? globals.AcpCustomCommands() : globals.DelegateCustomCommands();
+                    VERIFY_IS_TRUE(acp ? globals.HasAcpCustomCommands() : globals.HasDelegateCustomCommands());
+                    VERIFY_ARE_EQUAL(1u, commands.Size());
+                    VERIFY_ARE_EQUAL(command, commands.GetAt(0));
+                    VERIFY_IS_FALSE(acp ? globals.HasAcpCustomCommand() : globals.HasDelegateCustomCommand());
+                };
+
+                const auto editing = source.Copy();
+                const Editor::AIAgentsViewModel viewModel{ editing.GlobalSettings() };
+                verifyRawSource();
+                verifyNormalized(editing.GlobalSettings());
+                const auto agents = acp ? viewModel.AcpAgentList() : viewModel.DelegateAgentList();
+                const auto firstAgent = agents.GetAt(0);
+                uint32_t preparationChanges = 0;
+                const auto token = viewModel.PropertyChanged([&](auto&&, const auto& args) {
+                    if (args.PropertyName() == L"IsAcpPreparing")
+                    {
+                        ++preparationChanges;
+                    }
+                });
+                const auto revoke = wil::scope_exit([&]() { viewModel.PropertyChanged(token); });
+
+                for (const auto agentsOnly : { false, true, false })
+                {
+                    const auto reloaded = source.Copy();
+                    reloaded.GlobalSettings().SidebarShowAgentsOnly(agentsOnly);
+                    VERIFY_IS_TRUE(viewModel.TryUpdateSettings(reloaded.GlobalSettings()));
+                    verifyRawSource();
+                    verifyNormalized(reloaded.GlobalSettings());
+                    VERIFY_ARE_EQUAL(agents, acp ? viewModel.AcpAgentList() : viewModel.DelegateAgentList());
+                    VERIFY_ARE_EQUAL(firstAgent, agents.GetAt(0));
+                    VERIFY_ARE_EQUAL(0u, preparationChanges);
+                    viewModel.RenderAgentMarkdown(false);
+                    VERIFY_IS_FALSE(reloaded.GlobalSettings().RenderAgentMarkdown());
+                    VERIFY_IS_TRUE(original.RenderAgentMarkdown());
+                    reloaded.GlobalSettings().ClearRenderAgentMarkdown();
+                }
+
+                const auto changed = source.Copy();
+                if (acp)
+                {
+                    changed.GlobalSettings().AcpCustomCommand(L"legacy-agent --different-command");
+                }
+                else
+                {
+                    changed.GlobalSettings().DelegateCustomCommand(L"legacy-agent --different-command");
+                }
+                VERIFY_IS_FALSE(viewModel.TryUpdateSettings(changed.GlobalSettings()));
+                verifyRawSource();
+            }
+        }));
+    }
+
+    void SettingsTests::TestAgentSettingsReloadReconcilesStaleModel()
+    {
+        VERIFY_SUCCEEDED(RunOnUIThread([&]() {
+            const auto state = AcpRuntimeState::Current();
+            const auto savedModels = state.AvailableModels(L"");
+            const auto savedCurrent = state.CurrentModelId(L"");
+            const auto restore = wil::scope_exit([&]() {
+                state.SetAvailableModels(L"", savedModels, savedCurrent);
+            });
+            const auto catalog = winrt::single_threaded_vector<AcpModelInfo>({ AcpModelInfo{ L"available-model", L"Available model", L"" } });
+            state.SetAvailableModels(L"", catalog.GetView(), L"available-model");
+
+            const CascadiaSettings source{ LR"({"acpAgent":"","delegateAgent":"","acpModel":"obsolete-model","profiles":[]})", {} };
+            const auto editing = source.Copy();
+            const Editor::AIAgentsViewModel viewModel{ editing.GlobalSettings() };
+            VERIFY_IS_TRUE(editing.GlobalSettings().AcpModel().empty());
+            VERIFY_ARE_EQUAL(winrt::hstring{ L"obsolete-model" }, source.GlobalSettings().AcpModel());
+            const auto models = viewModel.AcpModelList();
+            const auto firstModel = models.GetAt(0);
+
+            for (const auto agentsOnly : { false, true, false })
+            {
+                const auto reloaded = source.Copy();
+                reloaded.GlobalSettings().SidebarShowAgentsOnly(agentsOnly);
+                VERIFY_IS_TRUE(viewModel.TryUpdateSettings(reloaded.GlobalSettings()));
+                VERIFY_IS_TRUE(reloaded.GlobalSettings().AcpModel().empty());
+                VERIFY_ARE_EQUAL(winrt::hstring{ L"obsolete-model" }, source.GlobalSettings().AcpModel());
+                VERIFY_ARE_EQUAL(models, viewModel.AcpModelList());
+                VERIFY_ARE_EQUAL(firstModel, models.GetAt(0));
+                VERIFY_IS_FALSE(viewModel.IsAcpPreparing());
+            }
+
+            for (const auto model : { L"available-model", L"different-obsolete-model" })
+            {
+                const auto changed = source.Copy();
+                changed.GlobalSettings().AcpModel(model);
+                VERIFY_IS_FALSE(viewModel.TryUpdateSettings(changed.GlobalSettings()));
+            }
+            const auto custom = source.Copy();
+            custom.GlobalSettings().CustomModelSelection(L"custom:provider:model");
+            VERIFY_IS_FALSE(viewModel.TryUpdateSettings(custom.GlobalSettings()));
+        }));
+    }
 
     void SettingsTests::TestIterateCommands()
     {
@@ -1645,11 +1910,41 @@ namespace TerminalAppLocalTests
         };
         VERIFY_ARE_EQUAL(ChangeKind::None, Page::_ClassifyAgentSettingsChange(native, native));
 
+        Json::Value catalogSettings{ Json::objectValue };
+        catalogSettings["acpCustomCommands"].append(R"("C:\Agents\QWEN.cmd" --acp)");
+        catalogSettings["acpCustomCommands"].append(Json::Value{});
+        catalogSettings["acpCustomCommand"] = "qwen --different";
+        const auto commands = ::Microsoft::Terminal::Settings::Model::ProjectCustomAcpAgentCommands(catalogSettings);
+        VERIFY_ARE_EQUAL(std::string{ R"("C:\Agents\QWEN.cmd" --acp)" }, commands["custom:qwen"].asString());
+        VERIFY_ARE_EQUAL(1u, commands.size());
+        catalogSettings["acpCustomCommands"] = "kimi acp";
+        VERIFY_ARE_EQUAL(std::string{ "kimi acp" }, ::Microsoft::Terminal::Settings::Model::ProjectCustomAcpAgentCommands(catalogSettings)["custom:kimi"].asString());
+        catalogSettings["acpCustomCommands"] = Json::Value{};
+        catalogSettings["acpCustomCommand"] = Json::Value{};
+        catalogSettings["unrelatedInvalidSetting"] = Json::Value{ Json::objectValue };
+        VERIFY_IS_TRUE(::Microsoft::Terminal::Settings::Model::ProjectCustomAcpAgentCommands(catalogSettings).empty());
+        catalogSettings["acpCustomCommands"].append(42);
+        VERIFY_THROWS(::Microsoft::Terminal::Settings::Model::ProjectCustomAcpAgentCommands(catalogSettings), std::invalid_argument);
+
         auto nativeHotUpdate = native;
         nativeHotUpdate.acpModel = L"gpt-5.5";
         VERIFY_ARE_EQUAL(
             ChangeKind::ModelHotUpdate,
             Page::_ClassifyAgentSettingsChange(native, nativeHotUpdate));
+
+        auto restricted = native;
+        restricted.allowedAgentIds = { L"copilot" };
+        auto expanded = restricted;
+        expanded.allowedAgentIds.push_back(L"claude");
+        VERIFY_ARE_EQUAL(ChangeKind::RecreatePane, Page::_ClassifyAgentSettingsChange(restricted, expanded));
+        VERIFY_ARE_EQUAL(ChangeKind::RecreatePane, Page::_ClassifyAgentSettingsChange(expanded, restricted));
+        VERIFY_ARE_NOT_EQUAL(Page::_AgentSettingsRequestIdentity(restricted), Page::_AgentSettingsRequestIdentity(expanded));
+        auto customBlocked = expanded;
+        customBlocked.customAgentsAllowed = false;
+        VERIFY_ARE_EQUAL(ChangeKind::RecreatePane, Page::_ClassifyAgentSettingsChange(expanded, customBlocked));
+        VERIFY_ARE_NOT_EQUAL(Page::_AgentSettingsRequestIdentity(expanded), Page::_AgentSettingsRequestIdentity(customBlocked));
+        nativeHotUpdate.allowedAgentIds = { L"copilot" };
+        VERIFY_ARE_EQUAL(ChangeKind::RecreatePane, Page::_ClassifyAgentSettingsChange(native, nativeHotUpdate));
 
         auto nativeReset = native;
         nativeReset.acpModel.clear();
@@ -1762,6 +2057,104 @@ namespace TerminalAppLocalTests
             Page::_ClassifyAgentHooksReconciliation(turnedOff, switchedWhileDisabled));
     }
 
+    void SettingsTests::TestSessionsHookRestoreRequiresCommittedOffToOn()
+    {
+        using namespace ::Microsoft::Terminal::AgentHooksRestore;
+        const auto off = ReadCommittedSessionsSetting(R"({ /* settings */ "agentSessionManagementEnabled": false })");
+        const auto on = ReadCommittedSessionsSetting(R"({ "agentSessionManagementEnabled": true })");
+        const auto absent = ReadCommittedSessionsSetting("{}");
+        VERIFY_IS_TRUE(ShouldRestoreAfterSave(off, true, true, true));
+        VERIFY_IS_FALSE(ShouldRestoreAfterSave(off, true, false, true));
+        VERIFY_IS_FALSE(ShouldRestoreAfterSave(off, true, true, false));
+        VERIFY_IS_FALSE(ShouldRestoreAfterSave(off, false, true, true));
+        VERIFY_IS_FALSE(ShouldRestoreAfterSave(on, true, true, true));
+        VERIFY_IS_FALSE(ShouldRestoreAfterSave(absent, true, true, true));
+    }
+
+    void SettingsTests::TestSessionsHookRestoreOnlyNamesVerifiedChanges()
+    {
+        using namespace ::Microsoft::Terminal::AgentHooksRestore;
+        const auto result = ParseRestoreReport(R"({
+            "schema_version": 1,
+            "clis": [
+                {"name": "claude", "outcome": "re_enabled"},
+                {"name": "copilot", "outcome": "unverified"},
+                {"name": "gemini", "outcome": "unchanged"},
+                {"name": "antigravity", "outcome": "blocked"}
+            ]
+        })");
+        VERIFY_IS_TRUE(result.has_value());
+        VERIFY_ARE_EQUAL(size_t{ 1 }, result->reEnabled.size());
+        VERIFY_ARE_EQUAL(std::string{ "claude" }, result->reEnabled.front());
+        VERIFY_ARE_EQUAL(size_t{ 2 }, result->notRestored.size());
+        VERIFY_IS_FALSE(ParseRestoreReport(R"({"schema_version":1,"clis":[{"name":"claude","outcome":"installed"}]})").has_value());
+    }
+
+    void SettingsTests::TestSessionsHookRestoreReportRespectsCancellationAndSaveRetry()
+    {
+        using namespace ::Microsoft::Terminal::AgentHooksRestore;
+        const wil::unique_handle cancellation{ CreateEventW(nullptr, TRUE, FALSE, nullptr) };
+        VERIFY_IS_NOT_NULL(cancellation.get());
+
+        VERIFY_IS_TRUE(CanShowRestoreReport(cancellation.get(), false, false));
+        VERIFY_IS_FALSE(CanShowRestoreReport(cancellation.get(), false, true));
+
+        VERIFY_IS_TRUE(!!SetEvent(cancellation.get()));
+        // A different window signals the event without changing the local flag.
+        VERIFY_IS_FALSE(CanShowRestoreReport(cancellation.get(), false, false));
+    }
+
+    void SettingsTests::TestSessionsHookMaintenanceWaitsForPublishedRestore()
+    {
+        using namespace ::Microsoft::Terminal::AgentHooksRestore;
+        GUID id{};
+        VERIFY_SUCCEEDED(CoCreateGuid(&id));
+        const std::wstring name = L"Local\\Terminal.Settings.Tests." + std::wstring{ winrt::to_hstring(winrt::guid{ id }) };
+        const wil::unique_handle completed{ CreateEventW(nullptr, TRUE, FALSE, name.c_str()) };
+        VERIFY_IS_NOT_NULL(completed.get());
+
+        VERIFY_IS_TRUE(WaitForPendingRestore(name, 1000));
+        wil::unique_handle registration;
+        VERIFY_IS_TRUE(PublishPendingRestore(name, name, &registration));
+        VERIFY_IS_FALSE(WaitForPendingRestore(name, 20));
+        VERIFY_IS_TRUE(!!SetEvent(completed.get()));
+        VERIFY_IS_TRUE(WaitForPendingRestore(name, 1000));
+    }
+
+    void SettingsTests::TestSessionsHookMaintenanceWaitsForReplacementRestore()
+    {
+        using namespace ::Microsoft::Terminal::AgentHooksRestore;
+        GUID id{};
+        VERIFY_SUCCEEDED(CoCreateGuid(&id));
+        const std::wstring name = L"Local\\Terminal.Settings.Tests." + std::wstring{ winrt::to_hstring(winrt::guid{ id }) };
+        const auto replacementName = name + L".replacement";
+        const wil::unique_handle original{ CreateEventW(nullptr, TRUE, FALSE, name.c_str()) };
+        const wil::unique_handle replacement{ CreateEventW(nullptr, TRUE, FALSE, replacementName.c_str()) };
+        VERIFY_IS_NOT_NULL(original.get());
+        VERIFY_IS_NOT_NULL(replacement.get());
+        wil::unique_handle originalRegistration;
+        wil::unique_handle replacementRegistration;
+        VERIFY_IS_TRUE(PublishPendingRestore(name, name, originalRegistration.put()));
+
+        int waits = 0;
+        const auto wait = [&](HANDLE event, DWORD) {
+            if (++waits == 1)
+            {
+                const wil::unique_handle mutex{ CreateMutexW(nullptr, FALSE, SettingsCommitMutexName) };
+                const auto acquired = WaitForSingleObject(mutex.get(), 1000);
+                VERIFY_IS_TRUE(acquired == WAIT_OBJECT_0 || acquired == WAIT_ABANDONED);
+                const auto unlock = wil::scope_exit([&]() noexcept { ReleaseMutex(mutex.get()); });
+                VERIFY_IS_TRUE(PublishPendingRestore(name, replacementName, replacementRegistration.put()));
+                VERIFY_ARE_EQUAL(DWORD{ WAIT_OBJECT_0 }, WaitForSingleObject(event, 0));
+            }
+            return WaitForSingleObject(event, 0);
+        };
+        VERIFY_IS_FALSE(WaitForPendingRestore(name, 2000, wait));
+        VERIFY_ARE_EQUAL(2, waits);
+        VERIFY_IS_TRUE(!!SetEvent(replacement.get()));
+        VERIFY_IS_TRUE(WaitForPendingRestore(name, 1000));
+    }
+
     void SettingsTests::TestHostAgentSnapshotParsing()
     {
         using namespace ::Microsoft::Terminal::AgentAvailability;
@@ -1805,6 +2198,13 @@ namespace TerminalAppLocalTests
                     "native_cli_found": false,
                     "launch_ready": false,
                     "requires_npx": false
+                },
+                {
+                    "id": "antigravity",
+                    "display_name": "Google Antigravity",
+                    "native_cli_found": false,
+                    "launch_ready": false,
+                    "requires_npx": false
                 }
             ],
             "npx_found": false
@@ -1813,7 +2213,9 @@ namespace TerminalAppLocalTests
         const auto snapshot = ParseHostAgentSnapshot(payload);
         VERIFY_IS_TRUE(snapshot.has_value());
         VERIFY_IS_FALSE(snapshot->npxFound);
-        VERIFY_ARE_EQUAL(static_cast<size_t>(2), snapshot->availability.size());
+        VERIFY_ARE_EQUAL(
+            ::Microsoft::Terminal::Settings::Model::AgentRegistry::BuiltinAcpAgents.size(),
+            snapshot->availability.size());
 
         const auto copilot = snapshot->availability.find(L"copilot");
         VERIFY_IS_TRUE(copilot != snapshot->availability.end());
@@ -1854,7 +2256,8 @@ namespace TerminalAppLocalTests
                 { "id": "claude", "native_cli_found": true, "launch_ready": false, "requires_npx": true },
                 { "id": "codex", "native_cli_found": false, "launch_ready": false, "requires_npx": true },
                 { "id": "gemini", "native_cli_found": false, "launch_ready": false, "requires_npx": false },
-                { "id": "opencode", "native_cli_found": false, "launch_ready": false, "requires_npx": false }
+                { "id": "opencode", "native_cli_found": false, "launch_ready": false, "requires_npx": false },
+                { "id": "antigravity", "native_cli_found": false, "launch_ready": false, "requires_npx": false }
             ],
             "npx_found": false
         })")
@@ -1865,7 +2268,8 @@ namespace TerminalAppLocalTests
                 { "id": "claude", "native_cli_found": true, "launch_ready": false, "requires_npx": true },
                 { "id": "codex", "native_cli_found": false, "launch_ready": false, "requires_npx": true },
                 { "id": "gemini", "native_cli_found": false, "launch_ready": false, "requires_npx": false },
-                { "id": "opencode", "native_cli_found": false, "launch_ready": false, "requires_npx": false }
+                { "id": "opencode", "native_cli_found": false, "launch_ready": false, "requires_npx": false },
+                { "id": "antigravity", "native_cli_found": false, "launch_ready": false, "requires_npx": false }
             ],
             "npx_found": false
         })")
@@ -2221,6 +2625,14 @@ namespace TerminalAppLocalTests
             L"override-model",
             L"",
         });
+
+        for (const auto backend : { L"host:ANTIGRAVITY", L"wsl:Ubuntu:Antigravity" })
+        {
+            Request request;
+            request.profileBackend = backend;
+            const auto binding = Page::_ResolveAgentPaneSettingsBinding(request);
+            VERIFY_IS_TRUE(binding.launchable);
+        }
 
         for (const auto& test : cases)
         {

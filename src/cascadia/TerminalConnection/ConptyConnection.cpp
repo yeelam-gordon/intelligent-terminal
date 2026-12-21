@@ -9,7 +9,9 @@
 
 #include "CTerminalHandoff.h"
 #include "../../types/inc/utils.hpp"
+#include "../inc/CmdShellIntegration.h"
 #include "../inc/IntelligentTerminalPaths.h"
+#include "../inc/TerminalProtocolEnvironment.h"
 
 #include "ConptyConnection.g.cpp"
 
@@ -53,7 +55,7 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
             nullptr,
             nullptr));
 
-        auto cmdline{ wil::ExpandEnvironmentStringsW<std::wstring>(_commandline.c_str()) }; // mutable copy -- required for CreateProcessW
+        std::wstring cmdline{ _commandline }; // mutable copy -- required for CreateProcessW
         auto environment = _initialEnv;
 
         {
@@ -68,16 +70,6 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
             // needs an explicit host marker to avoid emitting our OSC sequences
             // in other terminals that launch the same shell.
             environment.as_map().insert_or_assign(L"INTELLIGENT_TERMINAL", L"1");
-
-            // Protocol server credentials — read from the Terminal process env
-            // (set by WindowEmperor::_initializeProtocolServer). These must be
-            // injected here because regenerate() builds _initialEnv from the
-            // registry, not the process environment block.
-            {
-                wchar_t buf[512];
-                if (GetEnvironmentVariableW(L"WT_COM_CLSID", buf, ARRAYSIZE(buf)))
-                    environment.as_map().insert_or_assign(L"WT_COM_CLSID", buf);
-            }
 
             // Directory hook integrations may write diagnostics into.
             //
@@ -208,6 +200,13 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
             }
         }
 
+        // Host registration is authoritative over snapshots and profile overrides.
+        // Missing registration removes stale discovery data; other read failures
+        // abort the launch rather than silently selecting another server.
+        const auto hostClsid = wil::TryGetEnvironmentVariableW<std::wstring>(L"WT_COM_CLSID");
+        ::Microsoft::Terminal::Protocol::ApplyHostClsid(environment, hostClsid);
+        ::Microsoft::Terminal::ShellIntegration::ApplyCmdCwdReporting(environment, cmdline);
+
         auto newEnvVars = environment.to_string();
         const auto lpEnvironment = newEnvVars.empty() ? nullptr : newEnvVars.data();
 
@@ -235,6 +234,7 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
             &siEx.StartupInfo, // lpStartupInfo
             &_piClient // lpProcessInformation
             ));
+        _processStarted.store(true, std::memory_order_release);
 
         DeleteProcThreadAttributeList(siEx.lpAttributeList);
 
@@ -311,8 +311,13 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
             // It'll just return null
 
             _commandline = unbox_prop_or<winrt::hstring>(settings, L"commandline", _commandline);
+            // Capture the launch command once, just like the resolved launch cwd.
+            // Later settings or environment changes must not change its identity.
+            _commandline = winrt::hstring{ wil::ExpandEnvironmentStringsW<std::wstring>(_commandline.c_str()) };
             _startingDirectory = unbox_prop_or<winrt::hstring>(settings, L"startingDirectory", _startingDirectory);
             _startingTitle = unbox_prop_or<winrt::hstring>(settings, L"startingTitle", _startingTitle);
+            _startupError = unbox_prop_or<int32_t>(settings, L"startupError", S_OK);
+            _startupErrorMessage = unbox_prop_or<winrt::hstring>(settings, L"startupErrorMessage", {});
             _rows = unbox_prop_or<uint32_t>(settings, L"initialRows", _rows);
             _cols = unbox_prop_or<uint32_t>(settings, L"initialCols", _cols);
             _sessionId = unbox_prop_or<winrt::guid>(settings, L"sessionId", _sessionId);
@@ -418,6 +423,7 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
         ownedSignal.release();
 
         _piClient.hProcess = ownedClient.release();
+        _processStarted.store(true, std::memory_order_release);
 
         _startupInfo.title = winrt::hstring{ startupInfo->pszTitle, SysStringLen(startupInfo->pszTitle) };
         _startupInfo.iconPath = winrt::hstring{ startupInfo->pszIconPath, SysStringLen(startupInfo->pszIconPath) };
@@ -447,6 +453,11 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
         return _commandline;
     }
 
+    winrt::hstring ConptyConnection::StartingDirectory() const
+    {
+        return _startingDirectory;
+    }
+
     winrt::hstring ConptyConnection::StartingTitle() const
     {
         return _startupInfo.title;
@@ -461,6 +472,8 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
     try
     {
         _transitionToState(ConnectionState::Connecting);
+
+        THROW_IF_FAILED(_startupError);
 
         const til::size dimensions{ gsl::narrow<til::CoordType>(_cols), gsl::narrow<til::CoordType>(_rows) };
 
@@ -543,6 +556,12 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
 
         // GH#11556 - make sure to format the error code to this string as an UNSIGNED int
         auto failureText = RS_fmt(L"ProcessFailedToLaunch", _formatStatus(hr), _commandline);
+
+        if (!_startupErrorMessage.empty())
+        {
+            failureText.append(L"\r\n");
+            failureText.append(_startupErrorMessage);
+        }
 
         // If the path was invalid, let's present an informative message to the user
         if (hr == HRESULT_FROM_WIN32(ERROR_DIRECTORY))
@@ -722,6 +741,12 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
     {
 #pragma warning(disable : 26490) // Don't use reinterpret_cast (type.1).
         return reinterpret_cast<uint64_t>(_piClient.hProcess);
+    }
+
+    bool ConptyConnection::ProcessStarted() const noexcept
+    {
+        // Process cleanup precedes Failed; retain launch evidence for this connection.
+        return _processStarted.load(std::memory_order_acquire);
     }
 
     void ConptyConnection::Close() noexcept

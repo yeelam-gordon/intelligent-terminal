@@ -24,18 +24,13 @@ pub(crate) fn acp_session_to_agent_session(
         .as_deref()
         .and_then(parse_iso_to_system_time)
         .unwrap_or(SystemTime::UNIX_EPOCH);
-    let title = info
-        .title
-        .clone()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| short_id(&key, cli_label(cli)));
     AgentSession {
         key,
         cli_source: cli.clone(),
         pane_session_id: None,
         window_id: None,
         tab_id: None,
-        title,
+        title: info.title.clone().unwrap_or_default(),
         cwd: info.cwd.clone(),
         started_at: last,
         last_activity_at: last,
@@ -43,18 +38,28 @@ pub(crate) fn acp_session_to_agent_session(
         last_error: None,
         current_tool: None,
         attention_reason: None,
+        attention_timestamp_ms: None,
+        attention_cooldown_until_ms: None,
         log_path: None,
-        origin: SessionOrigin::default(),
+        origin: if crate::agent_registry::is_known_id(cli_label(cli))
+            && !crate::agent_registry::lookup_profile_by_id(cli_label(cli))
+                .cli_can_resume_acp_sessions
+        {
+            SessionOrigin::AgentPane
+        } else {
+            SessionOrigin::default()
+        },
         location,
     }
 }
 
 pub(crate) fn classify_and_map(
     sessions: &[agent_client_protocol::schema::v1::SessionInfo],
-    agent_pane_index: &HashSet<String>,
+    agent_pane_index: &crate::agent_pane_origin::OriginIndex,
     location: SessionLocation,
     cli: &CliSource,
 ) -> Vec<AgentSession> {
+    let provider_id = cli.canonical_provider_id().unwrap_or_default();
     sessions
         .iter()
         .filter(|s| {
@@ -63,8 +68,20 @@ pub(crate) fn classify_and_map(
                 .is_some_and(|title| crate::agent_sessions::title_is_placeholder(cli, title))
         })
         .map(|s| acp_session_to_agent_session(s, location.clone(), cli))
-        .filter(|s| !agent_pane_index.contains(&s.key))
+        .filter(|s| !agent_pane_index.contains(&provider_id, &location, &s.key))
         .collect()
+}
+
+pub(crate) fn retain_titled_history(
+    rows: &mut Vec<AgentSession>,
+    sessions: &[agent_client_protocol::schema::v1::SessionInfo],
+) {
+    let titled_ids: HashSet<&str> = sessions
+        .iter()
+        .filter(|s| s.title.as_deref().is_some_and(|title| !title.is_empty()))
+        .map(|s| s.session_id.0.as_ref())
+        .collect();
+    rows.retain(|row| titled_ids.contains(row.key.as_str()));
 }
 
 pub(crate) fn cli_label(cli: &CliSource) -> &'static str {
@@ -74,6 +91,7 @@ pub(crate) fn cli_label(cli: &CliSource) -> &'static str {
         CliSource::Codex => "codex",
         CliSource::Gemini => "gemini",
         CliSource::OpenCode => "opencode",
+        CliSource::Antigravity => "antigravity",
         CliSource::Unknown(_) => "agent",
     }
 }
@@ -102,26 +120,98 @@ pub(crate) fn parse_iso_to_system_time(s: &str) -> Option<SystemTime> {
     SystemTime::UNIX_EPOCH.checked_add(Duration::new(seconds, parsed.nanosecond()))
 }
 
-/// Fallback display label for a session the agent listed without a title:
-/// the CLI name plus the first 8 characters of its session id.
-pub(crate) fn short_id(id: &str, cli: &str) -> String {
-    let head: String = id.chars().take(8).collect();
-    format!("{} {}", cli, head)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::agent_sessions::{AgentStatus, CliSource, SessionLocation, SessionOrigin};
     use agent_client_protocol as acp;
-    use std::collections::HashSet;
     use std::path::PathBuf;
 
     fn info(id: &str, cwd: &str) -> acp::schema::v1::SessionInfo {
-        acp::schema::v1::SessionInfo::new(
+        let mut session = acp::schema::v1::SessionInfo::new(
             acp::schema::v1::SessionId::new(id.to_string()),
             PathBuf::from(cwd),
-        )
+        );
+        session.title = Some(id.to_string());
+        session
+    }
+
+    #[test]
+    fn history_requires_a_provider_title_across_agents_and_locations() {
+        let mut untitled = info("untitled", "C:\\project");
+        untitled.title = None;
+        let mut empty = info("empty", "C:\\project");
+        empty.title = Some(String::new());
+        let named = info("named", "C:\\project");
+        let rows = [untitled, empty, named];
+        let index = crate::agent_pane_origin::OriginIndex::default();
+        for cli in [
+            CliSource::Copilot,
+            CliSource::Claude,
+            CliSource::Codex,
+            CliSource::Gemini,
+            CliSource::OpenCode,
+            CliSource::Antigravity,
+            CliSource::Unknown("custom:agent".into()),
+        ] {
+            for location in [
+                SessionLocation::Host,
+                SessionLocation::Wsl {
+                    distro: "Ubuntu".into(),
+                },
+                SessionLocation::Unknown,
+            ] {
+                let mut result = classify_and_map(&rows, &index, location.clone(), &cli);
+                assert_eq!(
+                    result.len(),
+                    3,
+                    "the inference inventory keeps untitled rows"
+                );
+                assert!(result[0].title.is_empty());
+                assert!(result[1].title.is_empty());
+                retain_titled_history(&mut result, &rows);
+                assert_eq!(result.len(), 1, "{cli:?} {location:?}");
+                assert_eq!(result[0].key, "named");
+                assert_eq!(result[0].title, "named");
+            }
+        }
+    }
+
+    #[test]
+    fn antigravity_acp_history_does_not_masquerade_as_cli_history() {
+        let location = SessionLocation::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let sessions = [info("acp-only-session", "/home/u/project")];
+        let mut index = crate::agent_pane_origin::OriginIndex::default();
+        index.insert_qualified(
+            crate::session_registry::HistoryRowKey::new(
+                "copilot",
+                location.clone(),
+                "acp-only-session",
+                None,
+            )
+            .unwrap(),
+            crate::agent_pane_origin::OriginRecord {
+                pane_session_id: None,
+            },
+        );
+        let rows = classify_and_map(&sessions, &index, location.clone(), &CliSource::Antigravity);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].origin, SessionOrigin::AgentPane);
+        index.insert_qualified(
+            crate::session_registry::HistoryRowKey::new(
+                "antigravity",
+                location.clone(),
+                "acp-only-session",
+                None,
+            )
+            .unwrap(),
+            crate::agent_pane_origin::OriginRecord {
+                pane_session_id: None,
+            },
+        );
+        assert!(classify_and_map(&sessions, &index, location, &CliSource::Antigravity).is_empty());
     }
 
     #[test]
@@ -140,11 +230,60 @@ mod tests {
     #[test]
     fn classify_filters_class_a_by_session_id() {
         let rows = vec![info("keep-b", "C:/p"), info("hide-a", "C:/q")];
-        let mut idx = HashSet::new();
-        idx.insert("hide-a".to_string());
+        let mut idx = crate::agent_pane_origin::OriginIndex::default();
+        idx.insert_qualified(
+            crate::session_registry::HistoryRowKey::new(
+                "copilot",
+                SessionLocation::Host,
+                "hide-a",
+                None,
+            )
+            .unwrap(),
+            crate::agent_pane_origin::OriginRecord {
+                pane_session_id: None,
+            },
+        );
         let out = classify_and_map(&rows, &idx, SessionLocation::Host, &CliSource::Copilot);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].key, "keep-b");
+    }
+
+    #[test]
+    fn classify_does_not_cross_provider_or_location_boundaries() {
+        let rows = vec![info("same-id", "C:/p")];
+        let mut idx = crate::agent_pane_origin::OriginIndex::default();
+        idx.insert_qualified(
+            crate::session_registry::HistoryRowKey::new(
+                "copilot",
+                SessionLocation::Host,
+                "same-id",
+                None,
+            )
+            .unwrap(),
+            crate::agent_pane_origin::OriginRecord {
+                pane_session_id: None,
+            },
+        );
+
+        assert!(
+            classify_and_map(&rows, &idx, SessionLocation::Host, &CliSource::Copilot).is_empty()
+        );
+        assert_eq!(
+            classify_and_map(&rows, &idx, SessionLocation::Host, &CliSource::Claude).len(),
+            1
+        );
+        assert_eq!(
+            classify_and_map(
+                &rows,
+                &idx,
+                SessionLocation::Wsl {
+                    distro: "Ubuntu".to_string(),
+                },
+                &CliSource::Copilot,
+            )
+            .len(),
+            1
+        );
     }
 
     #[test]
@@ -157,7 +296,7 @@ mod tests {
 
         let opencode = classify_and_map(
             &rows,
-            &HashSet::new(),
+            &crate::agent_pane_origin::OriginIndex::default(),
             SessionLocation::Host,
             &CliSource::OpenCode,
         );
@@ -166,7 +305,7 @@ mod tests {
 
         let copilot = classify_and_map(
             &[placeholder],
-            &HashSet::new(),
+            &crate::agent_pane_origin::OriginIndex::default(),
             SessionLocation::Host,
             &CliSource::Copilot,
         );

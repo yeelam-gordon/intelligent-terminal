@@ -8,10 +8,14 @@ Do not duplicate those facts here.
 
 WTA is a Rust binary with three launch modes:
 
-- **Master** (`--master <pipe>`): lazily owns a pool of agent CLI subprocesses
+- **Master** (`--master <pipe>`): owns a pool of agent CLI subprocesses
   and their ACP stdio connections, accepts helper named-pipe connections, and
   routes each ACP SessionId to its owning helper. Helpers with the same
-  master-derived agent key share a process. Implementation: `src/master/mod.rs`.
+  master-derived agent key share a process. Installed, policy-allowed native
+  host agents other than Gemini and Antigravity initialize in the background at
+  startup and remain resident. Gemini and Antigravity are excluded from automatic
+  sidebar discovery; explicit selections initialize on demand.
+  Implementation: `src/master/mod.rs`.
 - **Helper** (`--connect-master <pipe>`): one ratatui UI per agent pane. It is
   an ACP client of master and owns pane-local UI state and `ShellManager`.
   Implementation: `src/helper/mod.rs` and `src/app.rs`.
@@ -75,6 +79,18 @@ Custom agents arrive as a resolved `--agent` command plus their canonical
 `custom:<name>` ID. Do not re-parse a known ID from an adapter command when the
 host supplied `--agent-id`.
 
+Custom ACP history discovery reads the master's own host channel through
+`wtcli get-settings --custom-acp-commands`. This local projection uses the
+existing raw settings read and current custom-agent policy; ordinary
+`get-settings` is unchanged. An independent bounded five-second refresh retains
+the last valid catalog on failure and reports a sanitized discovery error.
+Catalog commands never come from helpers or events. Catalog-only edits do not
+restart helpers or the master, retire pooled clients, or alter live session
+routes. Superseded catalog generations cannot commit history or native inference.
+An exact custom selection from trusted master startup argv remains eligible for
+history when no catalog binding exists; it never becomes a discovery entry.
+A current catalog binding takes precedence for shared history.
+
 ## State and routing invariants
 
 - `session_to_helper` is the authoritative ACP SessionId routing map.
@@ -113,7 +129,7 @@ Detailed tracking and resume behavior belongs in:
 
 Run the explicit-target commands in the repo-level `AGENTS.md` from the
 repository root. Do not alternate between host-target and explicit-target Cargo
-outputs in one worktree because the package project prefers the explicit-target
+outputs in one worktree because the package project requires the explicit-target
 binary.
 
 Run the WTA test suite for every behavior change covered by, or deserving,

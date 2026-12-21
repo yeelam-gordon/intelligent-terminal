@@ -1,3 +1,4 @@
+use crate::win32::ClipboardPaste;
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::backend::CrosstermBackend;
@@ -5,7 +6,7 @@ use ratatui::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -67,6 +68,23 @@ struct PendingAgentInstall {
     agent_source: crate::agent_source::AgentSource,
 }
 
+#[derive(Clone)]
+struct PendingAcpAuthentication {
+    attempt: crate::protocol::acp::authentication::AcpAuthenticationAttempt,
+    agent_id: String,
+    source: crate::agent_source::AgentSource,
+    browser_opened: bool,
+    browser_url: Option<String>,
+    browser_feedback: Option<AcpAuthenticationBrowserFeedback>,
+}
+
+#[derive(Clone, Copy)]
+enum AcpAuthenticationBrowserFeedback {
+    OpenFailed,
+    CopyFailed,
+    Copied,
+}
+
 fn agent_command_on_enter(input: &str, selected: Option<&AvailableAgent>) -> Option<ParsedCommand> {
     commands::agent_id_prefix(input)?;
     Some(ParsedCommand {
@@ -76,12 +94,16 @@ fn agent_command_on_enter(input: &str, selected: Option<&AvailableAgent>) -> Opt
     })
 }
 
+pub(crate) mod agent_markdown;
 mod attachments;
 mod autofix;
 mod input_edit;
+mod prompt_queue;
+mod queue_controls;
 mod tab_state;
 mod turn_state;
 use autofix::*;
+pub(crate) use queue_controls::{QueueControl, QueueControlHit};
 
 pub use crate::turn_context::TurnContext;
 #[cfg(test)]
@@ -93,6 +115,9 @@ pub use tab_state::{
 };
 pub(crate) use tab_state::{ChatReadingPosition, CompletedTurnViewportAnchor, DEFAULT_TAB_ID};
 pub use turn_state::{AutofixContext, ChunkKind, SubmittedPrompt, TurnOutcome, TurnState};
+
+/// Sentinel for "no caret cell painted this frame" in `App::input_caret_cell`.
+const NO_CARET_CELL: u32 = u32::MAX;
 
 // ─── MVP sessions origin filter ────────────────────────────────────────────────────
 //
@@ -246,6 +271,10 @@ pub enum SetupOption {
         agent_id: String,
         display_name: String,
     },
+    Authenticate {
+        method_id: String,
+        display_name: String,
+    },
     /// Re-run executable/prerequisite discovery without starting an installer.
     Recheck,
     /// Preflight: retry connection (custom agent)
@@ -349,7 +378,12 @@ fn build_setup_options_with_uncertainty(
             opts.push(SetupOption::Recheck);
         } else if *reason == SetupReason::AgentError {
             // CLI found but auth missing or known to have failed
-            if status.id == "copilot" {
+            if status.id == "copilot"
+                || matches!(
+                    crate::agent_registry::lookup_profile_by_id(&status.id).acp_auth_flow,
+                    crate::agent_registry::AcpAuthFlow::InProtocol
+                )
+            {
                 // Copilot: we can drive the device-flow sign-in
                 opts.push(SetupOption::SignIn {
                     agent_id: status.id.clone(),
@@ -386,6 +420,7 @@ pub async fn preflight_agent_in_source(
     let status = crate::agent_check::check_agent_in_source(agent_id, source).await;
     PreflightResult {
         agent_id: agent_id.to_string(),
+        acp_bootstrap_available: status.acp_bootstrap_available(),
         display_name: status.display_name,
         cli_status: if status.cli_found {
             CheckStatus::Passed
@@ -464,13 +499,19 @@ fn open_url_in_browser(url: &str) -> std::io::Result<()> {
 /// outside `USER_INPUT_TOOL_NAMES`.
 pub const CONSUMED_PAYLOAD_KEYS: &[&str] = &[
     "cwd",
+    "new_cwd",
+    "title",
     "tool_name",
     "toolName",
     "tool_input",
     "message",
     "notification_type",
+    "notificationType",
+    "timestamp",
     "reason",
     "error",
+    "pane_owner",
+    "running",
 ];
 
 /// Members of `payload.tool_input` the routing function reads when the tool is
@@ -481,6 +522,31 @@ pub const CONSUMED_PAYLOAD_KEYS: &[&str] = &[
 /// `src/tools/wtcli/wtcli_functions.h`), so a name missing here is dropped
 /// from the degraded payload and the notification loses its question text.
 pub const CONSUMED_TOOL_INPUT_KEYS: &[&str] = &["question", "prompt", "message"];
+
+fn hook_timestamp_ms(payload: &serde_json::Value) -> Option<u64> {
+    let timestamp = payload.get("timestamp")?;
+    if timestamp.is_null() {
+        return None;
+    }
+    // FormatListenEvent accepts numeric dates only before year 10000, but
+    // forwards unsupported values and existing strings unchanged.
+    const MAX_HOOK_TIMESTAMP_MS: u64 = 253_402_300_799_999;
+    let parsed = timestamp
+        .as_u64()
+        .or_else(|| {
+            crate::session_history::parse_iso_to_system_time(timestamp.as_str()?)?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_millis()
+                .try_into()
+                .ok()
+        })
+        .filter(|timestamp| *timestamp <= MAX_HOOK_TIMESTAMP_MS);
+    if parsed.is_none() {
+        tracing::warn!(target: "agent_route", "invalid hook timestamp; retaining arrival-order activity recovery");
+    }
+    parsed
+}
 
 /// Registry facts the `agent_event` decision needs.
 ///
@@ -493,13 +559,19 @@ pub struct AgentEventFacts {
     pub key: String,
     /// Whether a row already exists for `key`.
     pub session_known: bool,
+    /// Status before applying this event; a running OpenCode binding must not
+    /// overwrite live Attention when a second TUI views the session.
+    pub session_status: Option<crate::agent_sessions::AgentStatus>,
+    /// An existing live session other than `key` owns the hook's pane.
+    pub pane_owned_by_other: bool,
 }
 
 /// What one `agent_event` implies.
 #[derive(Debug, Default)]
 pub struct AgentEventPlan {
     /// Session events to apply, in emit order. Empty when the hook is
-    /// deliberately ignored (tool completions, `idle_prompt` notifications).
+    /// deliberately ignored (informational notifications and other providers'
+    /// tool completions).
     pub events: Vec<crate::agent_sessions::SessionEvent>,
     /// Set when a real `agent.session.started` should supersede any
     /// `pane:`-keyed placeholder previously minted for this pane.
@@ -559,9 +631,19 @@ pub fn plan_agent_event(
         event,
         "agent.session.started"
             | "agent.session.start"
+            | "agent.session.renamed"
             | "agent.session.stopped"
             | "agent.session.end"
+            | "agent.session.unbind"
+            | "agent.cwd.changed"
     ) && !facts.session_known;
+    if facts.pane_owned_by_other
+        && !matches!(event, "agent.session.started" | "agent.session.start")
+    {
+        // Nested CLI workers inherit the parent's pane. Activity, including
+        // pane-targeted errors, cannot claim or alter another live owner.
+        return plan;
+    }
     if needs_synthetic_start {
         plan.events.push(SessionEvent::SessionStarted {
             key: key.clone(),
@@ -569,6 +651,23 @@ pub fn plan_agent_event(
             pane_session_id: pane_session_id.to_string(),
             cwd: cwd.clone(),
             title: synth_title.clone(),
+        });
+    }
+    if facts.session_known
+        && matches!(
+            cli_source,
+            crate::agent_sessions::CliSource::Copilot
+                | crate::agent_sessions::CliSource::Claude
+                | crate::agent_sessions::CliSource::Codex
+                | crate::agent_sessions::CliSource::Gemini
+        )
+        && event == "agent.prompt.submit"
+        && !cwd.as_os_str().is_empty()
+    {
+        plan.events.push(SessionEvent::WorkingDirectoryChanged {
+            key: key.clone(),
+            pane_session_id: pane_session_id.to_string(),
+            cwd: cwd.clone(),
         });
     }
 
@@ -581,8 +680,48 @@ pub fn plan_agent_event(
             cli_source: cli_source.clone(),
             pane_session_id: pane_session_id.to_string(),
             cwd,
-            title: synth_title,
+            title: if matches!(cli_source, crate::agent_sessions::CliSource::OpenCode) {
+                payload
+                    .get("title")
+                    .and_then(|value| value.as_str())
+                    .filter(|title| !title.trim().is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or(synth_title)
+            } else {
+                synth_title
+            },
         },
+        "agent.session.renamed"
+            if facts.session_known && *cli_source == crate::agent_sessions::CliSource::OpenCode =>
+        {
+            let Some(title) = payload
+                .get("title")
+                .and_then(|value| value.as_str())
+                .filter(|title| !title.trim().is_empty())
+            else {
+                return plan;
+            };
+            SessionEvent::SessionRenamed {
+                key,
+                pane_session_id: pane_session_id.to_string(),
+                title: title.to_string(),
+            }
+        }
+        "agent.cwd.changed" if facts.session_known => {
+            let Some(cwd) = payload
+                .get("new_cwd")
+                .or_else(|| payload.get("cwd"))
+                .and_then(|value| value.as_str())
+                .filter(|value| !value.trim().is_empty())
+            else {
+                return plan;
+            };
+            SessionEvent::WorkingDirectoryChanged {
+                key,
+                pane_session_id: pane_session_id.to_string(),
+                cwd: PathBuf::from(cwd),
+            }
+        }
         "agent.tool.starting" => {
             let tool_name = payload
                 .get("tool_name")
@@ -609,7 +748,12 @@ pub fn plan_agent_event(
                     .and_then(|v| v.as_str())
                     .unwrap_or("waiting for user input")
                     .to_string();
-                SessionEvent::Notification { key, message }
+                SessionEvent::InteractionNotification {
+                    key,
+                    message,
+                    timestamp_ms: None,
+                    interaction_epoch: None,
+                }
             } else {
                 SessionEvent::ToolStarting { key, tool_name }
             }
@@ -618,41 +762,63 @@ pub fn plan_agent_event(
             key,
             tool_name: "prompt".to_string(),
         },
-        // Tool completion does NOT end the turn. Copilot and Gemini fire a
-        // `tool.finished` per tool — often several per turn, in parallel
-        // batches — but the agent keeps working until it emits `agent.stop`.
-        // Mapping each completion to `ToolCompleted` made multi-tool turns
-        // flicker to Idle and sit there during the agent's between-tool
-        // thinking. The arm stays so an older installed bundle that still
-        // emits them is ignored rather than mis-routed.
-        "agent.tool.completed" | "agent.tool.finished" | "agent.tool.failed" => {
-            plan.events.clear();
-            return plan;
-        }
+        // A tool result resumes an interaction but never ends the turn. The
+        // registry only applies this to Copilot's normal tool activity or an
+        // interaction-owned Attention; agent.stop still owns Idle.
+        "agent.tool.completed" | "agent.tool.finished" => SessionEvent::ToolReturned {
+            key,
+            timestamp_ms: hook_timestamp_ms(payload),
+        },
         "agent.stop" | "agent.subagent.stop" => SessionEvent::ToolCompleted { key },
         "agent.notification" => {
-            // Claude's `Notification` hook covers two cases. `permission_prompt`
-            // is genuinely Attention: nothing proceeds until the user acts.
-            // `idle_prompt` fires *after* `agent.stop` already moved the row to
-            // Idle, so treating it as Attention would park every session at
-            // "waiting for your input" between turns. Unknown types stay
-            // Attention on purpose — over-reporting costs a stale badge the
-            // next event clears, under-reporting loses a permission request.
+            // Background work and idle reminders do not block the owning session.
+            // Drop them rather than resetting activity: a pending approval may
+            // still need Attention. Unknown types stay visible as Attention.
             let notification_type = payload
                 .get("notification_type")
                 .and_then(|v| v.as_str())
+                .filter(|value| !value.is_empty())
+                .or_else(|| payload.get("notificationType").and_then(|v| v.as_str()))
                 .unwrap_or("");
-            if notification_type == "idle_prompt" {
+            if notification_type == "idle_prompt"
+                || (matches!(cli_source, crate::agent_sessions::CliSource::Claude)
+                    && notification_type == "plugin_notification")
+                || (matches!(cli_source, crate::agent_sessions::CliSource::Copilot)
+                    && matches!(
+                        notification_type,
+                        "shell_completed"
+                            | "shell_detached_completed"
+                            | "agent_completed"
+                            | "agent_idle"
+                    ))
+            {
                 plan.events.clear();
                 return plan;
             }
-            SessionEvent::Notification {
-                key,
-                message: payload
-                    .get("message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
+            let message = payload
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let timestamp_ms = (*cli_source == crate::agent_sessions::CliSource::Copilot)
+                .then(|| hook_timestamp_ms(payload))
+                .flatten();
+            if matches!(
+                notification_type,
+                "permission_prompt" | "elicitation_dialog"
+            ) {
+                SessionEvent::InteractionNotification {
+                    key,
+                    message,
+                    timestamp_ms,
+                    interaction_epoch: None,
+                }
+            } else {
+                SessionEvent::Notification {
+                    key,
+                    message,
+                    timestamp_ms,
+                }
             }
         }
         "agent.session.stopped" | "agent.session.end" => SessionEvent::SessionStopped {
@@ -663,6 +829,14 @@ pub fn plan_agent_event(
                 .unwrap_or("")
                 .to_string(),
         },
+        "agent.session.unbind"
+            if *cli_source == crate::agent_sessions::CliSource::OpenCode && facts.session_known =>
+        {
+            SessionEvent::SessionUnbound {
+                key,
+                pane_session_id: pane_session_id.to_string(),
+            }
+        }
         "agent.error" => SessionEvent::ConnectionFailed {
             pane_session_id: pane_session_id.to_string(),
             reason: payload
@@ -678,6 +852,22 @@ pub fn plan_agent_event(
         }
     };
     plan.events.push(primary);
+    if event == "agent.session.start"
+        && *cli_source == crate::agent_sessions::CliSource::OpenCode
+        && payload.get("running").and_then(|value| value.as_bool()) == Some(true)
+        && !matches!(
+            facts.session_status.as_ref(),
+            Some(
+                crate::agent_sessions::AgentStatus::Working
+                    | crate::agent_sessions::AgentStatus::Attention
+            )
+        )
+    {
+        plan.events.push(SessionEvent::ToolStarting {
+            key: facts.key.clone(),
+            tool_name: "prompt".to_string(),
+        });
+    }
     plan
 }
 
@@ -699,13 +889,35 @@ pub fn plan_agent_event(
 /// rather than N.
 ///
 /// Returns `true` if the registry was updated and the UI should redraw.
-#[allow(dead_code)]
 pub fn route_agent_event_to_registry(
     reg: &mut crate::agent_sessions::AgentSessionRegistry,
     pane_session_id: &str,
     params: &serde_json::Value,
 ) -> bool {
     route_agent_event_to_registry_with_hook_sink(reg, pane_session_id, params, |_| {})
+}
+
+fn session_removed_matches_scope(
+    params: &crate::session_registry::SessionRemovedParams,
+    agent_id: &str,
+    location: &crate::agent_sessions::SessionLocation,
+) -> bool {
+    params.history_key.as_ref().is_none_or(|key| {
+        key.provider_id.eq_ignore_ascii_case(agent_id) && &key.location == location
+    })
+}
+
+pub(crate) fn opencode_end_from_another_pane(
+    cli_source: &crate::agent_sessions::CliSource,
+    event: &str,
+    bound_pane: Option<&str>,
+    incoming_pane: &str,
+) -> bool {
+    *cli_source == crate::agent_sessions::CliSource::OpenCode
+        && matches!(event, "agent.session.end" | "agent.session.stopped")
+        && bound_pane.is_some_and(|pane| {
+            crate::agent_sessions::pane_key(pane) != crate::agent_sessions::pane_key(incoming_pane)
+        })
 }
 
 /// As [`route_agent_event_to_registry`], but reports every event it applied.
@@ -801,7 +1013,15 @@ where
             }
         }
     }
-    let key_for_refresh = key.clone();
+    if opencode_end_from_another_pane(
+        &cli_source,
+        event,
+        reg.get(&key).and_then(|row| row.pane_session_id.as_deref()),
+        pane_session_id,
+    ) {
+        tracing::debug!(target: "agent_route", key, pane_session_id, "ignored stale OpenCode end from another pane");
+        return false;
+    }
     // Per-agent-event — debug, not info.
     tracing::debug!(
         target: "agent_route",
@@ -818,11 +1038,66 @@ where
         .cloned()
         .unwrap_or(serde_json::Value::Null);
 
+    let non_binding_opencode = cli_source == CliSource::OpenCode
+        && payload.get("pane_owner").and_then(|value| value.as_bool()) == Some(false);
+    let owner_pane = if non_binding_opencode {
+        if !matches!(
+            event,
+            "agent.prompt.submit"
+                | "agent.tool.starting"
+                | "agent.stop"
+                | "agent.notification"
+                | "agent.error"
+        ) {
+            return false;
+        }
+        let Some(pane) = reg
+            .get(&key)
+            .filter(|row| {
+                row.cli_source == cli_source
+                    && row.liveness() == crate::agent_sessions::LivenessState::Live
+            })
+            .and_then(|row| row.pane_session_id.clone())
+            .filter(|pane| !pane.is_empty())
+        else {
+            tracing::debug!(target: "agent_route", key, event, "ignored unbound OpenCode server activity");
+            return false;
+        };
+        pane
+    } else {
+        pane_session_id.to_string()
+    };
+    let owner = reg.owner_for_pane(&owner_pane);
+    let qualified_owner = owner.filter(|row| row.key == key && row.cli_source == cli_source);
+    let hook_identity = qualified_owner.map(|row| row.identity());
+    if hook_identity.is_none()
+        && reg.raw_key_is_ambiguous(&key)
+        && !matches!(event, "agent.session.started" | "agent.session.start")
+    {
+        return false;
+    }
+    if qualified_owner.is_some_and(|row| {
+        params
+            .get("wsl_distro")
+            .and_then(serde_json::Value::as_str)
+            .map_or(row.location.is_wsl(), |distro| {
+                row.location.distro() != Some(distro)
+            })
+    }) {
+        return false;
+    }
+    let known_row =
+        qualified_owner.or_else(|| reg.get(&key).filter(|row| row.cli_source == cli_source));
     let facts = AgentEventFacts {
         key: key.clone(),
-        session_known: reg.has_session(&key),
+        session_known: known_row.is_some(),
+        session_status: known_row.map(|row| row.status.clone()),
+        pane_owned_by_other: owner.is_some_and(|row| {
+            row.liveness() == crate::agent_sessions::LivenessState::Live
+                && (row.key != key || row.cli_source != cli_source)
+        }),
     };
-    let plan = plan_agent_event(event, &payload, pane_session_id, &cli_source, &facts);
+    let plan = plan_agent_event(event, &payload, &owner_pane, &cli_source, &facts);
 
     // A real `agent.session.started` supersedes any `pane:`-keyed placeholder
     // minted for this pane while the id was still unknown.
@@ -831,27 +1106,23 @@ where
     }
 
     for ev in plan.events {
-        reg.apply(ev.clone());
-        hook_sink(ev);
-    }
-
-    // Stamp `AgentPane` origin on the live session if the agent-pane
-    // origin index recorded its session id. This is what flips the
-    // "agent pane" prefix on for *live* rows. Rows rebuilt from ACP
-    // `session/list` never get it: `session_history::classify_and_map`
-    // consults the same index to subtract agent-pane sessions from
-    // history outright rather than to badge them. We
-    // re-read the index on every routed event (small file, infrequent
-    // event) rather than caching, to stay correct after a new session
-    // is created while wta is already running.
-    if !key_for_refresh.is_empty() {
-        let agent_pane_keys = crate::agent_pane_origin::load_default_set();
-        if agent_pane_keys.contains(&key_for_refresh) {
-            reg.set_origin(
-                &key_for_refresh,
-                crate::agent_sessions::SessionOrigin::AgentPane,
-            );
+        let ev = if let Some(identity) = hook_identity.as_ref() {
+            ev.qualify_hook(identity.clone(), &owner_pane)
+        } else {
+            ev
+        };
+        let location = params
+            .get("wsl_distro")
+            .and_then(serde_json::Value::as_str)
+            .filter(|distro| !distro.is_empty())
+            .map(|distro| crate::agent_sessions::SessionLocation::Wsl {
+                distro: distro.to_string(),
+            })
+            .unwrap_or(crate::agent_sessions::SessionLocation::Host);
+        if !reg.apply_with_location(ev.clone(), location) {
+            return false;
         }
+        hook_sink(ev);
     }
 
     let dirty = reg.take_dirty();
@@ -979,7 +1250,7 @@ pub fn classify_wt_event(
                 age_ticks: 100,
             }
         }
-        "set_agent_state" | "agent_paste_text" => {
+        "set_agent_state" | "agent_paste_text" | "agent_availability_changed" => {
             // handle_event consumes these at the top of WtEvent
             // before classification runs, so classify normally never sees
             // it. Add an explicit arm anyway so a future refactor that
@@ -1093,6 +1364,7 @@ pub struct App {
     next_agent_install_request_id: u64,
     pending_agent_install: Option<PendingAgentInstall>,
     agent_binding_generation: u64,
+    pending_startup_retry: Option<u64>,
     pub(crate) auto_install_selected_agent: bool,
     /// Set after login completes — consumed by main loop to spawn ACP client.
     pub pending_acp_start: bool,
@@ -1102,6 +1374,8 @@ pub struct App {
     /// on agent-switch / retry / install-complete reconnects that also go
     /// through try_start_acp.
     needs_post_login_authenticate: bool,
+    acp_auth_methods: Vec<agent_client_protocol::schema::v1::AuthMethod>,
+    pending_acp_authentication: Option<PendingAcpAuthentication>,
     /// Monotonic id for the in-flight post-login auth recovery. Bumped each
     /// time `PostLoginAuthRecovery` arms its 8s dead-man timer, and bumped
     /// again on a successful `AgentConnected`. The `AuthRecoveryTimedOut`
@@ -1185,8 +1459,18 @@ pub struct App {
     /// opened pane is normally focused, and conpty only delivers an event
     /// on the *transition*, so absent a signal we assume focused.
     pub pane_focused: bool,
+    /// Screen cell (`col << 16 | row`, `u32::MAX` = none) where `ui::input`
+    /// painted the text caret this frame. `draw_frame` parks the (hidden) OS
+    /// cursor there so the IME composition string, which Windows Terminal
+    /// anchors at the real cursor, appears at the caret instead of wherever
+    /// the last diffed cell left the cursor.
+    input_caret_cell: AtomicU32,
     pub should_quit: bool,
     prompt_tx: mpsc::UnboundedSender<PromptSubmission>,
+    #[cfg(test)]
+    test_prompt_rx: Option<mpsc::UnboundedReceiver<PromptSubmission>>,
+    #[cfg(test)]
+    test_recommendation_rx: Option<mpsc::UnboundedReceiver<crate::coordinator::ChoiceExecution>>,
     recommendation_tx: mpsc::UnboundedSender<crate::coordinator::ChoiceExecution>,
     permission_tx: mpsc::UnboundedSender<String>,
     new_session_tx: mpsc::UnboundedSender<NewSessionForTab>,
@@ -1215,12 +1499,17 @@ pub struct App {
     pub debug_messages: Vec<DebugMessage>,
     pub show_debug_panel: bool,
     pub debug_scroll: usize,
+    pub(crate) render_agent_markdown: bool,
     pub(crate) text_selection: crate::text_selection::TextSelection,
+    pub(crate) transcript_frame: Option<crate::ui::chat::SelectionFrame>,
+    agent_context_menu: context_menu::AgentContextMenu,
     pub(crate) completed_turn_hits: Vec<CompletedTurnHitRegion>,
     pub(crate) pressed_completed_turn: Option<PressedCompletedTurn>,
     pub(crate) last_completed_turn_click: Option<CompletedTurnClickRecord>,
     last_permission_snapshot: Option<(String, Option<String>)>,
     pub(crate) input_dialog_area: Option<Rect>,
+    pub(crate) queue_control_hits: Vec<QueueControlHit>,
+    pub(crate) pressed_queue_control: Option<(QueueControlHit, bool)>,
     pub(crate) pressed_input_dialog: Option<PressedInputDialog>,
     pub(crate) completed_turn_action_links: Vec<crate::action_links::CompletedTurnActionLink>,
     pub(crate) painted_completed_turn_action_links:
@@ -1237,6 +1526,7 @@ pub struct App {
     // AgentPaneContent / bottom bar window without fan-out.
     pub owner_tab_id: Option<String>,
     pub window_id: Option<String>,
+    pub(crate) sessions_in_sidebar: bool,
     // WT event notifications (global — affects bottom-bar / banner across tabs)
     pub wt_notifications: std::collections::VecDeque<WtNotification>,
     pub show_notification_banner: bool,
@@ -1244,6 +1534,8 @@ pub struct App {
     // generation, suggested_pane_id, armed_at, bar_snapshot) lives on
     // `TabSession.autofix`.
     pub autofix_enabled: bool,
+    pub(crate) autofix_policy_state: crate::telemetry::AutoFixPolicyState,
+    pub(crate) recommendation_rendered: bool,
     // Per-tab conversation sessions. Keyed by the stable tab GUID WT mints
     // at tab construction. The active tab is `tab_id` — seeded from the
     // `--owner-tab-id` CLI arg before ACP init in the WT-spawned path, or
@@ -1277,6 +1569,9 @@ pub struct App {
     /// session list itself is global; only the *picker view* (open state
     /// + selected row) lives per-tab on `TabSession`.
     pub agent_sessions: crate::agent_sessions::AgentSessionRegistry,
+    origin_lookup: Option<app_events::AgentPaneOriginLookup>,
+    origin_lookup_queued: bool,
+    origin_store: crate::agent_pane_origin::OriginStore,
     /// Whether the connected ACP agent advertised the `loadSession`
     /// capability in its initialize response. Used by the
     /// session management view's Enter handler to short-circuit
@@ -1284,8 +1579,8 @@ pub struct App {
     /// can't rehydrate ACP sessions. Set on `AgentConnected`.
     pub agent_supports_load_session: bool,
     /// Whether the connected ACP agent advertised the `image` prompt
-    /// capability (`promptCapabilities.image`). Gates the Alt+V image-paste
-    /// handler. Set on `AgentConnected`.
+    /// capability (`promptCapabilities.image`). Gates clipboard image attachment
+    /// handlers. Set on `AgentConnected`.
     pub agent_supports_image: bool,
     /// Origin filter for the `/sessions` picker. Captured once at
     /// `App::new` time via [`resolve_sessions_origin_filter`] so the value is
@@ -1421,6 +1716,7 @@ pub(crate) fn known_cli_id(src: &crate::agent_sessions::CliSource) -> Option<&'s
         CliSource::Copilot => Some("copilot"),
         CliSource::Gemini => Some("gemini"),
         CliSource::OpenCode => Some("opencode"),
+        CliSource::Antigravity => Some("antigravity"),
         CliSource::Unknown(_) => None,
     }
 }
@@ -1464,6 +1760,8 @@ pub(crate) fn session_info_to_agent_session(
         last_error: info.last_error.clone(),
         current_tool: info.current_tool.clone(),
         attention_reason: info.attention_reason.clone(),
+        attention_timestamp_ms: info.attention_timestamp_ms,
+        attention_cooldown_until_ms: info.attention_cooldown_until_ms,
         log_path: None,
         origin,
         location: info.location.clone(),
@@ -1498,8 +1796,11 @@ impl App {
             next_agent_install_request_id: 0,
             pending_agent_install: None,
             agent_binding_generation: 0,
+            pending_startup_retry: None,
             auto_install_selected_agent: false,
             needs_post_login_authenticate: false,
+            acp_auth_methods: Vec::new(),
+            pending_acp_authentication: None,
             auth_recovery_generation: 0,
             auth_recovery_state: AuthRecoveryState::Idle,
             restart_without_acp_pending: false,
@@ -1538,8 +1839,13 @@ impl App {
             terminal_rows: 24,
             terminal_cols: 80,
             pane_focused: true,
+            input_caret_cell: AtomicU32::new(NO_CARET_CELL),
             should_quit: false,
             prompt_tx,
+            #[cfg(test)]
+            test_prompt_rx: None,
+            #[cfg(test)]
+            test_recommendation_rx: None,
             recommendation_tx,
             permission_tx,
             new_session_tx,
@@ -1556,12 +1862,17 @@ impl App {
             debug_messages: Vec::new(),
             show_debug_panel: false,
             debug_scroll: 0,
+            render_agent_markdown: true,
             text_selection: crate::text_selection::TextSelection::default(),
+            transcript_frame: None,
+            agent_context_menu: context_menu::AgentContextMenu::default(),
             completed_turn_hits: Vec::new(),
             pressed_completed_turn: None,
             last_completed_turn_click: None,
             last_permission_snapshot: None,
             input_dialog_area: None,
+            queue_control_hits: Vec::new(),
+            pressed_queue_control: None,
             pressed_input_dialog: None,
             completed_turn_action_links: Vec::new(),
             painted_completed_turn_action_links: Vec::new(),
@@ -1569,13 +1880,19 @@ impl App {
             tab_id: None,
             owner_tab_id: None,
             window_id: None,
+            sessions_in_sidebar: false,
             wt_notifications: VecDeque::new(),
             show_notification_banner: false,
             autofix_enabled,
+            autofix_policy_state: crate::telemetry::AutoFixPolicyState::default(),
+            recommendation_rendered: false,
             tab_sessions,
             pending_session_load: None,
             session_to_tab: HashMap::new(),
             agent_sessions: crate::agent_sessions::AgentSessionRegistry::new(),
+            origin_lookup: None,
+            origin_lookup_queued: false,
+            origin_store: Default::default(),
             agent_supports_load_session: false,
             agent_supports_image: false,
             sessions_origin_filter: resolve_sessions_origin_filter(),
@@ -1694,8 +2011,19 @@ impl App {
             return;
         }
         self.pending_acp_start = false;
+        let retry_startup =
+            self.pending_startup_retry.take() == Some(self.agent_binding_generation);
         let post_login_auth = self.needs_post_login_authenticate;
         self.needs_post_login_authenticate = false;
+        let requested_auth = self
+            .pending_acp_authentication
+            .as_ref()
+            .filter(|pending| {
+                pending.agent_id == self.current_agent_id
+                    && pending.source == self.current_agent_source
+                    && !pending.attempt.cancelled.is_cancelled()
+            })
+            .map(|pending| pending.attempt.clone());
         tracing::info!(target: "acp", has_event_tx = self.event_tx.is_some(), has_deferred = self.deferred_acp.is_some(), post_login_auth, "try_start_acp triggered");
 
         let cloud_models = self.cloud_models.clone();
@@ -1833,6 +2161,8 @@ impl App {
                             shell_mgr,
                             wt_connected,
                             post_login_auth, // only true on genuine LoginComplete reconnects
+                            retry_startup,
+                            requested_auth,
                             proposal_channels,
                         )
                         .await
@@ -2264,7 +2594,17 @@ impl App {
             return false;
         }
 
-        self.acp_model = new_model.filter(|s| !s.trim().is_empty());
+        let new_model = new_model.filter(|s| !s.trim().is_empty());
+        if self.acp_model != new_model {
+            for tab in self
+                .tab_sessions
+                .values_mut()
+                .filter(|tab| tab.model_override.is_none())
+            {
+                tab.cancel_pending_prompts();
+            }
+        }
+        self.acp_model = new_model;
         if let Some(params) = self.deferred_acp.as_mut() {
             params.acp_model.clone_from(&self.acp_model);
         }
@@ -2295,7 +2635,13 @@ impl App {
             .filter(|profile| {
                 (!self.host_agent_allowlist_present
                     || self.allowed_agent_ids.iter().any(|id| id == profile.id))
-                    && crate::agent_check::find_exe(profile.id).is_some()
+                    && (crate::agent_check::find_acp_exe(profile.id).is_some()
+                        || (profile.id == crate::agent_registry::ANTIGRAVITY_AGENT_ID
+                            && crate::agent_check::check_host_agent_availability(
+                                profile.id,
+                                crate::agent_check::host_npx_available(),
+                            )
+                            .acp_bootstrap_available))
             })
             .map(|profile| {
                 let source = crate::agent_source::AgentSource::Host;
@@ -2441,6 +2787,9 @@ impl App {
     }
 
     fn apply_agent_pick(&mut self, agent: AvailableAgent) {
+        if self.queue_blocks_session_change() {
+            return;
+        }
         if agent.id == self.current_agent_id && agent.source == self.current_agent_source {
             return;
         }
@@ -2573,6 +2922,9 @@ impl App {
     }
 
     fn config_picker_enter(&mut self) {
+        if self.queue_blocks_session_change() {
+            return;
+        }
         let picker = self.current_tab().config_picker.clone();
         let options = self.current_session_config_options();
 
@@ -2797,6 +3149,9 @@ impl App {
     /// in Settings, so slash-command changes never cross modes or restart the
     /// agent CLI.
     fn apply_model_pick(&mut self, model_id: String) {
+        if self.queue_blocks_session_change() {
+            return;
+        }
         if self.current_model_id_for_picker() == Some(model_id.as_str()) {
             return;
         }
@@ -2826,18 +3181,30 @@ impl App {
     /// `delegate_agent` / `delegate_model` are the new effective values
     /// (empty string = unset → fall back to deriving from the base agent
     /// cmd). No-op when no executor is wired (tests / manual runs).
-    fn apply_delegate_config(&self, delegate_agent: &str, delegate_model: &str) {
+    fn apply_delegate_config(
+        &self,
+        delegate_agent: &str,
+        delegate_model: &str,
+        delegate_agent_id: Option<&str>,
+    ) {
         let Some(shared) = &self.delegate_agents else {
             return;
         };
         // Treat whitespace-only values as unset so the fallback-to-derived
         // path kicks in (matches the acp_model handling in handle_event).
-        let runtimes = crate::coordinator::default_delegate_agent_runtimes(
+        let runtime = crate::coordinator::resolve_delegate_runtime_with_provider(
             Some(delegate_agent).filter(|s| !s.trim().is_empty()),
             Some(self.delegate_base_agent_cmd.as_str()),
             Some(delegate_model).filter(|s| !s.trim().is_empty()),
+            delegate_agent_id.filter(|id| !id.is_empty()),
         );
-        *shared.lock().unwrap() = runtimes;
+        *shared.lock().unwrap() = match runtime {
+            Ok(runtime) => vec![runtime],
+            Err(error) => {
+                tracing::error!(target: "coordinator", %error, "invalid delegate configuration");
+                Vec::new()
+            }
+        };
         tracing::info!(
             target: "autofix",
             delegate_agent,
@@ -2847,6 +3214,8 @@ impl App {
     }
 
     fn publish_session_hook(&self, event: crate::agent_sessions::SessionEvent) {
+        // ResumeDispatched uses only this route: a second dispatch RPC could
+        // arrive after startup-failure recovery and revive an unbound row.
         if let Some(tx) = &self.session_hook_tx {
             if let Err(err) = tx.send(event) {
                 tracing::warn!(
@@ -2928,7 +3297,8 @@ impl App {
     /// CLI's own resume flag/verb.
     fn activate_agent_session_routed(&mut self, s: &crate::agent_sessions::AgentSession) {
         use crate::session_mgmt::{
-            decide_enter_action, liveness_from_status, EnterAction, NotResumableReason, RowSnapshot,
+            decide_enter_action, liveness_from_status, EnterAction, LoadSessionCapability,
+            NotResumableReason, RowSnapshot,
         };
         // Ambient: load_session capability is set during ACP init;
         // resume-flag support is a per-CLI profile constant — true for
@@ -2936,19 +3306,38 @@ impl App {
         // spelling differs per agent (`--resume`, the `resume`
         // subcommand, `--session`), which is why it comes from the
         // profile rather than a hard-coded flag.
-        let cli_supports_resume_flag = match known_cli_id(&s.cli_source) {
-            Some(id) => !crate::agent_registry::lookup_profile_by_id(id)
-                .resume_flag
-                .is_empty(),
-            None => false,
+        let profile = known_cli_id(&s.cli_source).map(crate::agent_registry::lookup_profile_by_id);
+        let cli_supports_resume_flag =
+            if matches!(s.location, crate::agent_sessions::SessionLocation::Host) {
+                profile.is_some()
+                    || s.cli_source
+                        .canonical_provider_id()
+                        .is_some_and(|id| id.starts_with("custom:"))
+            } else {
+                profile.is_some_and(|profile| !profile.resume_flag.is_empty())
+            };
+        let selected_agent_id = known_cli_id(&s.cli_source);
+        let targets_current_agent = selected_agent_id
+            .is_some_and(|id| id.eq_ignore_ascii_case(&self.current_agent_id))
+            && s.location == self.current_agent_source.session_location();
+        let load_session_capability = if targets_current_agent {
+            if self.agent_supports_load_session {
+                LoadSessionCapability::Supported
+            } else {
+                LoadSessionCapability::Unsupported
+            }
+        } else {
+            LoadSessionCapability::Unknown
         };
         let row = RowSnapshot {
             origin: s.origin.clone(),
             liveness: liveness_from_status(&s.status, s.pane_session_id.clone()),
             key: s.key.clone(),
             cli_source: s.cli_source.clone(),
-            load_session_supported: self.agent_supports_load_session,
+            load_session_capability,
             cli_supports_resume_flag,
+            cli_can_resume_acp_sessions: profile
+                .is_some_and(|profile| profile.cli_can_resume_acp_sessions),
             is_wsl: s.location.is_wsl(),
         };
         let action = decide_enter_action(&row);
@@ -2981,8 +3370,7 @@ impl App {
                 self.dispatch_focus_pane(&pane_session_id, &s.key);
             }
             EnterAction::ResumeInAgentPane { .. } => {
-                // dispatch_resume_in_agent_pane owns the loadSession
-                // capability gate (also re-checked),
+                // dispatch_resume_in_agent_pane owns target validation,
                 // optimistic ResumeDispatched, and emit
                 // resume_in_new_agent_tab to WT.
                 self.dispatch_resume_in_agent_pane(s);
@@ -3050,31 +3438,146 @@ impl App {
         }
     }
 
-    /// Open a new WT tab whose primary pane runs `<cli> <resume_flag>
-    /// <session_key>` to rehydrate a Historical/Ended agent session from
-    /// the CLI's on-disk session store. Silent no-op for CLIs without a
-    /// resume flag or unknown CLI sources.
-    ///
-    /// Flow:
-    ///   1. Apply `ResumeDispatched` synchronously so a rapid second Enter
-    ///      on the same row no-ops while this resume is in flight.
-    ///   2. Issue `wtcli --json new-tab -c "<cli> <flag> <key>" -d "<cwd>"`
-    ///      on a background thread via
-    ///      `spawn_wtcli_split_then_focus_with_callback` — the helper is
-    ///      generic (parses `session_id` from JSON and focuses the new
-    ///      pane), so it works equally well for new-tab and split-pane.
-    ///      Routing through `new-tab` keeps the originating tab clean
-    ///      and matches user expectation that resuming a historical
-    ///      session is a "go open my session" action, not a "split my
-    ///      workspace" action.
-    ///   3. The callback posts `AgentSessionEvent(ResumePaneAssigned{...})`
-    ///      through `agent_event_tx` so the registry can bind the new
-    ///      tab's primary pane GUID to the row even for hook-less CLIs
-    ///      (Gemini), allowing a later `PaneClosed` to transition the
-    ///      row back to Ended.
-    ///      Host resumes also publish the known agent/session/pane identity to
-    ///      Terminal's persistence map, independently of CLI hooks or banners.
+    /// Resume in a new tab without blocking helper input/rendering. Host
+    /// sessions use the correlated profile-resume request; WSL retains its
+    /// distro-aware command route. Publish the pending transition immediately,
+    /// then bind the receipt's pane or roll back a confirmed failed attempt.
+    /// Unknown creation outcomes stay pending to prevent duplicate tabs.
     fn dispatch_resume(&mut self, s: &crate::agent_sessions::AgentSession) {
+        if matches!(s.location, crate::agent_sessions::SessionLocation::Host) {
+            let Some(window_id) = self
+                .window_id
+                .as_deref()
+                .and_then(|id| id.parse::<u64>().ok())
+                .filter(|id| *id != 0)
+            else {
+                return;
+            };
+            let Some(provider) = s.cli_source.canonical_provider_id() else {
+                return;
+            };
+            if known_cli_id(&s.cli_source).is_none() && !provider.starts_with("custom:") {
+                return;
+            }
+            if !crate::agent_sessions::is_safe_cli_resume_id(&s.key) {
+                return;
+            }
+            // The selected view can still hold the pre-dispatch snapshot.
+            let identity = s.identity();
+            if self
+                .agent_sessions
+                .get_identity(&identity)
+                .is_some_and(|row| {
+                    row.status == crate::agent_sessions::AgentStatus::Idle
+                        && row.pane_session_id.is_none()
+                })
+            {
+                return;
+            }
+            self.agent_sessions.retain_resume_candidate(s);
+            let resume_event = crate::agent_sessions::SessionEvent::QualifiedResume {
+                identity: identity.clone(),
+                event: crate::agent_sessions::QualifiedResumeEvent::Dispatched,
+            };
+            self.agent_sessions.apply(resume_event.clone());
+            self.publish_session_hook(resume_event);
+            let request = serde_json::json!({
+                "window_id": window_id,
+                "native_profile_resume": {
+                    "tab_id": self.owner_tab_id.as_deref().unwrap_or_default(),
+                    "session_id": s.key,
+                    "agent_id": provider,
+                },
+                "cwd": crate::cwd_util::validate_starting_directory(&s.cwd).unwrap_or_default(),
+                "title": s.title,
+            });
+            #[cfg(test)]
+            {
+                self.last_dispatched_command = Some(DispatchedCommand {
+                    kind: DispatchedCommandKind::NewTabResume,
+                    session_id: Some(s.key.clone()),
+                    argv: vec!["create_tab".to_string(), request.to_string()],
+                });
+            }
+            if let Some(tx) = self.agent_event_tx.clone() {
+                let manager = Arc::clone(&self.shell_mgr);
+                tokio::spawn(async move {
+                    // This is the same correlated request/timeout used by History.
+                    // Never wait for it on the helper's input/render loop.
+                    let result = manager
+                        .wt_create_tab_request(request)
+                        .await
+                        .and_then(|result| {
+                            result
+                                .get("session_id")
+                                .or_else(|| result.get("SessionId"))
+                                .or_else(|| result.get("sessionId"))
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|id| !id.trim().is_empty())
+                                .map(str::to_owned)
+                                .ok_or_else(|| {
+                                    crate::shell::wt_channel::InvalidNativeResumeReceipt(
+                                        "Native resume returned no pane ID",
+                                    )
+                                    .into()
+                                })
+                        });
+                    match result {
+                        Ok(pane_session_id) => {
+                            let event = crate::agent_sessions::SessionEvent::QualifiedResume {
+                                identity,
+                                event: crate::agent_sessions::QualifiedResumeEvent::PaneAssigned {
+                                    pane_session_id: pane_session_id.clone(),
+                                },
+                            };
+                            if tx.send(AppEvent::AgentSessionEvent(event)).is_err() {
+                                tracing::warn!(target: "agents_view", "native resume completion receiver closed");
+                            }
+                            // A focus failure must not roll back a created/bound pane.
+                            if let Err(error) = manager.wt_focus_pane(&pane_session_id).await {
+                                tracing::warn!(target: "agents_view", %error, "native resume pane focus failed");
+                            }
+                        }
+                        Err(error) => {
+                            if crate::shell::wt_channel::request_outcome_unknown(&error) {
+                                tracing::warn!(
+                                    target: "agents_view",
+                                    session_id = %identity.session_id,
+                                    outcome_unknown = true,
+                                    %error,
+                                    "native resume outcome uncertain; keeping pending state",
+                                );
+                                return;
+                            }
+                            let event = crate::agent_sessions::SessionEvent::QualifiedResume {
+                                identity,
+                                event: crate::agent_sessions::QualifiedResumeEvent::Failed {
+                                    reason: error.to_string(),
+                                },
+                            };
+                            if tx.send(AppEvent::AgentSessionEvent(event)).is_err() {
+                                tracing::warn!(target: "agents_view", "native resume failure receiver closed");
+                            }
+                        }
+                    }
+                });
+            }
+            return;
+        }
+        let Some(window_id) = self
+            .window_id
+            .as_deref()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value != 0)
+        else {
+            tracing::warn!(
+                target: "agents_view",
+                key = %s.key,
+                window_id = ?self.window_id,
+                "dispatch_resume: missing or invalid owner window id",
+            );
+            return;
+        };
         let cli_id = match known_cli_id(&s.cli_source) {
             Some(id) => id,
             None => {
@@ -3098,7 +3601,24 @@ impl App {
         }
 
         let key = s.key.clone();
-        let resume_invocation = format!("{} {} {}", cli_id, profile.resume_flag, key);
+        if !crate::agent_sessions::is_safe_cli_resume_id(&key) {
+            tracing::warn!(
+                target: "agents_view",
+                cli = cli_id,
+                "refusing CLI resume with an unsafe session identifier"
+            );
+            return;
+        }
+        if let crate::agent_sessions::SessionLocation::Wsl { distro } = &s.location {
+            if !crate::agent_source::is_safe_wsl_distro_name(distro) {
+                tracing::warn!(target: "agents_view", "refusing CLI resume with an unsafe WSL source");
+                return;
+            }
+        }
+        let resume_invocation =
+            format!("{} {} {}", profile.cli_executable, profile.resume_flag, key);
+        let direct_wsl_resume =
+            cli_id == crate::agent_registry::ANTIGRAVITY_AGENT_ID && s.location.is_wsl();
         // WSL rows run the distro's own CLI *inside* the distro. Two
         // WSL/cmd quirks shape this command line:
         //   * The distro name is **not** quoted. `wsl -d "Ubuntu"` fails with
@@ -3114,11 +3634,64 @@ impl App {
         //     found"). A login shell sources the profile that adds it.
         let login_invocation = format!("bash -lc \"{resume_invocation}\"");
         let commandline = match &s.location {
-            crate::agent_sessions::SessionLocation::Wsl { distro } => match linux_cwd_arg(&s.cwd) {
-                Some(cwd) => format!("wsl -d {distro} --cd \"{cwd}\" -- {login_invocation}"),
-                None => format!("wsl -d {distro} -- {login_invocation}"),
-            },
+            crate::agent_sessions::SessionLocation::Wsl { distro } => {
+                let distro = distro.trim();
+                if distro.is_empty() {
+                    tracing::warn!(
+                        target: "agents_view",
+                        key = %s.key,
+                        "dispatch_resume: WSL session has an empty distro",
+                    );
+                    return;
+                }
+                if direct_wsl_resume {
+                    let runtimes = crate::coordinator::default_delegate_agent_runtimes(
+                        Some(cli_id),
+                        None,
+                        None,
+                    );
+                    let command = match crate::coordinator::build_wsl_delegate_resume_commandline(
+                        &runtimes[0],
+                        &key,
+                    ) {
+                        Ok(command) => command,
+                        Err(error) => {
+                            tracing::warn!(target: "agents_view", %error, "could not build WSL CLI resume");
+                            return;
+                        }
+                    };
+                    let cwd = s.cwd.to_string_lossy();
+                    let cwd_arg = if cwd.starts_with('/') {
+                        format!(
+                            " --cd {}",
+                            crate::coordinator::quote_windows_commandline_arg(&cwd)
+                        )
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "wsl.exe -d {}{cwd_arg} -- bash -lc {}",
+                        crate::coordinator::quote_windows_commandline_arg(distro),
+                        crate::coordinator::quote_windows_commandline_arg(&command)
+                    )
+                } else {
+                    match linux_cwd_arg(&s.cwd) {
+                        Some(cwd) => {
+                            format!("wsl -d {distro} --cd \"{cwd}\" -- {login_invocation}")
+                        }
+                        None => format!("wsl -d {distro} -- {login_invocation}"),
+                    }
+                }
+            }
             crate::agent_sessions::SessionLocation::Host => resume_invocation,
+            crate::agent_sessions::SessionLocation::Unknown => {
+                tracing::warn!(
+                    target: "agents_view",
+                    key = %s.key,
+                    "dispatch_resume: session location is unknown",
+                );
+                return;
+            }
         };
 
         // Per-CLI session stores are keyed by an encoding of the *current*
@@ -3185,10 +3758,20 @@ impl App {
             crate::agent_sessions::SessionLocation::Host => {
                 format!("Resuming {cli_id} session {short_key}...")
             }
+            crate::agent_sessions::SessionLocation::Unknown => return,
         };
-        let launch_commandline = format!("cmd /c echo \x1b[2;37m{banner}\x1b[0m && {commandline}");
+        // Keep Linux cwd metadata out of cmd.exe expansion for Antigravity.
+        let launch_commandline = if direct_wsl_resume {
+            commandline.clone()
+        } else {
+            format!("cmd /c echo \x1b[2;37m{banner}\x1b[0m && {commandline}")
+        };
         let mut argv = vec![
             "new-tab".to_string(),
+            "--agent-provider".to_string(),
+            cli_id.to_string(),
+            "--window-id".to_string(),
+            window_id.to_string(),
             "-c".to_string(),
             launch_commandline.clone(),
         ];
@@ -3208,7 +3791,6 @@ impl App {
             crate::agent_sessions::SessionEvent::ResumeDispatched { key: key.clone() };
         self.agent_sessions.apply(resume_event.clone());
         self.publish_session_hook(resume_event);
-        self.dispatch_session_resume_dispatched_rpc(&key);
         // for hook-less CLIs (Gemini) so a future `PaneClosed` can
         // transition the row to Ended; harmless duplicate work for
         // Claude/Copilot whose hooks beat us to the same binding.
@@ -3217,6 +3799,7 @@ impl App {
         // so the existing helper handles both.
         let cb_key = key.clone();
         let cb_location = s.location.clone();
+        let cb_cwd = s.cwd.to_string_lossy().into_owned();
         let event_tx = self.agent_event_tx.clone();
         let on_pane_id: Option<Box<dyn FnOnce(String) + Send + 'static>> =
             Some(Box::new(move |pane_session_id| {
@@ -3225,6 +3808,7 @@ impl App {
                     &cb_key,
                     &pane_session_id,
                     &cb_location,
+                    Some(&cb_cwd),
                 ) {
                     send_wt_protocol_event(binding);
                 }
@@ -3295,6 +3879,9 @@ impl App {
     /// id (unknown adapters); the inflight check is best-effort because
     /// only the agent-side knows whether the session id is recognizable.
     fn dispatch_resume_in_agent_pane(&mut self, s: &crate::agent_sessions::AgentSession) {
+        if self.queue_blocks_session_change() {
+            return;
+        }
         tracing::info!(
             target: "agents_view",
             key = %s.key,
@@ -3304,49 +3891,60 @@ impl App {
             "dispatch_resume_in_agent_pane: Enter on row",
         );
 
-        // Capability gate. ACP's `session/load` is opt-in (initialize
-        // advertises `agentCapabilities.loadSession: bool`). Without it
-        // the agent will reject the call — and we'd burn a new WT tab
-        // to land on an error message. Short-circuit here instead and
-        // keep the session management view focused so the user can
-        // press plain Enter to fall back to the split-pane resume path.
-        if !self.agent_supports_load_session {
-            let agent: String = if self.agent_name.is_empty() {
-                t!("system.fallback.connected_agent").into_owned()
-            } else {
-                self.agent_name.clone()
-            };
-            let msg = t!(
-                "system.cannot_resume_no_load_session",
-                agent = agent.as_str()
-            )
-            .into_owned();
+        let Some(window_id) = self
+            .window_id
+            .as_deref()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value != 0)
+        else {
             tracing::warn!(
                 target: "agents_view",
                 key = %s.key,
-                agent = %self.agent_name,
-                "dispatch_resume_in_agent_pane: agent does not support loadSession",
+                window_id = ?self.window_id,
+                "dispatch_resume_in_agent_pane: missing or invalid owner window id",
             );
-            let tab = self.current_tab_mut();
-            tab.messages.push(ChatMessage::warning(msg));
-            tab.scroll_to_bottom();
-            #[cfg(test)]
-            {
-                self.last_dispatched_command = Some(DispatchedCommand {
-                    kind: DispatchedCommandKind::ResumeInAgentPane,
-                    session_id: Some(s.key.clone()),
-                    argv: vec![
-                        "resume_in_new_agent_tab".to_string(),
-                        "--unsupported".to_string(),
-                    ],
-                });
-            }
             return;
-        }
+        };
+        let Some(agent_id) = known_cli_id(&s.cli_source) else {
+            tracing::warn!(
+                target: "agents_view",
+                key = %s.key,
+                cli = ?s.cli_source,
+                "dispatch_resume_in_agent_pane: selected provider is not resumable",
+            );
+            return;
+        };
+        let (agent_source, wsl_distro) = match &s.location {
+            crate::agent_sessions::SessionLocation::Host => ("host", None),
+            crate::agent_sessions::SessionLocation::Wsl { distro } => {
+                let distro = distro.trim();
+                if !crate::agent_source::is_safe_wsl_distro_name(distro) {
+                    tracing::warn!(
+                        target: "agents_view",
+                        key = %s.key,
+                        "dispatch_resume_in_agent_pane: WSL session has an invalid distro",
+                    );
+                    return;
+                }
+                ("wsl", Some(distro))
+            }
+            crate::agent_sessions::SessionLocation::Unknown => {
+                tracing::warn!(
+                    target: "agents_view",
+                    key = %s.key,
+                    "dispatch_resume_in_agent_pane: session location is unknown",
+                );
+                return;
+            }
+        };
 
         let key = s.key.clone();
         let raw_cwd_string = s.cwd.to_string_lossy().to_string();
-        let valid_cwd = crate::cwd_util::validate_starting_directory(&s.cwd);
+        let valid_cwd = if s.location.is_wsl() {
+            linux_cwd_arg(&s.cwd)
+        } else {
+            crate::cwd_util::validate_starting_directory(&s.cwd)
+        };
         if valid_cwd.is_none() && !raw_cwd_string.is_empty() {
             tracing::warn!(
                 target: "agents_view",
@@ -3362,13 +3960,40 @@ impl App {
             crate::agent_sessions::SessionEvent::ResumeDispatched { key: key.clone() };
         self.agent_sessions.apply(resume_event.clone());
         self.publish_session_hook(resume_event);
-        self.dispatch_session_resume_dispatched_rpc(&key);
 
         let mut params = serde_json::Map::new();
         params.insert(
             "session_id".to_string(),
             serde_json::Value::String(key.clone()),
         );
+        params.insert(
+            "window_id".to_string(),
+            serde_json::Value::String(window_id.to_string()),
+        );
+        params.insert(
+            "agent_id".to_string(),
+            serde_json::Value::String(agent_id.to_string()),
+        );
+        params.insert(
+            "agent_source".to_string(),
+            serde_json::Value::String(agent_source.to_string()),
+        );
+        if let Some(distro) = wsl_distro {
+            params.insert(
+                "wsl_distro".to_string(),
+                serde_json::Value::String(distro.to_string()),
+            );
+        }
+        if let Some(tab_id) = self
+            .owner_tab_id
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
+            params.insert(
+                "tab_id".to_string(),
+                serde_json::Value::String(tab_id.to_string()),
+            );
+        }
         if !cwd_string.is_empty() {
             params.insert(
                 "cwd".to_string(),
@@ -3392,6 +4017,8 @@ impl App {
         {
             let mut argv = vec![
                 "resume_in_new_agent_tab".to_string(),
+                "--window-id".to_string(),
+                window_id.to_string(),
                 "--session-id".to_string(),
                 s.key.clone(),
             ];
@@ -3440,17 +4067,6 @@ impl App {
                 ],
             });
         }
-    }
-
-    fn dispatch_session_resume_dispatched_rpc(&mut self, sid: &str) {
-        let request_id = self.next_agents_rpc_request_id();
-        let sid = agent_client_protocol::schema::v1::SessionId::new(sid.to_string());
-        let _ = self.master_request_tx.send(
-            crate::protocol::acp::client::MasterExtRequest::SessionResumeDispatched {
-                request_id,
-                sid,
-            },
-        );
     }
 
     pub(crate) fn open_agents_view_for_tab(&mut self, tab_id: String) {
@@ -3698,21 +4314,12 @@ impl App {
     }
 
     /// Build the resolved ACP command string for an agent (e.g. "C:\...\claude.exe --acp").
-    fn build_agent_cmd(&self, agent_id: &str) -> String {
-        let profile = crate::agent_registry::lookup_profile_by_id(agent_id);
-        let cmd = if !profile.acp_launch_command.is_empty() {
-            profile.acp_launch_command.to_string()
-        } else {
-            let exe =
-                crate::agent_check::find_exe(agent_id).unwrap_or_else(|| agent_id.to_string());
-            let mut cmd = exe;
-            for flag in profile.acp_flags {
-                cmd.push(' ');
-                cmd.push_str(flag);
-            }
-            cmd
-        };
-        resolve_agent_cmd(&cmd)
+    fn build_agent_cmd(&self, agent_id: &str, source: &crate::agent_source::AgentSource) -> String {
+        let cmd = crate::agent_registry::build_acp_command_for_source(agent_id, None, source);
+        match source {
+            crate::agent_source::AgentSource::Host => resolve_agent_cmd(&cmd),
+            crate::agent_source::AgentSource::Wsl { .. } => cmd,
+        }
     }
 
     /// Update the deferred ACP params to use the selected agent's command.
@@ -3720,21 +4327,12 @@ impl App {
         if agent_id.is_empty() {
             return;
         }
-        let profile = crate::agent_registry::lookup_profile_by_id(agent_id);
-        let new_cmd = if !profile.acp_launch_command.is_empty() {
-            profile.acp_launch_command.to_string()
-        } else {
-            let exe =
-                crate::agent_check::find_exe(agent_id).unwrap_or_else(|| agent_id.to_string());
-            let mut cmd = exe;
-            for flag in profile.acp_flags {
-                cmd.push(' ');
-                cmd.push_str(flag);
-            }
-            cmd
-        };
-        // Resolve to full path
-        let resolved = resolve_agent_cmd(&new_cmd);
+        let source = self
+            .deferred_acp
+            .as_ref()
+            .map(|params| &params.agent_source)
+            .unwrap_or(&self.current_agent_source);
+        let resolved = self.build_agent_cmd(agent_id, source);
         if let Some(ref mut params) = self.deferred_acp {
             tracing::info!(
                 "Updating ACP agent command: {} -> {}",
@@ -3758,6 +4356,7 @@ impl App {
                 crate::wt_protocol_events::agent_availability_changed_event(
                     agent_id,
                     self.agent_routing_tab_id(),
+                    false,
                 ),
             );
         }
@@ -3778,7 +4377,11 @@ impl App {
         self.notify_confirmed_agent_available(agent_id);
         self.initial_startup_presentation_eligible = false;
         self.initial_transport_superseded = true;
-        self.update_deferred_acp_agent(agent_id);
+        // Custom providers already carry their resolved command; a registry
+        // lookup of custom:<name> cannot reconstruct it.
+        if !agent_id.starts_with("custom:") {
+            self.update_deferred_acp_agent(agent_id);
+        }
         self.state = ConnectionState::Connecting(t!("connection.reconnecting").into_owned());
         self.preflight_setup_active = false;
         if let Some(setup) = self.setup.as_mut() {
@@ -3801,7 +4404,7 @@ impl App {
         self.agent_binding_generation = self.agent_binding_generation.wrapping_add(1);
         self.auth_recovery_generation = self.auth_recovery_generation.wrapping_add(1);
         self.auth_recovery_state = AuthRecoveryState::Idle;
-        let new_cmd = self.build_agent_cmd(&request.agent_id);
+        let new_cmd = self.build_agent_cmd(&request.agent_id, &request.agent_source);
         if let Some(ref mut params) = self.deferred_acp {
             params.agent_cmd.clone_from(&new_cmd);
             params.agent_id = Some(request.agent_id.clone());
@@ -3827,6 +4430,8 @@ impl App {
     }
 
     fn reset_agent_scoped_state(&mut self) {
+        self.cancel_acp_authentication();
+        self.acp_auth_methods.clear();
         self.pending_acp_start = false;
         self.reconnect_after_transport_retired = false;
         self.pending_agent_selection = None;
@@ -3862,11 +4467,13 @@ impl App {
             tab.telemetry_model_pending = None;
             tab.last_telemetry_session_id = None;
             tab.clear_chat_history();
+            tab.cancel_pending_prompts();
             tab.invalidate_active_prompt_attachment();
             tab.usage = None;
             tab.usage_staleness = crate::usage::UsageStaleness::default();
             tab.clear_completed_turns();
             tab.session_id = None;
+            tab.reattached_session_id = None;
             // The new agent starts with nothing to resume. Everything else
             // that constitutes a conversation is cleared just above, so this
             // flag has to go with it: `resumable_session_id` gates on it, and
@@ -3896,6 +4503,7 @@ impl App {
             tab.autofix.trigger_echo_pane = None;
             tab.autofix.bar_snapshot = Default::default();
         }
+        self.invalidate_prompt_queue_sessions();
         if self.tab_sessions.contains_key(&active_tab_id) {
             self.emit_autofix_state_cleared(&active_tab_id);
         }
@@ -3984,7 +4592,8 @@ impl App {
         let current_status = if matches!(
             self.current_agent_source,
             crate::agent_source::AgentSource::Wsl { .. }
-        ) {
+        ) && !result.acp_bootstrap_available
+        {
             None
         } else {
             Some(crate::agent_check::AgentStatus {
@@ -3994,12 +4603,23 @@ impl App {
                 cli_path: result.cli_path.clone(),
                 install_hint: result.install_hint.clone(),
                 auth_hint: result.auth_hint.clone(),
-                auto_installable: result.agent_id.eq_ignore_ascii_case("copilot"),
+                auto_installable: result.agent_id.eq_ignore_ascii_case("copilot")
+                    || result.acp_bootstrap_available,
             })
         };
         let options = build_setup_options(&reason, current_status.as_ref());
         let title = reason.title().to_string();
-        let subtitle = if current_status
+        let subtitle = if result.acp_bootstrap_available {
+            t!("setup.subtitle.acp_missing", agent = &result.display_name).into_owned()
+        } else if let crate::agent_source::AgentSource::Wsl { distro } = &self.current_agent_source
+        {
+            t!(
+                "setup.subtitle.wsl_agent_missing",
+                agent = &result.display_name,
+                distro = distro
+            )
+            .into_owned()
+        } else if current_status
             .as_ref()
             .is_some_and(crate::agent_check::AgentStatus::can_auto_install)
         {
@@ -4032,6 +4652,16 @@ impl App {
         };
         let profile = crate::agent_registry::lookup_profile(&agent_id);
         let reason = SetupReason::AgentError;
+        let (auth_options, _) = self.authentication_setup_presentation(&agent_id);
+        let can_sign_in = agent_id != "copilot"
+            && auth_options
+                .iter()
+                .any(|option| matches!(option, SetupOption::SignIn { .. }));
+        let subtitle = t!(
+            "setup.subtitle.connection_failed",
+            agent = profile.display_name
+        )
+        .into_owned();
         self.mode = AppMode::Setup;
         self.state = ConnectionState::Disconnected;
         self.auth = None;
@@ -4039,7 +4669,8 @@ impl App {
             reason: reason.clone(),
             selected_index: 0,
             preflight: PreflightResult {
-                agent_id: profile.id.to_string(),
+                agent_id,
+                acp_bootstrap_available: false,
                 display_name: profile.display_name.to_string(),
                 cli_status: CheckStatus::Passed,
                 cli_path: None,
@@ -4052,15 +4683,66 @@ impl App {
                 kind: SetupFailureKind::Connection,
                 message,
             },
-            options: vec![SetupOption::RetryConnection, SetupOption::ChooseAgentSource],
+            options: if can_sign_in {
+                auth_options
+            } else {
+                vec![SetupOption::RetryConnection, SetupOption::ChooseAgentSource]
+            },
             title: reason.title(),
-            subtitle: t!(
-                "setup.subtitle.connection_failed",
-                agent = profile.display_name
-            )
-            .into_owned(),
+            subtitle: if can_sign_in {
+                format!(
+                    "{subtitle} {} {}",
+                    t!("setup.auth.sign_in"),
+                    t!("setup.auth.switch_agent")
+                )
+            } else {
+                subtitle
+            },
         });
         self.publish_agent_status();
+    }
+
+    fn has_usable_acp_authentication_methods(&self) -> bool {
+        self.acp_auth_methods
+            .iter()
+            .any(|method| !method.id().0.is_empty())
+    }
+
+    fn authentication_setup_presentation(&self, agent_id: &str) -> (Vec<SetupOption>, String) {
+        let profile = crate::agent_registry::lookup_profile_by_id(agent_id);
+        let protocol_auth = matches!(
+            profile.acp_auth_flow,
+            crate::agent_registry::AcpAuthFlow::InProtocol
+        ) || agent_id.starts_with("custom:");
+        let (option, instructions) = if agent_id == "copilot"
+            || (protocol_auth && self.has_usable_acp_authentication_methods())
+        {
+            (
+                SetupOption::SignIn {
+                    agent_id: agent_id.to_string(),
+                    display_name: profile.display_name.to_string(),
+                },
+                Some(t!("setup.auth.sign_in").into_owned()),
+            )
+        } else if protocol_auth {
+            (SetupOption::RetryConnection, None)
+        } else {
+            (
+                SetupOption::Retry,
+                Some(t!("setup.auth.external_sign_in").into_owned()),
+            )
+        };
+        let introduction = t!(
+            "setup.subtitle.authentication_required",
+            agent = profile.display_name
+        )
+        .into_owned();
+        let subtitle = match instructions {
+            Some(instructions) => format!("{introduction} {instructions}"),
+            None => introduction,
+        };
+        let subtitle = format!("{subtitle} {}", t!("setup.auth.switch_agent"));
+        (vec![option, SetupOption::ChooseAgentSource], subtitle)
     }
 
     pub fn set_event_tx(&mut self, tx: mpsc::UnboundedSender<AppEvent>) {
@@ -4072,10 +4754,209 @@ impl App {
     /// leak into the checking view, which treats a non-empty status as live
     /// device-flow progress and would otherwise render a phantom "code copied".
     fn begin_auth_checking(&mut self) {
+        self.auth_recovery_generation = self.auth_recovery_generation.wrapping_add(1);
         if let Some(ref mut auth) = self.auth {
             auth.checking = true;
             auth.status_message.clear();
         }
+    }
+
+    fn cancel_acp_authentication(&mut self) {
+        if let Some(pending) = self.pending_acp_authentication.take() {
+            pending.attempt.cancelled.cancel();
+        }
+    }
+
+    pub(crate) fn acp_authentication_pending(&self) -> bool {
+        self.pending_acp_authentication
+            .as_ref()
+            .is_some_and(|pending| {
+                pending.agent_id == self.current_agent_id
+                    && pending.source == self.current_agent_source
+                    && !pending.attempt.cancelled.is_cancelled()
+            })
+    }
+
+    pub(crate) fn acp_authentication_browser_url(&self) -> Option<&str> {
+        self.pending_acp_authentication
+            .as_ref()
+            .filter(|_| self.acp_authentication_pending())
+            .and_then(|pending| pending.browser_url.as_deref())
+    }
+
+    pub(crate) fn acp_authentication_browser_feedback(&self) -> Option<(String, bool)> {
+        let feedback = self
+            .pending_acp_authentication
+            .as_ref()
+            .filter(|_| self.acp_authentication_pending())?
+            .browser_feedback?;
+        Some(match feedback {
+            AcpAuthenticationBrowserFeedback::OpenFailed => {
+                (t!("auth.browser_open_failed").into_owned(), true)
+            }
+            AcpAuthenticationBrowserFeedback::CopyFailed => {
+                (t!("auth.browser_copy_failed").into_owned(), true)
+            }
+            AcpAuthenticationBrowserFeedback::Copied => {
+                (t!("system.selection_copied").into_owned(), false)
+            }
+        })
+    }
+
+    fn handle_acp_authentication_browser(
+        &mut self,
+        attempt_id: uuid::Uuid,
+        url: String,
+        open_browser: impl FnOnce(&str) -> io::Result<()>,
+    ) {
+        if !self.acp_authentication_pending() {
+            return;
+        }
+        let Some(pending) = self.pending_acp_authentication.as_mut() else {
+            return;
+        };
+        if pending.attempt.attempt_id != attempt_id || pending.browser_url.is_some() {
+            return;
+        }
+        if !crate::protocol::acp::authentication::valid_browser_url(&url) {
+            tracing::warn!(target: "auth", "refusing an unsafe authentication browser link");
+            return;
+        }
+        pending.browser_url = Some(url);
+        if !pending.browser_opened {
+            self.open_acp_authentication_browser(open_browser);
+        }
+    }
+
+    fn open_acp_authentication_browser(
+        &mut self,
+        open_browser: impl FnOnce(&str) -> io::Result<()>,
+    ) {
+        if !self.acp_authentication_pending() {
+            return;
+        }
+        let Some(pending) = self.pending_acp_authentication.as_mut() else {
+            return;
+        };
+        let Some(url) = pending.browser_url.as_deref() else {
+            return;
+        };
+        match open_browser(url) {
+            Ok(()) => {
+                pending.browser_opened = true;
+                pending.browser_feedback = None;
+            }
+            Err(error) => {
+                pending.browser_feedback = Some(AcpAuthenticationBrowserFeedback::OpenFailed);
+                // Opener errors may contain the URL. Only persist the error category.
+                tracing::warn!(target: "auth", error_kind = ?error.kind(), "could not open authentication browser; manual sign-in remains available");
+            }
+        }
+    }
+
+    fn copy_acp_authentication_browser_url(
+        &mut self,
+        copy_text: impl FnOnce(&str) -> io::Result<()>,
+    ) {
+        if !self.acp_authentication_pending() {
+            return;
+        }
+        let Some(pending) = self.pending_acp_authentication.as_mut() else {
+            return;
+        };
+        let Some(url) = pending.browser_url.as_deref() else {
+            return;
+        };
+        pending.browser_feedback = Some(match copy_text(url) {
+            Ok(()) => AcpAuthenticationBrowserFeedback::Copied,
+            Err(error) => {
+                tracing::warn!(target: "clipboard", error_kind = ?error.kind(), "could not copy authentication browser link");
+                AcpAuthenticationBrowserFeedback::CopyFailed
+            }
+        });
+    }
+
+    fn handle_acp_authentication_browser_key(
+        &mut self,
+        key: KeyEvent,
+        open_browser: impl FnOnce(&str) -> io::Result<()>,
+        copy_text: impl FnOnce(&str) -> io::Result<()>,
+    ) -> bool {
+        if !matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
+            || self.acp_authentication_browser_url().is_none()
+        {
+            return false;
+        }
+        match key.code {
+            KeyCode::Char('o') | KeyCode::Char('O') => {
+                self.open_acp_authentication_browser(open_browser);
+                true
+            }
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                self.copy_acp_authentication_browser_url(copy_text);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn show_acp_authentication_methods(&mut self) {
+        let profile = crate::agent_registry::lookup_profile_by_id(&self.current_agent_id);
+        let mut options: Vec<_> = self
+            .acp_auth_methods
+            .iter()
+            .filter(|method| !method.id().0.is_empty())
+            .map(|method| SetupOption::Authenticate {
+                method_id: method.id().to_string(),
+                display_name: format!("{} · {}", profile.display_name, method.name()),
+            })
+            .collect();
+        if options.is_empty() {
+            self.show_connection_failure_setup(t!("system.authentication_failed").into_owned());
+            return;
+        }
+        options.push(SetupOption::ChooseAgentSource);
+        if let Some(setup) = self.setup.as_mut() {
+            setup.options = options;
+            setup.selected_index = 0;
+            setup.phase = SetupPhase::Ready;
+            setup.title = t!("setup.title.sign_in").into_owned();
+            setup.subtitle = format!(
+                "{} {} {}",
+                t!(
+                    "setup.subtitle.authentication_required",
+                    agent = profile.display_name
+                ),
+                t!("setup.auth.select_method"),
+                t!("setup.auth.switch_agent"),
+            );
+        }
+    }
+
+    fn start_acp_authentication(&mut self, method_id: String) {
+        if !self
+            .acp_auth_methods
+            .iter()
+            .any(|method| method.id().0.as_ref() == method_id)
+        {
+            tracing::warn!(target: "auth", "refusing an unadvertised authentication method");
+            return;
+        }
+        self.cancel_acp_authentication();
+        self.pending_acp_authentication = Some(PendingAcpAuthentication {
+            attempt: crate::protocol::acp::authentication::AcpAuthenticationAttempt {
+                attempt_id: uuid::Uuid::new_v4(),
+                method_id: agent_client_protocol::schema::v1::AuthMethodId::new(method_id),
+                cancelled: tokio_util::sync::CancellationToken::new(),
+            },
+            agent_id: self.current_agent_id.clone(),
+            source: self.current_agent_source.clone(),
+            browser_opened: false,
+            browser_url: None,
+            browser_feedback: None,
+        });
+        let agent_id = self.current_agent_id.clone();
+        self.reconnect_confirmed_available_agent(&agent_id);
     }
 
     fn spawn_login(&self, agent_id: &str, login_command: &str) {
@@ -4083,36 +4964,24 @@ impl App {
             let tx = tx.clone();
             let cmd = login_command.to_string();
             let id = agent_id.to_string();
+            let source = self.current_agent_source.clone();
+            let login_source = source.clone();
+            let generation = self.auth_recovery_generation;
+            let enterprise_host = self
+                .auth
+                .as_ref()
+                .filter(|auth| auth.enterprise_mode)
+                .map(|auth| auth.enterprise_host.clone());
             tokio::task::spawn_local(async move {
                 let progress_tx = tx.clone();
                 let result = tokio::task::spawn_blocking(move || {
                     use std::io::BufRead;
 
-                    // Parse command into exe + args (e.g. "C:\path\copilot.exe login")
-                    // Handle quoted paths: "C:\path with spaces\copilot.exe" login
-                    let (exe, args) = if cmd.starts_with('"') {
-                        // Quoted path: find closing quote
-                        if let Some(end) = cmd[1..].find('"') {
-                            let exe = &cmd[1..end + 1];
-                            let rest = cmd[end + 2..].trim();
-                            (
-                                exe.to_string(),
-                                rest.split_whitespace()
-                                    .map(String::from)
-                                    .collect::<Vec<_>>(),
-                            )
-                        } else {
-                            (cmd.clone(), vec![])
-                        }
-                    } else {
-                        let parts: Vec<&str> = cmd.splitn(2, ' ').collect();
-                        (
-                            parts[0].to_string(),
-                            parts
-                                .get(1)
-                                .map(|s| s.split_whitespace().map(String::from).collect())
-                                .unwrap_or_default(),
-                        )
+                    let invocation = match crate::agent_check::build_login_invocation(
+                        "copilot", &source, enterprise_host.as_deref(),
+                    ) {
+                        Ok(invocation) => invocation,
+                        Err(error) => return (false, Some(error)),
                     };
 
                     // The device-verification URL follows the (optional)
@@ -4120,8 +4989,8 @@ impl App {
                     let verify_url = device_verify_url(&cmd);
                     let verify_url_stderr = verify_url.clone();
 
-                    let mut child = match std::process::Command::new(&exe)
-                        .args(&args)
+                    let mut child = match std::process::Command::new(&invocation.program)
+                        .args(&invocation.args)
                         .stdout(std::process::Stdio::piped())
                         .stderr(std::process::Stdio::piped())
                         .stdin(std::process::Stdio::null())
@@ -4129,8 +4998,8 @@ impl App {
                     {
                         Ok(c) => c,
                         Err(e) => {
-                            tracing::warn!("spawn_login: failed to spawn '{}': {}", exe, e);
-                            return (false, None);
+                            tracing::warn!(target: "login", %e, "could not start source-bound login");
+                            return (false, Some(e.to_string()));
                         }
                     };
 
@@ -4140,6 +5009,7 @@ impl App {
                     let stderr = child.stderr.take();
 
                     let progress_tx2 = progress_tx.clone();
+                    let stderr_source = source.clone();
                     let stderr_handle = std::thread::spawn(move || {
                         let mut found_success = false;
                         let mut error_line: Option<String> = None;
@@ -4151,7 +5021,10 @@ impl App {
                                 if line.contains("enter code") {
                                     if let Some(code) = line.split("enter code ").nth(1) {
                                         let code = code.trim_end_matches('.');
-                                        let _ = progress_tx2.send(AppEvent::LoginProgress {
+                                        let _ = progress_tx2.send(AppEvent::SourceLoginProgress {
+                                            agent_id: "copilot".into(),
+                                            source: stderr_source.clone(),
+                                            generation,
                                             device_code: code.to_string(),
                                             verify_url: verify_url_stderr.clone(),
                                         });
@@ -4182,7 +5055,10 @@ impl App {
                             if line.contains("enter code") {
                                 if let Some(code) = line.split("enter code ").nth(1) {
                                     let code = code.trim_end_matches('.');
-                                    let _ = progress_tx.send(AppEvent::LoginProgress {
+                                    let _ = progress_tx.send(AppEvent::SourceLoginProgress {
+                                        agent_id: "copilot".into(),
+                                        source: source.clone(),
+                                        generation,
                                         device_code: code.to_string(),
                                         verify_url: verify_url.clone(),
                                     });
@@ -4249,7 +5125,9 @@ impl App {
                     "login: spawn_blocking returned, sending LoginComplete success={}",
                     success
                 );
-                let send_result = tx.send(AppEvent::LoginComplete {
+                let send_result = tx.send(AppEvent::SourceLoginComplete {
+                    source: login_source,
+                    generation,
                     agent_id: id,
                     success,
                     error,
@@ -4260,16 +5138,37 @@ impl App {
     }
 
     pub(crate) fn show_copilot_auth_screen(&mut self) {
+        let invocation =
+            crate::agent_check::build_login_invocation("copilot", &self.current_agent_source, None);
+        self.show_copilot_auth_screen_with_invocation(invocation);
+    }
+
+    fn show_copilot_auth_screen_with_invocation(
+        &mut self,
+        invocation: Result<crate::agent_check::LoginInvocation, String>,
+    ) {
+        self.auth_recovery_generation = self.auth_recovery_generation.wrapping_add(1);
         let agent_id = "copilot";
         let profile = crate::agent_registry::lookup_profile_by_id(agent_id);
         let (enterprise_mode, enterprise_host) = copilot_enterprise_prefill(agent_id);
         self.current_agent_id = agent_id.to_string();
         self.mode = AppMode::Auth;
         self.setup = None;
+        let login_command = match invocation {
+            Ok(invocation) => std::iter::once(invocation.program.as_str())
+                .chain(invocation.args.iter().map(String::as_str))
+                .map(crate::coordinator::quote_windows_commandline_arg)
+                .collect::<Vec<_>>()
+                .join(" "),
+            Err(error) => {
+                self.show_connection_failure_setup(error);
+                return;
+            }
+        };
         self.auth = Some(AuthState {
             agent_id: agent_id.to_string(),
             agent_name: profile.display_name.to_string(),
-            login_command: crate::agent_check::build_login_cmd(agent_id, None),
+            login_command,
             checking: false,
             status_message: String::new(),
             enterprise_mode,
@@ -4285,12 +5184,27 @@ impl App {
         let is_busy = self.setup.as_ref().is_some_and(SetupState::is_busy);
         tracing::debug!(target: "setup_key", code = ?key.code, is_busy, selected = ?self.setup.as_ref().map(|s| s.selected_index), options_count = ?self.setup.as_ref().map(|s| s.options.len()), "handle_setup_key");
 
+        if self.handle_acp_authentication_browser_key(
+            key,
+            open_url_in_browser,
+            crate::win32::copy_text_to_clipboard,
+        ) {
+            return;
+        }
+
         match key.code {
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.cancel_acp_authentication();
                 self.should_quit = true;
             }
             KeyCode::Esc => {
-                self.should_quit = true;
+                if self.pending_acp_authentication.is_some() {
+                    self.cancel_acp_authentication();
+                    self.state = ConnectionState::Disconnected;
+                    self.show_acp_authentication_methods();
+                } else {
+                    self.should_quit = true;
+                }
             }
             _ if is_busy => {
                 return;
@@ -4357,18 +5271,22 @@ impl App {
                 if agent_id == "copilot" {
                     self.show_copilot_auth_screen();
                 } else {
-                    tracing::warn!(
-                        target: "setup_key",
-                        agent_id = %agent_id,
-                        "ignoring SignIn option for non-Copilot agent"
-                    );
+                    self.show_acp_authentication_methods();
                 }
+            }
+            SetupOption::Authenticate { method_id, .. } => {
+                self.start_acp_authentication(method_id);
             }
             SetupOption::Recheck | SetupOption::Retry | SetupOption::RetryConnection => {
                 // Re-run preflight detection and try to reconnect
                 if let Some(ref setup) = self.setup {
                     let agent_id = setup.preflight.agent_id.clone();
                     if !agent_id.is_empty() {
+                        if agent_id.starts_with("custom:") {
+                            self.reconnect_confirmed_available_agent(&agent_id);
+                            self.pending_startup_retry = Some(self.agent_binding_generation);
+                            return;
+                        }
                         if matches!(
                             self.current_agent_source,
                             crate::agent_source::AgentSource::Wsl { .. }
@@ -4384,6 +5302,7 @@ impl App {
                             if self.deferred_acp.is_some() {
                                 self.pending_acp_start = true;
                             }
+                            self.pending_startup_retry = Some(self.agent_binding_generation);
                             return;
                         }
                         let status = crate::agent_check::recheck_agent(&agent_id);
@@ -4392,6 +5311,7 @@ impl App {
                             // Stay in Setup mode with "Connecting..." to avoid a flash
                             // of red error text in Chat if ACP fails immediately.
                             self.reconnect_confirmed_available_agent(&agent_id);
+                            self.pending_startup_retry = Some(self.agent_binding_generation);
                             // Don't clear setup yet — AgentConnected will transition to Chat,
                             // AgentError will update the Setup screen.
                         } else if let Some(setup) = self.setup.as_mut() {
@@ -4405,6 +5325,21 @@ impl App {
     }
 
     pub(crate) fn start_agent_install(&mut self, agent_id: String) {
+        if self.host_agent_allowlist_present
+            && !self
+                .allowed_agent_ids
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(&agent_id))
+        {
+            tracing::warn!(target: "agent_install", agent = %agent_id, "policy blocked agent installation");
+            if let Some(setup) = self.setup.as_mut() {
+                setup.phase = SetupPhase::Failed {
+                    kind: SetupFailureKind::Install,
+                    message: t!("setup.title.not_available").into_owned(),
+                };
+            }
+            return;
+        }
         if self.setup.as_ref().is_some_and(SetupState::is_busy) {
             return;
         }
@@ -4421,10 +5356,12 @@ impl App {
             binding_generation: self.agent_binding_generation,
             agent_source: self.current_agent_source.clone(),
         });
+        let source = self.current_agent_source.clone();
         if let Some(ref tx) = self.event_tx {
             let tx = tx.clone();
             tokio::task::spawn_local(async move {
-                let result = crate::agent_check::install(&agent_id, |_line| {}).await;
+                let result =
+                    crate::agent_check::install_in_source(&agent_id, &source, |_line| {}).await;
                 tracing::info!(agent = %agent_id, ?result, "agent install completed");
                 let _ = tx.send(AppEvent::AgentInstallComplete {
                     request_id,
@@ -4443,8 +5380,13 @@ impl App {
         }
     }
 
-    pub(crate) fn try_start_fre_auto_install(&mut self) -> bool {
-        if !self.auto_install_selected_agent || self.pending_agent_install.is_some() {
+    pub(crate) fn try_start_automatic_agent_install(&mut self) -> bool {
+        let bootstrap_acp = self
+            .current_agent_id
+            .eq_ignore_ascii_case(crate::agent_registry::ANTIGRAVITY_AGENT_ID);
+        if (!self.auto_install_selected_agent && !bootstrap_acp)
+            || self.pending_agent_install.is_some()
+        {
             return false;
         }
         let install_agent = self.setup.as_ref().and_then(|setup| {
@@ -4453,7 +5395,12 @@ impl App {
             }
             setup.options.iter().find_map(|option| match option {
                 SetupOption::Install { agent_id, .. }
-                    if agent_id.eq_ignore_ascii_case("copilot") =>
+                    if (self.auto_install_selected_agent
+                        && agent_id.eq_ignore_ascii_case("copilot"))
+                        || (bootstrap_acp
+                            && agent_id.eq_ignore_ascii_case(
+                                crate::agent_registry::ANTIGRAVITY_AGENT_ID,
+                            )) =>
                 {
                     Some(agent_id.clone())
                 }
@@ -4470,8 +5417,22 @@ impl App {
 
     /// Key used for lookup into `tab_sessions`. Falls back to
     /// `DEFAULT_TAB_ID` until `tab_changed` from Windows Terminal arrives.
-    fn active_tab_key(&self) -> &str {
+    pub(crate) fn active_tab_key(&self) -> &str {
         self.tab_id.as_deref().unwrap_or(DEFAULT_TAB_ID)
+    }
+
+    /// Records the cell where the input caret was painted this frame (`None`
+    /// when the input is not the live caret target).
+    pub(crate) fn set_input_caret_cell(&self, cell: Option<(u16, u16)>) {
+        let packed = cell.map_or(NO_CARET_CELL, |(column, row)| {
+            (u32::from(column) << 16) | u32::from(row)
+        });
+        self.input_caret_cell.store(packed, Ordering::Relaxed);
+    }
+
+    pub(crate) fn take_input_caret_cell(&self) -> Option<(u16, u16)> {
+        let packed = self.input_caret_cell.swap(NO_CARET_CELL, Ordering::Relaxed);
+        (packed != NO_CARET_CELL).then(|| ((packed >> 16) as u16, (packed & 0xFFFF) as u16))
     }
 
     /// Read-only view of the currently focused tab's per-tab state. Always
@@ -4612,7 +5573,7 @@ impl App {
                     self.apply_resize_if_needed(terminal, &event)?;
                     let should_redraw = self.event_requires_redraw(&event);
                     let handle_started = std::time::Instant::now();
-                    self.handle_event(event);
+                    self.handle_event_and_capture(event).await;
                     self.log_permission_snapshot();
                     ui_trace::log_slow("ui_event_handle", handle_started.elapsed(), || {
                         format!("event={} {}", event_name, self.trace_state())
@@ -4633,7 +5594,7 @@ impl App {
                     let mut processed = 0usize;
 
                     let mut should_redraw_now = self.event_requires_redraw(&event);
-                    self.handle_event(event);
+                    self.handle_event_and_capture(event).await;
                     processed += 1;
 
                     while processed < MAX_EVENTS_PER_FRAME {
@@ -4643,7 +5604,7 @@ impl App {
                                 if self.event_requires_redraw(&event) {
                                     should_redraw_now = true;
                                 }
-                                self.handle_event(event);
+                                self.handle_event_and_capture(event).await;
                                 processed += 1;
                             }
                             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
@@ -4708,6 +5669,175 @@ impl App {
         Ok(())
     }
 
+    fn clear_text_selection(&mut self) {
+        self.pin_text_selection_reading_position();
+        self.text_selection.clear();
+    }
+
+    fn pin_text_selection_reading_position(&mut self) {
+        if self
+            .transcript_frame
+            .as_ref()
+            .is_some_and(|painted| painted.matches(self))
+        {
+            if let Some(selection) = &self.text_selection.transcript {
+                {
+                    if let Some((source, row_offset)) =
+                        selection.document.reading_source(selection.top)
+                    {
+                        let tab = self.current_tab();
+                        let mapped = if source.active {
+                            if let Some(turn) = tab.held_completed_turn() {
+                                Some((turn, source.promoted_message))
+                            } else if source.turn == tab.completed_turns.len() {
+                                Some((source.turn, source.message))
+                            } else {
+                                None
+                            }
+                        } else if source.turn < tab.completed_turns.len() {
+                            Some((source.turn, source.message))
+                        } else {
+                            None
+                        };
+                        if let Some((turn_index, message_index)) = mapped {
+                            let position = tab_state::ChatReadingPosition {
+                                turn_index,
+                                message_index,
+                                row_offset,
+                                scroll_offset: selection
+                                    .document
+                                    .height()
+                                    .saturating_sub(
+                                        usize::from(selection.area.height) + selection.top,
+                                    )
+                                    .max(1),
+                                thought_source: None,
+                            };
+                            self.current_tab_mut()
+                                .pin_transcript_reading_position(position);
+                        } else {
+                            tracing::debug!(target: "text_selection",
+                                "retaining the live reading position after the selected source was removed");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn begin_agent_markdown_frame(&mut self) {
+        self.sync_agent_markdown_selection();
+        for tab in self.tab_sessions.values_mut() {
+            tab.begin_agent_markdown_frame(self.render_agent_markdown, true);
+        }
+    }
+
+    pub(crate) fn sync_agent_markdown_selection(&mut self) {
+        let current = self.active_tab_key().to_owned();
+        let selection_width = self
+            .text_selection
+            .transcript
+            .as_ref()
+            .map_or(0, |selection| usize::from(selection.area.width));
+        let mut projection_failed = false;
+        let selecting = self.mode == AppMode::Chat
+            && self
+                .tab_sessions
+                .get(&current)
+                .is_some_and(|tab| tab.current_view == View::Chat)
+            && self.text_selection.has_selection_or_gesture();
+        let raw_messages = self
+            .text_selection
+            .transcript
+            .as_ref()
+            .map(|selection| selection.raw_messages().collect::<HashSet<_>>())
+            .unwrap_or_default();
+        let markdown_messages = self
+            .text_selection
+            .transcript
+            .as_ref()
+            .map(|selection| {
+                selection
+                    .markdown_messages()
+                    .map(|(revision, block)| (revision.id, (revision.version, block)))
+                    .collect::<HashMap<_, _>>()
+            })
+            .unwrap_or_default();
+        for (key, tab) in &mut self.tab_sessions {
+            if self.text_selection.transcript.is_none() {
+                tab.active_selection_blocks.get_mut().clear();
+            }
+            let held = if key == &current {
+                raw_messages.clone()
+            } else {
+                HashSet::new()
+            };
+            let mut markdown = if key == &current {
+                markdown_messages.clone()
+            } else {
+                HashMap::new()
+            };
+            if let Err(reason) = tab.refresh_selected_markdown(&mut markdown, selection_width) {
+                tracing::warn!(target: "text_selection", ?reason,
+                    "could not project changed selected Markdown; cancelling selection");
+                markdown.clear();
+                projection_failed = true;
+            }
+            let changed: HashSet<_> = tab
+                .selected_raw_messages
+                .symmetric_difference(&held)
+                .copied()
+                .chain(
+                    tab.selected_markdown_messages
+                        .keys()
+                        .chain(markdown.keys())
+                        .filter(|id| {
+                            tab.selected_markdown_messages
+                                .get(id)
+                                .map(|(version, _)| version)
+                                != markdown.get(id).map(|(version, _)| version)
+                        })
+                        .copied(),
+                )
+                .collect();
+            if !changed.is_empty() {
+                for (index, turn) in tab.completed_turns.iter().enumerate() {
+                    for (message, value) in turn.details.iter().enumerate() {
+                        if !matches!(value, ChatMessage::Agent(_)) {
+                            continue;
+                        }
+                        if turn.details.revision(message).is_some_and(|revision| {
+                            changed.contains(&revision.id)
+                                && (tab.agent_markdown.borrow().has_published(Some(index))
+                                    || tab.selected_markdown_messages.contains_key(&revision.id)
+                                    || markdown.contains_key(&revision.id))
+                        }) {
+                            tab.invalidate_completed_turn_height(index);
+                        }
+                    }
+                }
+            }
+            tab.selected_raw_messages = held;
+            tab.selected_markdown_messages = markdown;
+            tab.sync_markdown_selection(self.render_agent_markdown, selecting && key == &current);
+        }
+        if projection_failed {
+            self.clear_text_selection();
+            self.invalidate_context_menu();
+            for tab in self.tab_sessions.values_mut() {
+                tab.selected_raw_messages.clear();
+                tab.selected_markdown_messages.clear();
+                tab.sync_markdown_selection(self.render_agent_markdown, false);
+            }
+        }
+    }
+
+    pub(crate) fn end_agent_markdown_frame(&mut self) {
+        for tab in self.tab_sessions.values_mut() {
+            tab.end_agent_markdown_frame();
+        }
+    }
+
     fn draw_frame(&mut self, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
         let total_started = std::time::Instant::now();
 
@@ -4725,9 +5855,8 @@ impl App {
         ui_trace::log_slow("ui_render", render_started.elapsed(), || self.trace_state());
 
         // The text caret is painted as an inverse buffer cell by `ui::input`
-        // in every state, so the OS cursor is always hidden. With no
-        // `show_cursor`/`set_cursor_position` interleaved after the content
-        // flush, there's no partial-frame tearing to hide — hence no need for
+        // in every state, so the OS cursor stays hidden even when repositioned.
+        // There's no visible cursor tearing to hide — hence no need for
         // a synchronized-update (CSI ? 2026) wrapper around the frame (which
         // was also the prime suspect for frames being held until the next
         // redraw on an unfocused pane).
@@ -4744,6 +5873,12 @@ impl App {
         self.painted_completed_turn_action_links
             .clone_from(&self.completed_turn_action_links);
 
+        // Keep the OS cursor hidden but parked on the painted caret: IME
+        // preedit text (Korean/Japanese/Chinese) is drawn at the real cursor.
+        if let Some((column, row)) = self.take_input_caret_cell() {
+            terminal.set_cursor_position((column, row))?;
+        }
+
         let backend_flush_started = std::time::Instant::now();
         terminal.backend_mut().flush()?;
         ui_trace::log_slow(
@@ -4753,6 +5888,7 @@ impl App {
         );
 
         self.log_selection_visible_if_needed();
+        self.log_error_fix_offered_if_visible();
 
         ui_trace::log_slow("draw_frame_total", total_started.elapsed(), || {
             self.trace_state()
@@ -4791,17 +5927,24 @@ impl App {
 
     fn event_name(event: &AppEvent) -> &'static str {
         match event {
+            AppEvent::AutofixSnapshotReady { .. } => "autofix_snapshot_ready",
+            AppEvent::RecommendationExecutionSettled { .. } => "recommendation_execution_settled",
             AppEvent::Key(_) => "key",
             AppEvent::Mouse(_) => "mouse",
             AppEvent::Tick => "tick",
             AppEvent::Resize(_, _) => "resize",
             AppEvent::FocusChanged(_) => "focus_changed",
             AppEvent::ConnectionStage(_) => "connection_stage",
+            AppEvent::AcpAuthenticationMethods { .. } => "acp_authentication_methods",
+            AppEvent::AcpAuthenticationBrowser { .. } => "acp_authentication_browser",
+            AppEvent::SourceLoginProgress { .. } => "source_login_progress",
+            AppEvent::SourceLoginComplete { .. } => "source_login_complete",
             AppEvent::CloudModelsAvailable(_) => "cloud_models_available",
             AppEvent::AgentConnected { .. } => "agent_connected",
             AppEvent::AgentReconnectReady(_) => "agent_reconnect_ready",
             AppEvent::AgentClientFailed => "agent_client_failed",
             AppEvent::SessionAttached { .. } => "session_attached",
+            AppEvent::SessionTelemetryBound { .. } => "session_telemetry_bound",
             AppEvent::UsageReported { .. } => "usage_reported",
             AppEvent::UsageCleared { .. } => "usage_cleared",
             AppEvent::ModelConfigUpdated { .. } => "model_config_updated",
@@ -4816,8 +5959,8 @@ impl App {
             AppEvent::TabError { .. } => "tab_error",
             AppEvent::PromptError { .. } => "prompt_error",
             AppEvent::TabSystemMessage { .. } => "tab_system_message",
-            AppEvent::AgentPasteTextReady { .. } => "agent_paste_text_ready",
-            AppEvent::AgentPasteTextFailed { .. } => "agent_paste_text_failed",
+            AppEvent::AgentPasteReady { .. } => "agent_paste_ready",
+            AppEvent::AgentPasteFailed { .. } => "agent_paste_failed",
             AppEvent::PromptTemplateLoaded { .. } => "prompt_template_loaded",
             AppEvent::PromptTargetResolved { .. } => "prompt_target_resolved",
             AppEvent::AgentError { .. } => "agent_error",
@@ -4845,6 +5988,8 @@ impl App {
             AppEvent::SystemMessage(_) => "system_message",
             AppEvent::DebugPipeMessage(_) => "debug_pipe_message",
             AppEvent::WtEvent { .. } => "wt_event",
+            AppEvent::AgentPaneOriginLookupCompleted { .. } => "agent_pane_origin_lookup_completed",
+            AppEvent::AgentPaneOriginRecorded { .. } => "agent_pane_origin_recorded",
             AppEvent::AgentInstallComplete { .. } => "agent_install_complete",
             AppEvent::LoginProgress { .. } => "login_progress",
             AppEvent::LoginComplete { .. } => "login_complete",
@@ -4861,6 +6006,7 @@ impl App {
             AppEvent::AliveSessionRemoved(_) => "alive_session_removed",
             AppEvent::AliveJoinUpgrade(_) => "alive_join_upgrade",
             AppEvent::SessionsChanged => "sessions_changed",
+            AppEvent::SessionsFallbackTick => "sessions_fallback_tick",
             AppEvent::AgentsSnapshotLoaded { .. } => "agents_snapshot_loaded",
             AppEvent::AgentsSnapshotFailed { .. } => "agents_snapshot_failed",
             AppEvent::RegisterBornBoundSession { .. } => "register_born_bound_session",
@@ -4904,12 +6050,11 @@ impl App {
     fn show_signin_setup_screen(&mut self, agent_id: String) {
         tracing::info!("show_signin_setup_screen: agent_id={}", agent_id);
         let profile = crate::agent_registry::lookup_profile(&agent_id);
-        let reason = SetupReason::AgentError;
         let is_wsl_source = matches!(
             self.current_agent_source,
             crate::agent_source::AgentSource::Wsl { .. }
         );
-        let agent_status = if is_wsl_source {
+        let agent_status = if is_wsl_source || agent_id.starts_with("custom:") {
             crate::agent_check::AgentStatus {
                 id: profile.id.to_string(),
                 display_name: profile.display_name.to_string(),
@@ -4922,29 +6067,44 @@ impl App {
         } else {
             crate::agent_check::check_agent(profile.id)
         };
-        let options = if is_wsl_source {
-            build_setup_options(&reason, None)
-        } else {
-            build_setup_options(&reason, Some(&agent_status))
-        };
+        self.show_signin_setup_screen_with_status(&agent_id, agent_status);
+    }
+
+    fn show_signin_setup_screen_with_status(
+        &mut self,
+        agent_id: &str,
+        agent_status: crate::agent_check::AgentStatus,
+    ) {
         self.mode = AppMode::Setup;
         self.state = ConnectionState::Disconnected;
         self.auth = None;
+        self.current_tab_mut()
+            .retain_current_messages(|message| !matches!(message, ChatMessage::Error(_)));
+        if !agent_status.cli_found {
+            self.show_preflight_setup(PreflightResult {
+                agent_id: agent_id.to_string(),
+                acp_bootstrap_available: agent_status.acp_bootstrap_available(),
+                display_name: agent_status.display_name,
+                cli_status: CheckStatus::Failed(t!("agent.status.not_found").into_owned()),
+                cli_path: agent_status.cli_path,
+                auth_status: CheckStatus::Skipped,
+                install_hint: agent_status.install_hint,
+                install_url: String::new(),
+                auth_hint: agent_status.auth_hint,
+            });
+            return;
+        }
+        let profile = crate::agent_registry::lookup_profile_by_id(agent_id);
+        let (options, subtitle) = self.authentication_setup_presentation(agent_id);
         self.setup = Some(SetupState {
-            reason,
+            reason: SetupReason::AgentError,
             selected_index: 0,
             preflight: PreflightResult {
-                agent_id: profile.id.to_string(),
+                agent_id: agent_id.to_string(),
+                acp_bootstrap_available: false,
                 display_name: profile.display_name.to_string(),
-                // Reflect the CLI's real presence (we just computed
-                // `agent_status`) instead of hard-coding "found" — on the
-                // dead-man fallback the CLI may genuinely be the problem.
-                cli_status: if agent_status.cli_found {
-                    CheckStatus::Passed
-                } else {
-                    CheckStatus::Failed(t!("agent.status.not_found").into_owned())
-                },
-                cli_path: agent_status.cli_path.clone(),
+                cli_status: CheckStatus::Passed,
+                cli_path: agent_status.cli_path,
                 auth_status: CheckStatus::Failed(t!("system.authentication_failed").into_owned()),
                 install_hint: profile.install_hint.to_string(),
                 install_url: String::new(),
@@ -4953,17 +6113,12 @@ impl App {
             phase: SetupPhase::Ready,
             options,
             title: t!("setup.title.sign_in").into_owned(),
-            subtitle: if profile.id == "copilot" {
-                t!("setup.subtitle.copilot_auth", agent = profile.display_name).into_owned()
-            } else {
-                t!("setup.subtitle.agent_auth", agent = profile.display_name).into_owned()
-            },
+            subtitle,
         });
-        let tab = self.current_tab_mut();
-        tab.retain_current_messages(|m| !matches!(m, ChatMessage::Error(_)));
     }
 
-    fn handle_agent_paste_text(&mut self, params: &serde_json::Value) {
+    // Keep the existing agent_paste_text wire event compatible with packaged Terminal.
+    fn handle_agent_paste_request(&mut self, params: &serde_json::Value) {
         let Some(target_tab) = self.agent_paste_target_tab(params) else {
             return;
         };
@@ -5005,19 +6160,19 @@ impl App {
         tokio::task::spawn_local(async move {
             let tab_for_result = target_tab.clone();
             let result =
-                tokio::task::spawn_blocking(crate::win32::read_paste_string_from_clipboard).await;
+                tokio::task::spawn_blocking(crate::win32::read_agent_paste_from_clipboard).await;
             let event = match result {
-                Ok(Ok(text)) => AppEvent::AgentPasteTextReady {
+                Ok(Ok(content)) => AppEvent::AgentPasteReady {
                     tab_id: tab_for_result,
                     generation,
-                    text,
+                    content,
                 },
-                Ok(Err(e)) => AppEvent::AgentPasteTextFailed {
+                Ok(Err(e)) => AppEvent::AgentPasteFailed {
                     tab_id: tab_for_result,
                     generation,
                     error: e.to_string(),
                 },
-                Err(e) => AppEvent::AgentPasteTextFailed {
+                Err(e) => AppEvent::AgentPasteFailed {
                     tab_id: tab_for_result,
                     generation,
                     error: e.to_string(),
@@ -5073,7 +6228,8 @@ impl App {
             .unwrap_or(false)
     }
 
-    fn insert_agent_paste_text(&mut self, target_tab: &str, generation: u64, text: &str) {
+    fn insert_agent_paste(&mut self, target_tab: &str, generation: u64, content: ClipboardPaste) {
+        let image_supported = self.agent_supports_image;
         if self.mode != AppMode::Chat {
             if let Some(tab) = self.tab_sessions.get_mut(target_tab) {
                 if tab.paste_generation == generation {
@@ -5089,7 +6245,6 @@ impl App {
             return;
         }
 
-        let text = normalize_agent_paste_text(text);
         let Some(tab) = self.tab_sessions.get_mut(target_tab) else {
             return;
         };
@@ -5103,16 +6258,7 @@ impl App {
             );
             return;
         }
-        {
-            tab.paste_pending = false;
-        }
-        if text.is_empty() {
-            tracing::debug!(target: "agent_paste", tab_id = target_tab, "ignoring empty paste");
-            return;
-        }
-
-        let byte_len = text.len();
-        let line_count = text.split('\n').count();
+        tab.paste_pending = false;
         let tab = self.tab_mut(target_tab);
         if !tab.pane_open || tab.current_view != View::Chat || !tab.input_has_nav_focus() {
             tracing::debug!(
@@ -5121,21 +6267,41 @@ impl App {
                 pane_open = tab.pane_open,
                 view = ?tab.current_view,
                 input_live = tab.input_has_nav_focus(),
-                byte_len,
-                line_count,
                 "dropping paste because chat input is not live"
             );
             return;
         }
 
-        tab.insert_input_str(&text);
-        tracing::info!(
-            target: "agent_paste",
-            tab_id = target_tab,
-            byte_len,
-            line_count,
-            "inserted pasted text into agent input"
-        );
+        match content {
+            ClipboardPaste::Image(image) => {
+                if image_supported {
+                    tab.insert_image_attachment(image);
+                    tracing::info!(target: "agent_paste", tab_id = target_tab, "attached clipboard image to agent input");
+                } else {
+                    tab.messages.push(ChatMessage::warning(
+                        t!("system.image_not_supported").into_owned(),
+                    ));
+                    tab.scroll_to_bottom();
+                }
+            }
+            ClipboardPaste::Text(text) => {
+                let text = normalize_agent_paste_text(&text);
+                if text.is_empty() {
+                    tracing::debug!(target: "agent_paste", tab_id = target_tab, "ignoring empty paste");
+                    return;
+                }
+                let byte_len = text.len();
+                let line_count = text.split('\n').count();
+                tab.insert_input_str(&text);
+                tracing::info!(
+                    target: "agent_paste",
+                    tab_id = target_tab,
+                    byte_len,
+                    line_count,
+                    "inserted pasted text into agent input"
+                );
+            }
+        }
     }
 }
 
@@ -5200,6 +6366,7 @@ pub(crate) struct CompletedTurnClickRecord {
     pub(crate) column: u16,
     pub(crate) row: u16,
     pub(crate) turn_index: usize,
+    pub(crate) revision: Option<crate::transcript_entities::Revision>,
     pub(crate) previous_selected_index: Option<usize>,
     pub(crate) previous_selection_pending: bool,
     pub(crate) previous_expanded: bool,
@@ -5207,17 +6374,28 @@ pub(crate) struct CompletedTurnClickRecord {
 
 #[path = "app_events.rs"]
 mod app_events;
+mod context_menu;
 
 impl App {
     fn event_requires_redraw(&self, event: &AppEvent) -> bool {
         match event {
-            AppEvent::Tick => self.has_activity_indicator() || self.show_notification_banner,
+            AppEvent::Tick => {
+                self.has_activity_indicator()
+                    || self.show_notification_banner
+                    || self
+                        .tab_sessions
+                        .values()
+                        .any(|tab| tab.agent_markdown.borrow().has_pending())
+            }
             // The reveal animation only needs a frame while there is still
             // unrevealed pending text on the *visible* tab. When the reveal
             // has caught up (or nothing is streaming) this is a cheap no-op
             // tick that doesn't redraw — so idle/no-backlog costs nothing.
-            AppEvent::RevealTick => self.has_reveal_backlog(),
+            AppEvent::RevealTick => {
+                self.has_reveal_backlog() || self.text_selection.transcript_needs_redraw()
+            }
             AppEvent::AgentThoughtChunk { .. } | AppEvent::AgentMessageChunk { .. } => true,
+            AppEvent::AgentPaneOriginLookupCompleted { found } => *found,
             AppEvent::DebugPipeMessage(_) => self.show_debug_panel,
             _ => true,
         }
@@ -5393,24 +6571,23 @@ impl App {
             .unwrap_or_default()
     }
 
-    fn agent_slash_command_candidates(&self) -> Vec<&AcpSessionCommand> {
+    fn agent_slash_command_candidates(&self) -> impl Iterator<Item = &AcpSessionCommand> {
         let input = self.current_tab().input.trim_start();
-        if !commands::is_command_prefix(input) {
-            return Vec::new();
-        }
-        let query = input
-            .strip_prefix('/')
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let (prefix, contains): (Vec<_>, Vec<_>) = self
-            .current_session_commands()
-            .iter()
-            .filter(|command| {
-                commands::lookup(&command.name).is_none()
-                    && command.name.to_ascii_lowercase().contains(&query)
-            })
-            .partition(|command| command.name.to_ascii_lowercase().starts_with(&query));
-        prefix.into_iter().chain(contains).collect()
+        let (session_commands, query) = if commands::is_command_prefix(input) {
+            (
+                self.current_session_commands(),
+                input
+                    .strip_prefix('/')
+                    .unwrap_or_default()
+                    .to_ascii_lowercase(),
+            )
+        } else {
+            (&[][..], String::new())
+        };
+        session_commands.iter().filter(move |command| {
+            commands::lookup(&command.name).is_none()
+                && command.name.to_ascii_lowercase().contains(&query)
+        })
     }
 
     fn slash_command_candidates(&self) -> Vec<crate::ui::CommandCandidate<'_>> {
@@ -5421,7 +6598,7 @@ impl App {
             .strip_prefix('/')
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let candidates = self
+        let (prefix, contains): (Vec<_>, Vec<_>) = self
             .current_tab()
             .command_popup_candidates
             .iter()
@@ -5429,12 +6606,8 @@ impl App {
             .map(crate::ui::CommandCandidate::Client)
             .chain(
                 self.agent_slash_command_candidates()
-                    .into_iter()
                     .map(crate::ui::CommandCandidate::Agent),
             )
-            .collect::<Vec<_>>();
-        let (prefix, contains): (Vec<_>, Vec<_>) = candidates
-            .into_iter()
             .partition(|candidate| candidate.name().to_ascii_lowercase().starts_with(&query));
         prefix.into_iter().chain(contains).collect()
     }
@@ -5514,7 +6687,7 @@ impl App {
     pub(super) fn command_popup_visible(&self) -> bool {
         self.current_tab().command_popup_visible()
             || self.available_agent_command_candidates().next().is_some()
-            || !self.agent_slash_command_candidates().is_empty()
+            || self.agent_slash_command_candidates().next().is_some()
     }
 
     fn available_agent_command_candidates(&self) -> impl Iterator<Item = &AvailableAgent> {
@@ -5728,6 +6901,9 @@ impl App {
                     return true;
                 }
                 if matches!(candidate, crate::ui::CommandCandidate::Agent(_)) {
+                    if !self.ensure_prompt_connection() {
+                        return true;
+                    }
                     let tab = self.current_tab_mut();
                     tab.replace_input(format!("/{name}"));
                     return false;
@@ -5738,7 +6914,9 @@ impl App {
                         spec,
                         rest: String::new(),
                     };
-                    self.current_tab_mut().discard_input();
+                    if parsed.kind != CommandKind::Fix {
+                        self.current_tab_mut().discard_input();
+                    }
                     self.handle_slash_command(parsed);
                     return true;
                 }
@@ -5754,7 +6932,10 @@ impl App {
         }
         match commands::classify(&self.current_tab().input) {
             ParseOutcome::Command(cmd) => {
-                self.current_tab_mut().discard_input();
+                // /fix consumes the draft only after queue capacity has been checked.
+                if cmd.kind != CommandKind::Fix {
+                    self.current_tab_mut().discard_input();
+                }
                 self.handle_slash_command(cmd);
                 true
             }
@@ -5792,13 +6973,13 @@ impl App {
         }
     }
 
-    /// Dispatch a parsed slash-command. The Enter handler is responsible
-    /// for clearing the input and cursor before calling this.
+    /// Dispatch a parsed slash-command. Prompt-producing commands consume the
+    /// draft only after admission; local commands are cleared by the Enter handler.
     fn handle_slash_command(&mut self, cmd: ParsedCommand) {
         let in_flight = self.current_tab().turn.is_in_flight();
         let cancelling = self.current_tab().turn.is_cancelling();
         let prompt_blocked = !self.current_tab().turn.accepts_new_prompt();
-        crate::telemetry::log_slash_command_invoked(cmd.spec.name);
+        crate::telemetry::log_agent_slash_command_used(cmd.spec.name);
         tracing::info!(
             target: "slash_cmd",
             name = cmd.spec.name,
@@ -5837,10 +7018,12 @@ impl App {
         tab.scroll_to_bottom();
     }
 
-    /// `/stop` — cancel the in-flight turn, or note that there is nothing to
+    /// `/stop` — cancel the in-flight turn and pause waiting user requests, or note that there is nothing to
     /// stop. `in_flight` is the active tab's turn state, captured by the
     /// dispatcher before any mutation.
     fn cmd_stop(&mut self, in_flight: bool, cancelling: bool) {
+        let had_pending = !self.current_tab().prompt_queue.entries.is_empty();
+        self.current_tab_mut().pause_pending_prompts();
         if in_flight || cancelling {
             let tab_id = self
                 .tab_id
@@ -5853,7 +7036,7 @@ impl App {
                     .push(ChatMessage::success(t!("system.cancelled").into_owned()));
                 tab.scroll_to_bottom();
             }
-        } else {
+        } else if !had_pending {
             let tab = self.current_tab_mut();
             tab.messages.push(ChatMessage::info(
                 t!("system.no_prompt_in_flight").into_owned(),
@@ -5865,6 +7048,9 @@ impl App {
     /// `/new` — start a fresh session on the active tab. Refuses while a turn
     /// is in flight (the user should `/stop` first).
     fn cmd_new(&mut self, prompt_blocked: bool) {
+        if self.queue_blocks_session_change() {
+            return;
+        }
         if prompt_blocked {
             let tab = self.current_tab_mut();
             tab.messages.push(ChatMessage::warning(
@@ -5910,6 +7096,7 @@ impl App {
         tab.config_pending_id = None;
         tab.native_yolo_config_pending = false;
         let old_sid = tab.session_id.take();
+        tab.reattached_session_id = None;
         tab.has_meaningful_conversation = false;
         tab.meaningful_conversation_before_load = None;
         tab.loading_session = false;
@@ -5937,75 +7124,9 @@ impl App {
     /// armed — that UI is tied to a specific failing pane, and a command typed
     /// into the agent pane surfaces its result there directly.
     ///
-    /// Refuses while a turn is in flight; the user should `/stop` first.
-    fn cmd_fix(&mut self, in_flight: bool, hint: String) {
-        if in_flight {
-            let tab = self.current_tab_mut();
-            tab.messages.push(ChatMessage::warning(
-                t!("system.busy_use_stop").into_owned(),
-            ));
-            tab.scroll_to_bottom();
-            return;
-        }
-
-        let target_tab_id = self
-            .tab_id
-            .clone()
-            .unwrap_or_else(|| DEFAULT_TAB_ID.to_string());
-        if self.prompt_reconfiguration_pending_for_tab(&target_tab_id) {
-            let tab = self.tab_mut(&target_tab_id);
-            tab.messages
-                .push(ChatMessage::warning(t!("system.agent_busy").into_owned()));
-            tab.scroll_to_bottom();
-            return;
-        }
-
-        // Bump generation so any stale in-flight autofix response is dropped,
-        // and clear a leftover suggestion — mirrors `maybe_trigger_autofix`.
-        let generation = {
-            let tab = self.tab_mut(&target_tab_id);
-            tab.autofix.generation = tab.autofix.generation.wrapping_add(1);
-            tab.autofix.suggested_pane_id = None;
-            tab.autofix.generation
-        };
-
-        let source_pane_id = self.source_session_id.clone();
-        let pane_context = PaneContext {
-            pane_id: self.pane_id.clone(),
-            tab_id: Some(target_tab_id.clone()),
-            window_id: self.window_id.clone(),
-            cwd: None,
-            source_pane_id: source_pane_id.clone(),
-        };
-
-        let hint = hint.trim().to_string();
-        let prompt = PromptSubmission::new_autofix(hint.clone(), Some(pane_context))
-            .with_byok(self.current_model_is_byok())
-            .with_agent_id(self.current_agent_id.clone());
-        let submitted = SubmittedPrompt {
-            id: prompt.id,
-            text: prompt.text.clone(),
-            submitted_at_unix_s: prompt.submitted_at_unix_s,
-            context: TurnContext {
-                // Normally captured when the helper starts. If unavailable,
-                // the ACP client resolves the active source and late-binds it.
-                target_pane_id: source_pane_id,
-            },
-            autofix: Some(AutofixContext { generation }),
-        };
-        tracing::info!(
-            target: "slash_cmd",
-            tab_id = %target_tab_id,
-            generation,
-            has_hint = !hint.is_empty(),
-            "dispatching /fix",
-        );
-        self.turn_submit_prompt_for_tab_with_cancellation(
-            &target_tab_id,
-            submitted,
-            prompt.cancellation_token(),
-        );
-        let _ = self.prompt_tx.send(prompt);
+    /// Queues behind active work without installing or replacing a turn.
+    fn cmd_fix(&mut self, _in_flight: bool, hint: String) {
+        self.enqueue_input(Some(hint.trim().to_owned()));
     }
 
     /// Late-bind a manual `/fix`'s target pane. The working pane is resolved
@@ -6243,6 +7364,14 @@ impl App {
     /// CLI pool. Viable panes, ConPTYs, and helpers stay alive and reconnect
     /// over the stable master pipe with clean ACP sessions.
     fn cmd_restart(&mut self) {
+        let recovering = matches!(
+            self.state,
+            ConnectionState::Failed(_) | ConnectionState::Disconnected
+        );
+        if !recovering && self.queue_blocks_session_change() {
+            return;
+        }
+        self.invalidate_prompt_queue_sessions();
         self.initial_startup_presentation_eligible = false;
         self.initial_transport_superseded = true;
         self.state = ConnectionState::Connecting(t!("connection.restarting").into_owned());
@@ -6259,6 +7388,7 @@ impl App {
             tab.usage_staleness = crate::usage::UsageStaleness::default();
             tab.clear_completed_turns();
             tab.session_id = None;
+            tab.reattached_session_id = None;
             tab.has_meaningful_conversation = false;
             tab.meaningful_conversation_before_load = None;
             tab.loading_session = false;
@@ -6455,10 +7585,11 @@ impl App {
             );
             return;
         }
-        if let Some(tab) = self.tab_sessions.get(closed_tab_id) {
+        if let Some(tab) = self.tab_sessions.get_mut(closed_tab_id) {
             if let Some(prompt_id) = tab.turn.prompt_id() {
                 tab.cancel_active_prompt(prompt_id);
             }
+            tab.cancel_autofix_captures();
         }
         let removed = self.tab_sessions.remove(closed_tab_id);
         if self
@@ -6532,7 +7663,9 @@ impl App {
     /// re-projection so the bottom-bar autofix snapshot, agent-pane view,
     /// and pane_open flag are republished under the new identity.
     ///
-    /// No-op when `new_tab_id == old_tab_id`. If the old tab id is unknown,
+    /// An unchanged tab id can still move to another window after keep-running
+    /// restore; update the owner's window without rekeying its ACP session.
+    /// If the old tab id is unknown,
     /// still updates `self.tab_id` when it pointed there — this defends
     /// against a missed `tab_changed` race where WTA's view of the active
     /// tab and tab_sessions disagree.
@@ -6543,6 +7676,21 @@ impl App {
         new_window_id: Option<&str>,
     ) {
         if old_tab_id == new_tab_id {
+            if self.owner_tab_id.as_deref() == Some(old_tab_id) {
+                if let Some(window_id) = new_window_id.filter(|id| !id.is_empty()) {
+                    if self.window_id.as_deref() != Some(window_id) {
+                        tracing::info!(
+                            target: "helper",
+                            tab_id = old_tab_id,
+                            old_window_id = ?self.window_id,
+                            new_window_id = window_id,
+                            "restored kept tab in another window"
+                        );
+                        self.window_id = Some(window_id.to_string());
+                        self.project_active_tab_state();
+                    }
+                }
+            }
             tracing::debug!(
                 target: "helper",
                 old_tab_id,
@@ -6561,12 +7709,29 @@ impl App {
             // in normal flow that shouldn't happen (WT mints the new
             // id atomically with the drag). Defensive only: prefer the
             // entry that already has conversation state.
-            if let Some(existing) = self.tab_sessions.remove(new_tab_id) {
-                if !existing.messages.is_empty() && entry.messages.is_empty() {
+            if let Some(mut existing) = self.tab_sessions.remove(new_tab_id) {
+                if !existing.messages.is_empty()
+                    && entry.messages.is_empty()
+                    && entry.prompt_queue.entries.is_empty()
+                    && entry.pending_autofix_captures.is_empty()
+                    && entry.input.is_empty()
+                    && entry.attachments.is_empty()
+                {
                     entry = existing;
+                } else {
+                    existing.cancel_autofix_captures();
                 }
             }
             entry.invalidate_pending_paste();
+            entry.prompt_queue.rename(new_tab_id, new_window_id);
+            for item in &mut entry.pending_autofix_captures {
+                if let Some(context) = item.submission.pane_context.as_mut() {
+                    context.tab_id = Some(new_tab_id.to_owned());
+                    if let Some(window) = new_window_id {
+                        context.window_id = Some(window.to_owned());
+                    }
+                }
+            }
             entry.break_input_undo_group();
             self.tab_sessions.insert(new_tab_id.to_string(), entry);
             true
@@ -6705,6 +7870,9 @@ impl App {
     /// next tab_changed back into this tab finds an empty-but-present
     /// `TabSession` and just renders an empty chat.
     fn reset_tab_session_for(&mut self, tab_id: &str) {
+        if let Some(tab) = self.tab_sessions.get_mut(tab_id) {
+            tab.pending_queue_action = None;
+        }
         self.pending_yolo_session_tabs.remove(tab_id);
         if self
             .pending_session_load
@@ -6719,6 +7887,7 @@ impl App {
         // `clear_chat_history` deliberately leaves alone.
         if let Some(tab) = self.tab_sessions.get_mut(tab_id) {
             removed_session_id = tab.session_id.take();
+            tab.reattached_session_id = None;
             tab.config_picker = ConfigPickerState::Closed;
             tab.config_pending_id = None;
             tab.native_yolo_config_pending = false;
@@ -6732,6 +7901,7 @@ impl App {
             tab.meaningful_conversation_before_load = None;
             tab.loading_session = false;
             tab.loading_target_session_id = None;
+            tab.cancel_pending_prompts();
             tab.scroll_to_bottom();
         }
         if let Some(session_id) = removed_session_id {
@@ -6791,6 +7961,13 @@ impl App {
         };
         let mut cmd = std::process::Command::new(exe);
         cmd.arg("delegate").arg(prompt);
+        if let Some(pipe) = self
+            .deferred_acp
+            .as_ref()
+            .and_then(|params| params.master_pipe_name.as_deref())
+        {
+            cmd.arg("--master").arg(pipe);
+        }
         // The delegate child inherits WT_COM_CLSID from our env; no explicit pass needed.
 
         // Fire-and-forget: spawn hidden, don't wait.
@@ -6940,7 +8117,7 @@ impl App {
 /// Linux path (starts with `/`). A Windows path, empty cwd, or a path
 /// containing a double-quote (which would break the quoted `--cd "…"`
 /// argument) yields `None`, so WSL falls back to the distro's `$HOME`.
-fn linux_cwd_arg(cwd: &std::path::Path) -> Option<String> {
+pub(crate) fn linux_cwd_arg(cwd: &std::path::Path) -> Option<String> {
     let s = cwd.to_string_lossy();
     let s = s.trim();
     (s.starts_with('/') && !s.contains('"')).then(|| s.to_string())
@@ -7064,7 +8241,8 @@ fn resolve_agent_cmd(cmd: &str) -> String {
 
     // Use agent_check::find_exe which reads fresh PATH from registry
     let profile = crate::agent_registry::lookup_profile(exe);
-    if let Some(full_path) = crate::agent_check::find_exe(profile.id) {
+    if let Some(full_path) = crate::agent_check::find_acp_exe(profile.id) {
+        let full_path = crate::coordinator::join_windows_commandline(&[full_path.as_str()]);
         return if rest.is_empty() {
             full_path
         } else {
@@ -7214,6 +8392,14 @@ mod slash_command_tests;
 #[cfg(test)]
 #[path = "autofix_tests.rs"]
 mod autofix_tests;
+
+#[cfg(test)]
+#[path = "queue_lifecycle_tests.rs"]
+mod queue_lifecycle_tests;
+
+#[cfg(test)]
+#[path = "agent_markdown_tests.rs"]
+mod agent_markdown_tests;
 
 #[cfg(test)]
 #[path = "app_tests.rs"]

@@ -1,12 +1,13 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 //
-// Unit tests for src/cascadia/inc/ShellIntegration.h.
+// Unit tests for shell integration installers and CMD cwd reporting.
 //
-// These tests exercise the path-taking Install / Uninstall overloads only.
+// Installer tests exercise the path-taking Install / Uninstall overloads only.
 // They NEVER call DiscoverProfilePath / InstallForTarget / UninstallForTarget,
 // so the developer's real $PROFILE is never touched. Each test operates
 // inside a unique per-test temp directory under std::filesystem::temp_directory_path().
+// CMD tests configure only the child process environment.
 
 #include "pch.h"
 #include <WexTestClass.h>
@@ -21,7 +22,10 @@
 #include <thread>
 #include <vector>
 
+#include "../inc/CmdShellIntegration.h"
 #include "../inc/ShellIntegration.h"
+#include "../TerminalCore/Terminal.hpp"
+#include "../../renderer/inc/DummyRenderer.hpp"
 
 using namespace WEX::Common;
 using namespace WEX::Logging;
@@ -93,6 +97,11 @@ class TerminalCoreUnitTests::ShellIntegrationTests final
 {
     TEST_CLASS(ShellIntegrationTests);
 
+    TEST_METHOD(CmdCwdReporting_OnlyCmdLaunches);
+    TEST_METHOD(CmdCwdReporting_PreservesPromptAndParentEnvironment);
+    TEST_METHOD(CmdCwdReporting_IsIdempotent);
+    TEST_METHOD(CmdCwdReporting_TracksDirectoryChanges);
+
     // FindShellIntegrationBlock — pure parser.
     TEST_METHOD(FindBlock_EmptyContent_ReturnsNpos);
     TEST_METHOD(FindBlock_UnrelatedContent_ReturnsNpos);
@@ -107,26 +116,34 @@ class TerminalCoreUnitTests::ShellIntegrationTests final
     // BuildShellIntegrationBlock — pure generator.
     TEST_METHOD(BuildBlock_ContainsMarkersAndScriptFilename);
     TEST_METHOD(BuildBlock_HonoursEolParameter);
+    TEST_METHOD(PowerShell_OnlyInstallsInsideIntelligentTerminal);
     TEST_METHOD(PowerShell_ScriptContent_HandlesNullLastExitCode);
     TEST_METHOD(PowerShell_ScriptContent_TracksUnhistoriedErrors);
+    TEST_METHOD(PowerShell_DriveSwitchErrors_PreserveHandledSuccess);
+    TEST_METHOD(PowerShell_ResumeCommand_EmitsOscBeforeExecution);
     TEST_METHOD(PowerShell_ScriptContent_GatesRestrictedLanguageFeatures);
     TEST_METHOD(PowerShell_ScriptContent_ReArmsFromReadLineBoundary);
     TEST_METHOD(PowerShell_ScriptContent_ReArmIsBestEffortAndSkipsWithoutWrapper);
     TEST_METHOD(PowerShell_ScriptContent_RestoresStatusSignalBeforeDelegating);
-    TEST_METHOD(PowerShell_ScriptContent_GuardsAgainstChainingPromptModules);
+    TEST_METHOD(PowerShell_PromptLifecycle_RestoresSavedWrappers);
+    TEST_METHOD(PowerShell_PromptLifecycle_RestrictedAndExistingSessions);
     TEST_METHOD(PowerShell_ScriptContent_RendersFailSafe);
 
     // Install scenarios.
     TEST_METHOD(Install_EmptyPath_Fails);
     TEST_METHOD(Install_ProfileMissing_CreatesProfileAndScript);
     TEST_METHOD(Install_ProfileWithoutBlock_AppendsBlockPreservesOriginalContent);
+    TEST_METHOD(Install_LeavesAuthenticodeSignedPowerShellProfileUntouched);
+    TEST_METHOD(Install_LeavesBomEncodedAuthenticodeSignedPowerShellProfileUntouched);
     TEST_METHOD(Install_PreservesCrlfFromExistingProfile);
     TEST_METHOD(Install_PreservesLfFromExistingProfile);
     TEST_METHOD(Install_AppendsEolWhenProfileMissingTrailingNewline);
     TEST_METHOD(Install_IdempotentWhenAlreadyInstalled);
+    TEST_METHOD(Install_RelocatesExistingBlockAfterPromptRenderer);
     TEST_METHOD(Install_ReinstallsWhenScriptMissingButBlockMatches);
-    TEST_METHOD(Install_RewritesLegacyDotSourceLineInPlace);
+    TEST_METHOD(Install_RewritesLegacyDotSourceLineAtEnd);
     TEST_METHOD(Install_UpgradesWhenBlockReferencesOlderScriptVersion);
+    TEST_METHOD(Install_UpgradesEarlierResumeScript);
     TEST_METHOD(Install_OverwritesOrphanOpenMarker);
     TEST_METHOD(Install_CreatesBackupForNonEmptyProfile);
     TEST_METHOD(Install_DoesNotCreateBackupForEmptyProfile);
@@ -136,6 +153,7 @@ class TerminalCoreUnitTests::ShellIntegrationTests final
     TEST_METHOD(Uninstall_EmptyPath_Fails);
     TEST_METHOD(Uninstall_ProfileMissing_NoOp);
     TEST_METHOD(Uninstall_ProfileWithoutBlock_NoOp);
+    TEST_METHOD(Uninstall_LeavesSignedPowerShellProfilesUntouched);
     TEST_METHOD(Uninstall_StripsModernBlockCleanly);
     TEST_METHOD(Uninstall_StripsBlockInMiddleOfFile);
     TEST_METHOD(Uninstall_StripsLegacyDotSourceLine);
@@ -321,6 +339,30 @@ private:
         out.write(contents.data(), contents.size());
     }
 
+    static std::string _EncodeAsciiWithBom(std::string_view contents, size_t codeUnitSize, bool littleEndian)
+    {
+        std::string encoded;
+        if (codeUnitSize == 2)
+        {
+            encoded.append(littleEndian ? "\xff\xfe" : "\xfe\xff", 2);
+        }
+        else
+        {
+            encoded.append(littleEndian ? "\xff\xfe\x00\x00" : "\x00\x00\xfe\xff", 4);
+        }
+        encoded.reserve(codeUnitSize + contents.size() * codeUnitSize);
+        for (const auto ch : contents)
+        {
+            const auto codepoint = static_cast<unsigned char>(ch);
+            for (size_t index = 0; index < codeUnitSize; ++index)
+            {
+                const auto shift = littleEndian ? index * 8 : (codeUnitSize - index - 1) * 8;
+                encoded.push_back(static_cast<char>((codepoint >> shift) & 0xff));
+            }
+        }
+        return encoded;
+    }
+
     static bool _Contains(std::string_view haystack, std::string_view needle)
     {
         return haystack.find(needle) != std::string_view::npos;
@@ -364,6 +406,119 @@ private:
         return result;
     }
 };
+
+void ShellIntegrationTests::CmdCwdReporting_OnlyCmdLaunches()
+{
+    for (const auto commandline : { L"cmd", L"cmd.exe /d", L"  CMD.EXE /q", LR"("C:\Windows\System32\cmd.exe" /k echo ready)" })
+    {
+        til::env environment;
+        ApplyCmdCwdReporting(environment, commandline);
+        VERIFY_ARE_EQUAL(L"$e]9;9;$P$e\\$P$G", environment.as_map().at(L"PROMPT"));
+    }
+
+    for (const auto commandline : { L"", L"pwsh.exe", L"pwsh.exe -Command cmd.exe", L"wsl.exe --exec cmd", L"test_cmd.exe", L"cmd.exe.bat" })
+    {
+        til::env environment;
+        ApplyCmdCwdReporting(environment, commandline);
+        VERIFY_IS_TRUE(environment.as_map().empty());
+    }
+}
+
+void ShellIntegrationTests::CmdCwdReporting_PreservesPromptAndParentEnvironment()
+{
+    til::env parent;
+    parent.as_map().insert_or_assign(L"pRoMpT", L"[$T] $e[32m$P$G$e[0m");
+    parent.as_map().insert_or_assign(L"PATH", L"preserved");
+    auto child = parent;
+    ApplyCmdCwdReporting(child, L"cmd.exe");
+
+    VERIFY_ARE_EQUAL(L"$e]9;9;$P$e\\[$T] $e[32m$P$G$e[0m", child.as_map().at(L"PROMPT"));
+    VERIFY_ARE_EQUAL(L"[$T] $e[32m$P$G$e[0m", parent.as_map().at(L"PROMPT"));
+    VERIFY_ARE_EQUAL(L"preserved", child.as_map().at(L"PATH"));
+    VERIFY_ARE_EQUAL(size_t{ 2 }, child.as_map().size());
+
+    child.as_map().insert_or_assign(L"PROMPT", L"");
+    ApplyCmdCwdReporting(child, L"cmd.exe");
+    VERIFY_ARE_EQUAL(L"$e]9;9;$P$e\\$P$G", child.as_map().at(L"PROMPT"));
+}
+
+void ShellIntegrationTests::CmdCwdReporting_IsIdempotent()
+{
+    for (const auto prompt : { L"$P$G", L"$e]9;9;$P$e\\custom$G", L"$E]9;9;$p$E\\custom$G" })
+    {
+        til::env environment;
+        environment.as_map().insert_or_assign(L"PROMPT", prompt);
+        ApplyCmdCwdReporting(environment, L"cmd.exe");
+        const auto first = environment.as_map().at(L"PROMPT");
+        ApplyCmdCwdReporting(environment, L"cmd.exe");
+        VERIFY_ARE_EQUAL(first, environment.as_map().at(L"PROMPT"));
+        if (std::wstring_view{ prompt }.starts_with(L"$e]") || std::wstring_view{ prompt }.starts_with(L"$E]"))
+        {
+            VERIFY_ARE_EQUAL(prompt, first);
+        }
+    }
+}
+
+void ShellIntegrationTests::CmdCwdReporting_TracksDirectoryChanges()
+{
+    const auto workspace = _scratchDir / L"workspace \u4e2d\u6587 & more;semicolon";
+    std::filesystem::create_directories(workspace);
+    const auto inputPath = _scratchDir / L"cmd-input.txt";
+    const auto outputPath = _scratchDir / L"cmd-output.txt";
+    _WriteFile(inputPath, "cd /d \"%IT_CMD_CWD_TEST%\"\r\nexit\r\n");
+
+    SECURITY_ATTRIBUTES security{ sizeof(security), nullptr, TRUE };
+    wil::unique_handle input{ CreateFileW(inputPath.c_str(), GENERIC_READ, FILE_SHARE_READ, &security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr) };
+    wil::unique_handle output{ CreateFileW(outputPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &security, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr) };
+    VERIFY_IS_TRUE(input.is_valid());
+    VERIFY_IS_TRUE(output.is_valid());
+
+    const auto executable = wil::GetSystemDirectoryW<std::wstring>() + L"\\cmd.exe";
+    auto environment = til::env::from_current_environment();
+    environment.as_map().insert_or_assign(L"PROMPT", L"[custom] $P$G");
+    environment.as_map().insert_or_assign(L"IT_CMD_CWD_TEST", workspace.native());
+    ApplyCmdCwdReporting(environment, executable);
+    auto environmentBlock = environment.to_string();
+    std::wstring commandline = L"\"" + executable + L"\" /d /q /u /v:off";
+    STARTUPINFOW startup{ sizeof(startup) };
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = input.get();
+    startup.hStdOutput = output.get();
+    startup.hStdError = output.get();
+    wil::unique_process_information process;
+    VERIFY_WIN32_BOOL_SUCCEEDED(CreateProcessW(executable.c_str(), commandline.data(), nullptr, nullptr, TRUE, CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW, environmentBlock.data(), _scratchDir.c_str(), &startup, &process));
+    const auto cleanup = wil::scope_exit([&]() noexcept {
+        if (WaitForSingleObject(process.hProcess, 0) == WAIT_TIMEOUT)
+        {
+            LOG_IF_WIN32_BOOL_FALSE(TerminateProcess(process.hProcess, 1));
+            WaitForSingleObject(process.hProcess, 10000);
+        }
+    });
+    VERIFY_ARE_EQUAL(DWORD{ WAIT_OBJECT_0 }, WaitForSingleObject(process.hProcess, 10000));
+    DWORD exitCode{};
+    VERIFY_WIN32_BOOL_SUCCEEDED(GetExitCodeProcess(process.hProcess, &exitCode));
+    VERIFY_ARE_EQUAL(DWORD{ 0 }, exitCode);
+    input.reset();
+    output.reset();
+
+    const auto bytes = _ReadFile(outputPath);
+    VERIFY_ARE_EQUAL(size_t{ 0 }, bytes.size() % sizeof(wchar_t));
+    std::wstring text(bytes.size() / sizeof(wchar_t), L'\0');
+    memcpy(text.data(), bytes.data(), bytes.size());
+    for (const auto& directory : { _scratchDir, workspace })
+    {
+        const auto expected = L"\x1b]9;9;" + directory.native() + L"\x1b\\[custom] " + directory.native() + L">";
+        VERIFY_IS_TRUE(text.find(expected) != std::wstring::npos);
+    }
+
+    Microsoft::Terminal::Core::Terminal terminal{ Microsoft::Terminal::Core::Terminal::TestDummyMarker{} };
+    DummyRenderer renderer{ &terminal };
+    terminal.Create({ 120, 25 }, 0, renderer);
+    terminal.SetInitialWorkingDirectory(_scratchDir.native());
+    terminal.Write(text);
+    VERIFY_ARE_EQUAL(workspace.native(), terminal.GetWorkingDirectory());
+    VERIFY_IS_TRUE(terminal.IsWorkingDirectoryReportedByShell());
+}
 
 // ─── FindShellIntegrationBlock ────────────────────────────────────────────────
 
@@ -547,8 +702,8 @@ void ShellIntegrationTests::PowerShell_ScriptContent_TracksUnhistoriedErrors()
     const auto sentinelAssignment = script.find("$gle = -1", staleZeroCheck);
     const auto untrackedErrorCheck = script.find("$newUntrackedError = -not $historyAdvanced -and $gle -ne 0 -and $newErrorRecord", sentinelAssignment);
     const auto combinedCheck = script.find("if ($historyAdvanced -or $newUntrackedError -or $inputHadParserError)", untrackedErrorCheck);
-    const auto originalPrompt = script.find("$originalOutput = & $Global:__ShellInteg_OriginalPrompt", combinedCheck);
-    const auto consumeError = script.find("$Global:__ShellInteg_LastErrorRecord = $Error[0]", originalPrompt);
+    const auto originalPrompt = script.find("$originalOutput = & $__ShellInteg_OriginalPrompt", combinedCheck);
+    const auto consumeError = script.find("$Global:__ShellInteg_LastErrorRecord = $Global:Error[0]", originalPrompt);
     const auto consumeLine = script.find("$Global:__ShellInteg_LastSubmittedLine = $null", consumeError);
 
     VERIFY_ARE_NOT_EQUAL(std::string::npos, consumeLine);
@@ -570,6 +725,332 @@ void ShellIntegrationTests::PowerShell_ScriptContent_TracksUnhistoriedErrors()
                        originalPrompt < consumeError &&
                        consumeError < consumeLine,
                    L"Submitted input must be retained at the PSReadLine boundary, parsed only after normal completion signals are absent, and consumed after prompt rendering");
+}
+
+void ShellIntegrationTests::PowerShell_OnlyInstallsInsideIntelligentTerminal()
+{
+    const auto integration = _scratchDir / ShellIntegrationScriptFileName();
+    _WriteFile(integration, std::string{ "\xef\xbb\xbf" } + ShellIntegrationScriptContent());
+    const auto runner = _scratchDir / L"host-marker-test.ps1";
+    _WriteFile(runner, R"PS($ErrorActionPreference = 'Stop'
+function Global:prompt { 'original> ' }
+function Global:PSConsoleHostReadLine { 'original input' }
+$originalPrompt = $function:prompt
+$originalReadLine = $function:PSConsoleHostReadLine
+$integration = Join-Path $PSScriptRoot ')PS" +
+                           til::u16u8(ShellIntegrationScriptFileName()) +
+                           R"PS('
+foreach ($marker in @($null, '0', 'true')) {
+    $env:INTELLIGENT_TERMINAL = $marker
+    . $integration
+    if ($function:prompt -ne $originalPrompt) { throw 'Changed prompt outside Intelligent Terminal' }
+    if ($function:PSConsoleHostReadLine -ne $originalReadLine) { throw 'Changed ReadLine outside Intelligent Terminal' }
+    if (Get-Variable -Name '__ShellInteg_*' -Scope Global -ErrorAction Ignore) {
+        throw 'Created integration state outside Intelligent Terminal'
+    }
+    if (Test-Path Function:\__ShellInteg_Rearm) { throw 'Installed rearm outside Intelligent Terminal' }
+    if ((prompt) -cne 'original> ') { throw 'Changed prompt output outside Intelligent Terminal' }
+}
+$env:INTELLIGENT_TERMINAL = '1'
+. $integration
+if (-not $Global:__ShellInteg_Installed) { throw 'Did not install inside Intelligent Terminal' }
+if ($function:prompt -eq $originalPrompt) { throw 'Did not wrap prompt inside Intelligent Terminal' }
+if ($function:PSConsoleHostReadLine -eq $originalReadLine) { throw 'Did not wrap ReadLine inside Intelligent Terminal' }
+$rendered = prompt
+if ($rendered -notmatch '\x1b]133;A\x07' -or
+    $rendered -notmatch 'original> \x1b]133;B\x07') {
+    throw 'Missing integrated prompt output'
+}
+$wrapper = $function:prompt
+$readLineWrapper = $function:PSConsoleHostReadLine
+. $integration
+if ($function:prompt -ne $wrapper -or $function:PSConsoleHostReadLine -ne $readLineWrapper) {
+    throw 'Repeated sourcing replaced integration wrappers'
+}
+'passed'
+)PS");
+
+    std::vector<std::wstring> hosts{
+        wil::ExpandEnvironmentStringsW<std::wstring>(L"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+    };
+    if (auto pwsh = Powershell::details::ResolvePwshExecutableFromExplicitPath(); !pwsh.empty())
+    {
+        hosts.emplace_back(std::move(pwsh));
+    }
+    for (const auto& host : hosts)
+    {
+        const auto result = Powershell::details::RunPowerShellCommand(
+            host.c_str(), L"-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + runner.wstring() + L"\"");
+        VERIFY_ARE_EQUAL(DWORD{ ERROR_SUCCESS }, result.error);
+        VERIFY_IS_TRUE(result.launched);
+        VERIFY_IS_FALSE(result.timedOut);
+        if (result.exitCode != 0)
+        {
+            Log::Comment(result.output.c_str());
+        }
+        VERIFY_ARE_EQUAL(DWORD{ 0 }, result.exitCode);
+        VERIFY_ARE_EQUAL(std::wstring{ L"passed" }, result.output);
+    }
+}
+
+void ShellIntegrationTests::PowerShell_ResumeCommand_EmitsOscBeforeExecution()
+{
+    const auto runner = _scratchDir / L"resume-test.ps1";
+    const auto script = std::string{ "\xef\xbb\xbf" } +
+                        R"($ErrorActionPreference = 'Stop'
+$env:INTELLIGENT_TERMINAL = '1'
+function Global:PSConsoleHostReadLine { return $Global:__ResumeTestLine }
+)" +
+                        ShellIntegrationScriptContent() +
+                        R"PS(
+$cases = @(
+    @{ Line = 'copilot --resume=resume-test'; Agent = 'copilot' }
+    @{ Line = 'copilot --resume resume-test'; Agent = 'copilot' }
+    @{ Line = 'copilot --resume="resume-test"'; Agent = 'copilot' }
+    @{ Line = "copilot --resume='resume-test'"; Agent = 'copilot' }
+    @{ Line = 'copilot --resume "resume-test" --yolo'; Agent = 'copilot' }
+    @{ Line = "copilot --model gpt-5 --resume='resume-test'"; Agent = 'copilot' }
+    @{ Line = 'copilot --model gpt-6.1-sol --resume="resume-test"'; Agent = 'copilot' }
+    @{ Line = 'copilot "-m" "--resume=other" --resume resume-test'; Agent = 'copilot' }
+    @{ Line = 'copilot "-m" "gpt-6.1-sol" --resume resume-test'; Agent = 'copilot' }
+    @{ Line = 'copilot --resume resume-test --interactive "literal prompt"'; Agent = 'copilot' }
+    @{ Line = 'copilot --resume resume-test --prompt "--resume=other"'; Agent = 'copilot' }
+    @{ Line = "copilot --interactive '--resume=other' --resume resume-test"; Agent = 'copilot' }
+    @{ Line = 'copilot --prompt="--resume=other" --resume resume-test'; Agent = 'copilot' }
+    @{ Line = 'copilot --interactive "--" --resume resume-test'; Agent = 'copilot' }
+    @{ Line = 'copilot --unknown-option "--resume=other" --resume resume-test'; Agent = 'copilot' }
+    @{ Line = '& copilot.cmd --resume resume-test'; Agent = 'copilot' }
+    @{ Line = 'claude --resume resume-test --model sonnet'; Agent = 'claude' }
+    @{ Line = 'claude --system-prompt "--resume=other" --resume resume-test'; Agent = 'claude' }
+    @{ Line = 'gemini --prompt-interactive "--resume=other" --resume resume-test'; Agent = 'gemini' }
+    @{ Line = 'codex resume "resume-test" --yolo'; Agent = 'codex' }
+    @{ Line = 'opencode --session=resume-test'; Agent = 'opencode' }
+    @{ Line = 'opencode --session resume-test --prompt "--session=other"'; Agent = 'opencode' }
+    @{ Line = 'agy --conversation resume-test'; Agent = 'antigravity' }
+    @{ Line = 'agy --prompt-interactive "--conversation=other" --conversation resume-test'; Agent = 'antigravity' }
+    @{ Line = 'agy --conversation=resume-test'; Agent = 'antigravity' }
+    @{ Line = '& "C:\Program Files\Antigravity\agy.exe" --model gemini --conversation "resume-test"'; Agent = 'antigravity' }
+    @{ Line = "& agy.cmd --conversation='resume-test' --model gemini"; Agent = 'antigravity' }
+    @{ Line = '& C:\Antigravity\agy.bat --conversation resume-test'; Agent = 'antigravity' }
+    @{ Line = 'codex resume --last'; Agent = '' }
+    @{ Line = 'copilot "--resume=resume-test"'; Agent = '' }
+    @{ Line = "copilot '--resume=resume-test'"; Agent = '' }
+    @{ Line = 'copilot "--resume" "resume-test"'; Agent = '' }
+    @{ Line = "copilot '--resume' resume-test"; Agent = '' }
+    @{ Line = 'claude "--resume=resume-test"'; Agent = '' }
+    @{ Line = 'gemini "--resume" "resume-test"'; Agent = '' }
+    @{ Line = 'codex "resume" resume-test'; Agent = '' }
+    @{ Line = 'opencode "--session=resume-test"'; Agent = '' }
+    @{ Line = 'agy "--conversation=resume-test"'; Agent = '' }
+    @{ Line = 'agy "--conversation" "resume-test"'; Agent = '' }
+    @{ Line = 'copilot --interactive "--resume=resume-test"'; Agent = '' }
+    @{ Line = "copilot --interactive '--resume=resume-test'"; Agent = '' }
+    @{ Line = 'copilot --prompt "--resume=resume-test"'; Agent = '' }
+    @{ Line = "copilot --prompt '--resume=resume-test'"; Agent = '' }
+    @{ Line = 'copilot --prompt "--resume resume-test"'; Agent = '' }
+    @{ Line = 'copilot --interactive "--resume" resume-test'; Agent = '' }
+    @{ Line = 'copilot --interactive="--resume=resume-test"'; Agent = '' }
+    @{ Line = "copilot --prompt='--resume=resume-test'"; Agent = '' }
+    @{ Line = 'copilot --model "--resume=resume-test"'; Agent = '' }
+    @{ Line = 'copilot "-m" "--resume=other"'; Agent = '' }
+    @{ Line = 'copilot -i "--resume=resume-test"'; Agent = '' }
+    @{ Line = 'copilot "-i" "--resume=resume-test"'; Agent = '' }
+    @{ Line = 'copilot "--interactive" "--resume=resume-test"'; Agent = '' }
+    @{ Line = 'claude --append-system-prompt "--resume=resume-test"'; Agent = '' }
+    @{ Line = 'gemini --prompt-interactive "--resume=resume-test"'; Agent = '' }
+    @{ Line = 'opencode --prompt "--session=resume-test"'; Agent = '' }
+    @{ Line = 'agy --prompt-interactive "--conversation=resume-test"'; Agent = '' }
+    @{ Line = 'copilot --resume --model gpt-5'; Agent = '' }
+    @{ Line = 'opencode --session=--last'; Agent = '' }
+    @{ Line = 'agy --conversation "--model"'; Agent = '' }
+    @{ Line = 'agy --conversation resume-test --conversation=other'; Agent = '' }
+    @{ Line = 'agy --conversation=resume-test --conversation=other'; Agent = '' }
+    @{ Line = 'agy --conversation $sessionId'; Agent = '' }
+    @{ Line = 'agy --conversation=$sessionId'; Agent = '' }
+    @{ Line = 'agy --conversation resume-test --model $model'; Agent = '' }
+    @{ Line = 'copilot --resume=$sessionId'; Agent = '' }
+    @{ Line = 'copilot --resume resume-test; echo other'; Agent = '' }
+    @{ Line = 'copilot --resume resume-test | Out-Null'; Agent = '' }
+    @{ Line = 'copilot --resume resume-test --resume other'; Agent = '' }
+    @{ Line = 'copilot -- --resume resume-test'; Agent = '' }
+    @{ Line = 'copilot --resume "bad;id"'; Agent = '' }
+    @{ Line = 'Write-Output "copilot --resume resume-test"'; Agent = '' }
+)
+foreach ($case in $cases) {
+    $Global:__ResumeTestLine = $case.Line
+    $output = New-Object System.IO.StringWriter
+    $original = [Console]::Out
+    [Console]::SetOut($output)
+    try {
+        $returned = PSConsoleHostReadLine
+    }
+    finally {
+        [Console]::SetOut($original)
+    }
+    if ($returned -cne $case.Line) { throw 'ReadLine changed the submitted command' }
+    $expected = if ($case.Agent) {
+        '{0}]9001;Resume;{1};resume-test{2}' -f [char]0x1B, $case.Agent, [char]0x07
+    } else { '' }
+    if ($output.ToString() -cne $expected) { throw "Incorrect Resume OSC for: $($case.Line)" }
+}
+'passed'
+)PS";
+    _WriteFile(runner, script);
+
+    std::vector<std::wstring> hosts{
+        wil::ExpandEnvironmentStringsW<std::wstring>(L"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+    };
+    if (auto pwsh = Powershell::details::ResolvePwshExecutableFromExplicitPath(); !pwsh.empty())
+    {
+        hosts.emplace_back(std::move(pwsh));
+    }
+    for (const auto& host : hosts)
+    {
+        const auto result = Powershell::details::RunPowerShellCommand(
+            host.c_str(), L"-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + runner.wstring() + L"\"");
+        VERIFY_ARE_EQUAL(DWORD{ ERROR_SUCCESS }, result.error);
+        VERIFY_IS_TRUE(result.launched);
+        VERIFY_IS_FALSE(result.timedOut);
+        if (result.exitCode != 0)
+        {
+            Log::Comment(result.output.c_str());
+        }
+        VERIFY_ARE_EQUAL(DWORD{ 0 }, result.exitCode);
+        VERIFY_ARE_EQUAL(std::wstring{ L"passed" }, result.output);
+    }
+}
+
+void ShellIntegrationTests::PowerShell_DriveSwitchErrors_PreserveHandledSuccess()
+{
+    const auto runner = _scratchDir / L"drive-switch-test.ps1";
+    const auto script = std::string{ "\xef\xbb\xbf" } +
+                        R"($ErrorActionPreference = 'Continue'
+$env:INTELLIGENT_TERMINAL = '1'
+$Global:__DriveTestHistoryId = 0
+function Global:Get-History { param($Count) [pscustomobject]@{ Id = $Global:__DriveTestHistoryId } }
+function Global:PSConsoleHostReadLine { return $Global:__DriveTestLine }
+function Global:prompt { 'PS> ' }
+)" +
+                        ShellIntegrationScriptContent() +
+                        R"PS(
+function Assert-DriveMark {
+    param([string]$line, [int]$expected, [switch]$suppressed)
+    $Global:__DriveTestLine = $line
+    $Global:__DriveTestHistoryId++
+    $returned = PSConsoleHostReadLine
+    if ($returned -cne $line) { throw 'ReadLine changed the submitted command' }
+    $commandOutput = Invoke-Expression $line 2>&1
+    $rendered = prompt
+    if ($suppressed -and @($commandOutput).Count -ne 0) {
+        throw "ErrorAction default did not suppress the error for: $line"
+    }
+    $marks = [regex]::Matches($rendered, '\x1b]133;D;(-?\d+)\x07')
+    if ($marks.Count -ne 1 -or [int]$marks[0].Groups[1].Value -ne $expected) {
+        throw "Incorrect command-finished mark for: $line (expected $expected)"
+    }
+    $redraw = prompt
+    if ($redraw -match '\x1b]133;D;') { throw "Duplicate command-finished mark for: $line" }
+}
+
+$missing = $null
+foreach ($code in 90..65) {
+    $letter = [char]$code
+    $name = "${letter}:"
+    $function = Get-Command -Name $name -ErrorAction Ignore
+    if (-not (Get-PSDrive -Name $letter -ErrorAction Ignore) -and
+        $function -is [System.Management.Automation.FunctionInfo] -and
+        $function.Definition.Trim() -ceq 'Set-Location $MyInvocation.MyCommand.Name') {
+        $missing = $name
+        break
+    }
+}
+if ($null -eq $missing) { throw 'No missing drive with a default drive-switch function is available' }
+$existing = (Get-Location).Drive.Name + ':'
+$originalFunction = (Get-Command -Name $missing).ScriptBlock
+[void](prompt)
+
+Assert-DriveMark $missing -1
+Assert-DriveMark $missing -1
+Assert-DriveMark $existing 0
+Assert-DriveMark 'Write-Output ok' 0
+Assert-DriveMark "'$missing'" 0
+Assert-DriveMark "$missing; Write-Output recovered" 0
+Assert-DriveMark "$missing | Out-Null" 0
+Assert-DriveMark "$missing 2>`$null" 0
+Assert-DriveMark "try { Set-Location '$missing' -ErrorAction Stop } catch { 'handled' }" 0
+Assert-DriveMark "Get-Item '$missing' -ErrorAction SilentlyContinue; Write-Output ok" 0
+
+$ErrorActionPreference = 'SilentlyContinue'
+Assert-DriveMark $missing 0
+$ErrorActionPreference = 'Continue'
+foreach ($parameter in @('ErrorAction', 'ea', 'ErrorAct*', '[e]a')) {
+    $PSDefaultParameterValues["Set-Location:$parameter"] = 'SilentlyContinue'
+    Assert-DriveMark $missing 0 -suppressed
+    $PSDefaultParameterValues.Clear()
+}
+$PSDefaultParameterValues['Set-Location:ErrorAct`*'] = 'SilentlyContinue'
+Assert-DriveMark $missing -1
+$PSDefaultParameterValues.Clear()
+Assert-DriveMark $missing -1
+
+try {
+    $replacement = [scriptblock]::Create("Set-Location '$missing'; Write-Output recovered")
+    Set-Item -LiteralPath "Function:\global:$missing" -Value $replacement
+    Assert-DriveMark $missing 0
+}
+finally {
+    Set-Item -LiteralPath "Function:\global:$missing" -Value $originalFunction
+}
+Assert-DriveMark $missing -1
+
+# Without history advancement, a fresh drive error still needs one mark.
+$Global:__DriveTestLine = $missing
+$returned = PSConsoleHostReadLine
+$commandOutput = Invoke-Expression $missing 2>&1
+$rendered = prompt
+if ([regex]::Matches($rendered, '\x1b]133;D;-1\x07').Count -ne 1) {
+    throw 'Missing command-finished mark for an unhistoried drive error'
+}
+$redraw = prompt
+if ($redraw -match '\x1b]133;D;') { throw 'Duplicate unhistoried drive-error mark' }
+
+$Global:LASTEXITCODE = 0
+$PSDefaultParameterValues['Disabled'] = $false
+try {
+    Set-StrictMode -Version Latest
+    Assert-DriveMark $missing -1
+    $PSDefaultParameterValues['Disabled'] = $true
+    Assert-DriveMark $missing -1
+}
+finally {
+    Set-StrictMode -Off
+    $PSDefaultParameterValues.Clear()
+}
+'passed'
+)PS";
+    _WriteFile(runner, script);
+
+    std::vector<std::wstring> hosts{
+        wil::ExpandEnvironmentStringsW<std::wstring>(L"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+    };
+    if (auto pwsh = Powershell::details::ResolvePwshExecutableFromExplicitPath(); !pwsh.empty())
+    {
+        hosts.emplace_back(std::move(pwsh));
+    }
+    for (const auto& host : hosts)
+    {
+        const auto result = Powershell::details::RunPowerShellCommand(
+            host.c_str(), L"-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + runner.wstring() + L"\"");
+        VERIFY_ARE_EQUAL(DWORD{ ERROR_SUCCESS }, result.error);
+        VERIFY_IS_TRUE(result.launched);
+        VERIFY_IS_FALSE(result.timedOut);
+        if (result.exitCode != 0)
+        {
+            Log::Comment(result.output.c_str());
+        }
+        VERIFY_ARE_EQUAL(DWORD{ 0 }, result.exitCode);
+        VERIFY_ARE_EQUAL(std::wstring{ L"passed" }, result.output);
+    }
 }
 
 void ShellIntegrationTests::PowerShell_ScriptContent_GatesRestrictedLanguageFeatures()
@@ -609,18 +1090,13 @@ void ShellIntegrationTests::PowerShell_ScriptContent_ReArmsFromReadLineBoundary(
     const auto rearmCall = script.find("__ShellInteg_Rearm", readLineWrapper);
     const auto promptStart = script.find("function prompt");
 
-    // Detection is by object identity against our own scriptblock — never by
-    // text matching, which a renderer could accidentally satisfy.
+    // Detection includes restored older wrappers, using weak-key identity.
     const auto rearmFunc = script.find("function Global:__ShellInteg_Rearm");
     VERIFY_ARE_NOT_EQUAL(std::string::npos, rearmFunc,
                          L"__ShellInteg_Rearm must exist");
-    // -eq, NOT a static reference-equality method: re-arm runs at script load and
-    // from the readline boundary, and a static method call under Constrained
-    // Language Mode aborts the enclosing script even from inside try/catch.
-    const auto identityCheck = script.find("if ($current -eq $Global:__ShellInteg_Wrapper) { return }", rearmFunc);
-    const auto noStaticCall = script.substr(rearmFunc).find("[object]::ReferenceEquals");
-    const auto adopt = script.find("$Global:__ShellInteg_OriginalPrompt = $current", identityCheck);
-    const auto reinstall = script.find("Set-Item Function:\\global:prompt $Global:__ShellInteg_Wrapper", adopt);
+    const auto identityCheck = script.find("$Global:__ShellInteg_Wrappers.TryGetValue($current, [ref]$known)", rearmFunc);
+    const auto adopt = script.find("$wrapper = __ShellInteg_NewWrapper $current", identityCheck);
+    const auto reinstall = script.find("Set-Item Function:\\global:prompt $wrapper", adopt);
 
     // The wrapper identity is captured once, after prompt is defined.
     const auto wrapperCapture = script.find("$Global:__ShellInteg_Wrapper = $function:prompt");
@@ -633,9 +1109,7 @@ void ShellIntegrationTests::PowerShell_ScriptContent_ReArmsFromReadLineBoundary(
     VERIFY_IS_TRUE(promptStart < wrapperCapture,
                    L"The wrapper scriptblock must be captured after prompt is defined");
     VERIFY_IS_TRUE(rearmFunc < identityCheck && identityCheck < adopt && adopt < reinstall,
-                   L"Re-arm must detect replacement by object identity, adopt the newcomer, then reinstall the wrapper");
-    VERIFY_ARE_EQUAL(std::string::npos, noStaticCall,
-                     L"Re-arm must not invoke static methods - blocked in Constrained Language Mode, and the failure aborts the script even from inside try/catch");
+                   L"Re-arm must recognize existing wrappers before creating a new wrapper with its own delegate");
 }
 
 void ShellIntegrationTests::PowerShell_ScriptContent_ReArmIsBestEffortAndSkipsWithoutWrapper()
@@ -643,21 +1117,19 @@ void ShellIntegrationTests::PowerShell_ScriptContent_ReArmIsBestEffortAndSkipsWi
     const auto script = ShellIntegrationScriptContent();
     const auto rearmFunc = script.find("function Global:__ShellInteg_Rearm");
 
-    // Guard 1: when an OLDER version of this script already owns the session,
-    // __ShellInteg_Installed is set, so our wrapper was never created. Re-arming
-    // then would install $null over prompt AND adopt the older wrapper as the
-    // prompt to wrap, making it delegate to itself (call depth overflow).
-    const auto nullWrapperGuard = script.find("if ($null -eq $Global:__ShellInteg_Wrapper) { return }", rearmFunc);
+    // Sessions owned by older versions have no registry variable.
+    const auto registryGuard = script.find("if (-not (Get-Variable -Name __ShellInteg_Wrappers -Scope Global -ErrorAction Ignore)) { return }", rearmFunc);
+    const auto nullWrapperGuard = script.find("if ($null -eq $Global:__ShellInteg_Wrapper) { return }", registryGuard);
 
     // Guard 2: re-arm runs from PSConsoleHostReadLine and at script load, so it
     // must never throw. `prompt` can be ReadOnly/Constant in a hardened profile,
     // which makes Set-Item raise SessionStateUnauthorizedAccessException.
     const auto tryStart = script.find("try {", nullWrapperGuard);
-    const auto guardedSetItem = script.find("Set-Item Function:\\global:prompt $Global:__ShellInteg_Wrapper -ErrorAction Stop", tryStart);
+    const auto guardedSetItem = script.find("Set-Item Function:\\global:prompt $wrapper -ErrorAction Stop", tryStart);
     const auto catchAll = script.find("catch {", guardedSetItem);
 
     VERIFY_ARE_NOT_EQUAL(std::string::npos, catchAll);
-    VERIFY_IS_TRUE(rearmFunc < nullWrapperGuard,
+    VERIFY_IS_TRUE(rearmFunc < registryGuard && registryGuard < nullWrapperGuard,
                    L"Re-arm must no-op when no wrapper of our own exists");
     VERIFY_IS_TRUE(nullWrapperGuard < tryStart &&
                        tryStart < guardedSetItem &&
@@ -677,7 +1149,7 @@ void ShellIntegrationTests::PowerShell_ScriptContent_RestoresStatusSignalBeforeD
     // the delegation, or the intervening statements clobber it again.
     const auto successCase = script.find("if ($gle -eq 0) { $null = $true }", promptStart);
     const auto failureCase = script.find("Get-Variable '__ShellInteg_NoSuchVariable__' -ErrorAction Ignore", successCase);
-    const auto delegation = script.find("$originalOutput = & $Global:__ShellInteg_OriginalPrompt", failureCase);
+    const auto delegation = script.find("$originalOutput = & $__ShellInteg_OriginalPrompt", failureCase);
 
     VERIFY_ARE_NOT_EQUAL(std::string::npos, delegation);
     VERIFY_IS_TRUE(successCase < failureCase && failureCase < delegation,
@@ -690,35 +1162,287 @@ void ShellIntegrationTests::PowerShell_ScriptContent_RestoresStatusSignalBeforeD
                    L"Forcing $? false must not pollute $Error");
 }
 
-void ShellIntegrationTests::PowerShell_ScriptContent_GuardsAgainstChainingPromptModules()
+void ShellIntegrationTests::PowerShell_PromptLifecycle_RestoresSavedWrappers()
 {
-    const auto script = ShellIntegrationScriptContent();
-    const auto promptStart = script.find("function prompt");
+    const auto integration = _scratchDir / ShellIntegrationScriptFileName();
+    _WriteFile(integration, std::string{ "\xef\xbb\xbf" } + ShellIntegrationScriptContent());
+    const auto runner = _scratchDir / L"prompt-lifecycle-test.ps1";
+    _WriteFile(runner, R"PS(param([string]$IntegrationPath)
+$ErrorActionPreference = 'Stop'
+$env:INTELLIGENT_TERMINAL = '1'
+function Global:prompt { 'BASE> ' }
+function Global:PSConsoleHostReadLine { 'input' }
+. $IntegrationPath
+$initial = $function:prompt
 
-    // A module may CHAIN rather than replace: capture the current prompt (ours)
-    // and call it from inside its own. Once adopted, delegating calls back into
-    // us — an unbounded mutual-delegation cycle without this guard.
-    const auto reentryGuard = script.find("if ($Global:__ShellInteg_Rendering)", promptStart);
-    const auto servePrev = script.find("return (& $Global:__ShellInteg_PrevPrompt)", reentryGuard);
-    // With nothing displaced left to serve, contribute an empty string — never
-    // fabricated prompt text. The chaining module renders its own text around
-    // whatever we return.
-    const auto emptyWhenExhausted = script.find("return ''", servePrev);
-    const auto setFlag = script.find("$Global:__ShellInteg_Rendering = $true", emptyWhenExhausted);
-    const auto delegation = script.find("$originalOutput = & $Global:__ShellInteg_OriginalPrompt", setFlag);
-    const auto clearFlag = script.find("finally { $Global:__ShellInteg_Rendering = $false }", delegation);
+function Assert-Prompt {
+    param([string]$Expected)
+    $errorsBefore = $Error.Count
+    $rendered = (prompt *>&1 | Out-String)
+    $visible = ([regex]::Replace($rendered, '\x1b\][^\x07]*\x07', '') -replace '\r?\n', '').Trim()
+    if ($visible -cne $Expected) { throw "Expected '$Expected', got '$visible'" }
+    foreach ($pattern in @('\x1b]133;A\x07', '\x1b]133;B\x07', '\x1b]9;9;', '\x1b]9001;ShellType;')) {
+        if ([regex]::Matches($rendered, $pattern).Count -ne 1) { throw "Missing or duplicate marker: $pattern" }
+    }
+    if ($Error.Count -ne $errorsBefore) { throw 'Prompt rendering introduced an error' }
+    if ($Global:__ShellInteg_Rendering) { throw 'Rendering flag remained set' }
+}
 
-    // The displaced renderer is retained so the chained module still has real
-    // prompt text to wrap.
-    const auto retainPrev = script.find("$Global:__ShellInteg_PrevPrompt = $Global:__ShellInteg_OriginalPrompt");
+function Assert-RearmPreservesPrompt {
+    $before = $function:prompt
+    if ((PSConsoleHostReadLine) -cne 'input') { throw 'ReadLine changed the input' }
+    if ($function:prompt -ne $before) { throw 'Rearm wrapped a restored IT wrapper again' }
+}
 
-    VERIFY_ARE_NOT_EQUAL(std::string::npos, clearFlag);
-    VERIFY_ARE_NOT_EQUAL(std::string::npos, retainPrev);
-    VERIFY_ARE_NOT_EQUAL(std::string::npos, emptyWhenExhausted);
-    VERIFY_IS_TRUE(promptStart < reentryGuard && reentryGuard < servePrev && servePrev < emptyWhenExhausted,
-                   L"reentry must be detected before any rendering work, serve the displaced prompt, then contribute nothing rather than fabricating text");
-    VERIFY_IS_TRUE(setFlag < delegation && delegation < clearFlag,
-                   L"The reentrancy flag must be set around the delegation and cleared in finally");
+Assert-Prompt 'BASE>'
+. $IntegrationPath
+if ($function:prompt -ne $initial) { throw 'Repeated sourcing replaced the wrapper' }
+
+# Exercise the venv save/call/restore/delete lifecycle without requiring Python.
+foreach ($cycle in 1..3) {
+    Copy-Item Function:\prompt Function:\global:_OLD_VIRTUAL_PROMPT
+    New-Variable -Name _PYTHON_VENV_PROMPT_PREFIX -Scope Global -Option ReadOnly -Value 'test-venv'
+    function Global:prompt {
+        Write-Host -NoNewline "($_PYTHON_VENV_PROMPT_PREFIX) "
+        _OLD_VIRTUAL_PROMPT
+    }
+    Assert-Prompt '(test-venv) BASE>'
+    $null = PSConsoleHostReadLine
+    if ($cycle -ne 1) { Assert-Prompt '(test-venv) BASE>' }
+    Copy-Item Function:\_OLD_VIRTUAL_PROMPT Function:\global:prompt
+    Remove-Item Function:\_OLD_VIRTUAL_PROMPT
+    Remove-Variable _PYTHON_VENV_PROMPT_PREFIX -Scope Global -Force
+    Assert-Prompt 'BASE>'
+    Assert-RearmPreservesPrompt
+    if ($function:prompt -ne $initial) { throw 'Did not restore the initial wrapper' }
+}
+
+function Global:prompt { 'THEME> ' }
+$null = PSConsoleHostReadLine
+Assert-Prompt 'THEME>'
+Set-Item Function:\global:prompt $initial
+Assert-Prompt 'BASE>'
+Assert-RearmPreservesPrompt
+
+$Global:SavedPromptA = $function:prompt
+$Global:PromptDepth = 0
+function Global:prompt {
+    $Global:PromptDepth++
+    try {
+        if ($Global:PromptDepth -gt 8) { throw 'Unexpected recursion' }
+        'A[' + (& $Global:SavedPromptA) + ']'
+    }
+    finally { $Global:PromptDepth-- }
+}
+$null = PSConsoleHostReadLine
+Assert-Prompt 'A[BASE> ]'
+$Global:SavedPromptB = $function:prompt
+function Global:prompt {
+    $Global:PromptDepth++
+    try {
+        if ($Global:PromptDepth -gt 8) { throw 'Unexpected recursion' }
+        'B[' + (& $Global:SavedPromptB) + ']'
+    }
+    finally { $Global:PromptDepth-- }
+}
+$null = PSConsoleHostReadLine
+Assert-Prompt 'B[A[BASE> ]]'
+Set-Item Function:\global:prompt $Global:SavedPromptB
+Remove-Variable SavedPromptB -Scope Global
+Assert-Prompt 'A[BASE> ]'
+Assert-RearmPreservesPrompt
+Set-Item Function:\global:prompt $Global:SavedPromptA
+Remove-Variable SavedPromptA -Scope Global
+Assert-Prompt 'BASE>'
+Assert-RearmPreservesPrompt
+
+$module = New-Module -ScriptBlock {
+    $script:Label = 'MODULE> '
+    function Get-TestPrompt { $script:Label }
+    Export-ModuleMember -Function Get-TestPrompt
+}
+Set-Item Function:\global:prompt $module.ExportedFunctions['Get-TestPrompt'].ScriptBlock
+$null = PSConsoleHostReadLine
+Assert-Prompt 'MODULE>'
+
+function Global:prompt { "STATUS:$?" }
+$null = PSConsoleHostReadLine
+$Global:SavedStatusPrompt = $function:prompt
+function Global:prompt { & $Global:SavedStatusPrompt }
+$null = PSConsoleHostReadLine
+$errorsBefore = $Error.Count
+Get-Variable '__MissingStatusTestVariable__' -ErrorAction Ignore
+$rendered = prompt
+if ($rendered -notmatch 'STATUS:False') { throw 'Nested wrapper lost the failure status' }
+if ($Error.Count -ne $errorsBefore) { throw 'Status restoration polluted errors' }
+$null = $true
+$rendered = prompt
+if ($rendered -notmatch 'STATUS:True') { throw 'Nested wrapper lost the success status' }
+
+$Global:PromptCalls = 0
+function Global:prompt {
+    $Global:PromptCalls++
+    throw 'Expected prompt failure'
+}
+$null = PSConsoleHostReadLine
+$null = prompt
+if ($Global:PromptCalls -ne 1 -or $Global:__ShellInteg_Rendering) {
+    throw 'Throwing delegate was repeated or left the rendering flag set'
+}
+Set-Item Function:\global:prompt $initial
+Assert-Prompt 'BASE>'
+Assert-RearmPreservesPrompt
+
+function Global:Get-History { param($Count) throw 'Expected history failure' }
+try {
+    $rendered = prompt
+    if ($rendered -cne 'BASE> ' -or $Global:__ShellInteg_Rendering) { throw 'Fallback rendering failed' }
+}
+finally { Remove-Item Function:\Get-History }
+Assert-Prompt 'BASE>'
+
+Set-Item Function:\global:prompt { 'LOCKED> ' } -Options ReadOnly
+try {
+    $null = PSConsoleHostReadLine
+    if ((prompt) -cne 'LOCKED> ') { throw 'Read-only prompt was changed' }
+}
+finally { Set-Item Function:\global:prompt $initial -Options None -Force }
+Assert-RearmPreservesPrompt
+'passed'
+)PS");
+
+    std::vector<std::wstring> hosts{
+        wil::ExpandEnvironmentStringsW<std::wstring>(L"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+    };
+    if (auto pwsh = Powershell::details::ResolvePwshExecutableFromExplicitPath(); !pwsh.empty())
+    {
+        hosts.emplace_back(std::move(pwsh));
+    }
+    for (const auto& host : hosts)
+    {
+        const auto result = Powershell::details::RunPowerShellCommand(
+            host.c_str(), L"-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + runner.wstring() + L"\" -IntegrationPath \"" + integration.wstring() + L"\"");
+        VERIFY_ARE_EQUAL(DWORD{ ERROR_SUCCESS }, result.error);
+        VERIFY_IS_TRUE(result.launched);
+        VERIFY_IS_FALSE(result.timedOut);
+        if (result.exitCode != 0)
+        {
+            Log::Comment(result.output.c_str());
+        }
+        VERIFY_ARE_EQUAL(DWORD{ 0 }, result.exitCode);
+        VERIFY_ARE_EQUAL(std::wstring{ L"passed" }, result.output);
+    }
+}
+
+void ShellIntegrationTests::PowerShell_PromptLifecycle_RestrictedAndExistingSessions()
+{
+    const auto integration = _scratchDir / ShellIntegrationScriptFileName();
+    _WriteFile(integration, std::string{ "\xef\xbb\xbf" } + ShellIntegrationScriptContent());
+    const auto runner = _scratchDir / L"restricted-prompt-test.ps1";
+    _WriteFile(runner, R"PS(param([string]$IntegrationPath, [switch]$Existing, [switch]$Strict)
+$ErrorActionPreference = 'Stop'
+$env:INTELLIGENT_TERMINAL = '1'
+function Global:prompt { 'BASE> ' }
+function Global:PSConsoleHostReadLine { 'input' }
+function Assert-RestrictedPrompt {
+    param([string]$Expected)
+    $rendered = prompt
+    if (($rendered -replace '\x1b\][^\x07]*\x07', '') -cne $Expected) {
+        throw "Unexpected restricted-language prompt: $rendered"
+    }
+    foreach ($pattern in @('\x1b]133;A\x07', '\x1b]133;B\x07', '\x1b]9;9;', '\x1b]9001;ShellType;')) {
+        if (($rendered -split $pattern).Count -ne 2) { throw "Missing or duplicate marker: $pattern" }
+    }
+    if ($Global:__ShellInteg_Rendering) { throw 'Rendering flag remained set' }
+}
+$original = $function:prompt
+if ($Existing) {
+    $Global:__ShellInteg_Installed = $true
+    $Global:__ShellInteg_Wrapper = $original
+    function Global:__ShellInteg_Rearm {}
+    function Global:PSConsoleHostReadLine { __ShellInteg_Rearm; 'input' }
+}
+$readLine = $function:PSConsoleHostReadLine
+if ($Strict) {
+    Set-StrictMode -Version Latest
+} else {
+    $ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'
+}
+. $IntegrationPath
+$rendered = prompt
+if ($Existing) {
+    if ($function:prompt -ne $original -or $rendered -cne 'BASE> ') { throw 'Changed an older integration' }
+} else {
+    if ($rendered -notmatch '\x1b]133;A\x07' -or
+        $rendered -notmatch 'BASE> \x1b]133;B\x07') { throw 'Lost restricted-language prompt marks' }
+}
+if ($function:PSConsoleHostReadLine -ne $readLine) { throw 'Changed existing ReadLine' }
+if ((PSConsoleHostReadLine) -cne 'input') { throw 'Existing ReadLine failed after sourcing' }
+function Global:prompt { 'REPLACED> ' }
+$replacement = $function:prompt
+if ((PSConsoleHostReadLine) -cne 'input') { throw 'Existing ReadLine changed the input' }
+if ($function:prompt -ne $replacement) { throw 'Unexpected automatic rearm' }
+. $IntegrationPath
+__ShellInteg_Rearm
+if ($Existing) {
+    if ($function:prompt -ne $replacement) { throw 'Rearmed an older session' }
+} else {
+    if ($function:prompt -eq $replacement) { throw 'Manual rearm did not wrap the replacement' }
+    Assert-RestrictedPrompt 'REPLACED> '
+    $sharedWrapper = $function:prompt
+    . $IntegrationPath
+    if ($function:prompt -ne $sharedWrapper) { throw 'Repeated sourcing changed the shared wrapper' }
+    Assert-RestrictedPrompt 'REPLACED> '
+
+    $Global:RestrictedSavedPrompt = $function:prompt
+    $Global:RestrictedPromptDepth = 0
+    $Global:RestrictedPromptCalls = 0
+    function Global:prompt {
+        $Global:RestrictedPromptDepth++
+        $Global:RestrictedPromptCalls++
+        try {
+            if ($Global:RestrictedPromptDepth -gt 8) { throw 'Unexpected prompt recursion' }
+            'CHAIN[' + (& $Global:RestrictedSavedPrompt) + ']'
+        }
+        finally { $Global:RestrictedPromptDepth-- }
+    }
+    . $IntegrationPath
+    Assert-RestrictedPrompt 'CHAIN[REPLACED> ]'
+    if ($Global:RestrictedPromptCalls -ne 1) { throw 'Chained prompt was called more than once' }
+    . $IntegrationPath
+    Assert-RestrictedPrompt 'CHAIN[REPLACED> ]'
+    if ($Global:RestrictedPromptCalls -ne 2) { throw 'Repeated sourcing changed the chained delegate' }
+}
+if ($function:PSConsoleHostReadLine -ne $readLine) { throw 'Re-sourcing replaced the input function' }
+if ((PSConsoleHostReadLine) -cne 'input') { throw 'Existing ReadLine failed after repeated sourcing' }
+if ($Error.Count -ne 0) { throw 'Loading introduced errors' }
+'passed'
+)PS");
+
+    std::vector<std::wstring> hosts{
+        wil::ExpandEnvironmentStringsW<std::wstring>(L"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+    };
+    if (auto pwsh = Powershell::details::ResolvePwshExecutableFromExplicitPath(); !pwsh.empty())
+    {
+        hosts.emplace_back(std::move(pwsh));
+    }
+    for (const auto& host : hosts)
+    {
+        for (const auto arguments : { L"", L" -Existing", L" -Existing -Strict" })
+        {
+            const auto result = Powershell::details::RunPowerShellCommand(
+                host.c_str(), L"-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + runner.wstring() + L"\" -IntegrationPath \"" + integration.wstring() + L"\"" + arguments);
+            VERIFY_ARE_EQUAL(DWORD{ ERROR_SUCCESS }, result.error);
+            VERIFY_IS_TRUE(result.launched);
+            VERIFY_IS_FALSE(result.timedOut);
+            if (result.exitCode != 0)
+            {
+                Log::Comment(result.output.c_str());
+            }
+            VERIFY_ARE_EQUAL(DWORD{ 0 }, result.exitCode);
+            VERIFY_ARE_EQUAL(std::wstring{ L"passed" }, result.output);
+        }
+    }
 }
 
 void ShellIntegrationTests::PowerShell_ScriptContent_RendersFailSafe()
@@ -733,7 +1457,7 @@ void ShellIntegrationTests::PowerShell_ScriptContent_RendersFailSafe()
     const auto normalReturn = script.find("return \"${prefix}${originalOutput}${suffix}\"", renderTry);
     const auto renderCatch = script.find("catch {", normalReturn);
     const auto failSafeFlag = script.find("$Global:__ShellInteg_Rendering = $true", renderCatch);
-    const auto degradeToPrompt = script.find("try { return (& $Global:__ShellInteg_OriginalPrompt) }", failSafeFlag);
+    const auto degradeToPrompt = script.find("try { return (& $__ShellInteg_OriginalPrompt) }", failSafeFlag);
     const auto lastResort = script.find("return ''", degradeToPrompt);
     const auto failSafeClear = script.find("finally { $Global:__ShellInteg_Rendering = $false }", lastResort);
 
@@ -744,7 +1468,7 @@ void ShellIntegrationTests::PowerShell_ScriptContent_RendersFailSafe()
                        failSafeFlag < degradeToPrompt &&
                        degradeToPrompt < lastResort &&
                        lastResort < failSafeClear,
-                   L"The fail-safe must hold the reentrancy flag while degrading, or an adopted chaining prompt recurses to the call-depth limit");
+                   L"The fail-safe must hold the rendering flag so nested wrappers do not emit marks");
 
     // This wrapper must never invent visible prompt text. When the wrapped
     // prompt itself throws there is nothing to show, so it returns an empty
@@ -759,7 +1483,7 @@ void ShellIntegrationTests::PowerShell_ScriptContent_RendersFailSafe()
     // caught at the delegation itself, so it cannot escape to the outer catch
     // and be run a second time — which would duplicate any side effects the
     // user's prompt has (git calls, logging, its own error reporting).
-    const auto delegation = script.find("try     { $originalOutput = & $Global:__ShellInteg_OriginalPrompt }", promptStart);
+    const auto delegation = script.find("try     { $originalOutput = & $__ShellInteg_OriginalPrompt }", promptStart);
     const auto delegationCatch = script.find("catch   { $originalOutput = '' }", delegation);
 
     VERIFY_ARE_NOT_EQUAL(std::string::npos, delegationCatch,
@@ -807,6 +1531,49 @@ void ShellIntegrationTests::Install_ProfileWithoutBlock_AppendsBlockPreservesOri
     VERIFY_IS_TRUE(contents.rfind(original, 0) == 0, L"Original content must remain at start of file");
     VERIFY_IS_TRUE(_Contains(contents, kShellIntegrationBlockOpenMarker));
     VERIFY_IS_TRUE(_Contains(contents, kShellIntegrationBlockCloseMarker));
+}
+
+void ShellIntegrationTests::Install_LeavesAuthenticodeSignedPowerShellProfileUntouched()
+{
+    const auto profile = _ProfilePath();
+    const std::string original =
+        "Set-Alias ll Get-ChildItem\r\n"
+        "# SIG # Begin signature block\r\n"
+        "# MIIC...signature-data...\r\n"
+        "# SIG # End signature block\r\n";
+    _WriteFile(profile, original);
+
+    const auto result = Install(profile.wstring());
+    VERIFY_IS_FALSE(result.success);
+    VERIFY_ARE_EQUAL(std::wstring{ L"Refusing to modify an Authenticode-signed PowerShell profile" },
+                     result.errorMessage);
+    VERIFY_ARE_EQUAL(original, _ReadFile(profile));
+    VERIFY_IS_FALSE(std::filesystem::exists(profile.parent_path() / ShellIntegrationScriptFileName()));
+}
+
+void ShellIntegrationTests::Install_LeavesBomEncodedAuthenticodeSignedPowerShellProfileUntouched()
+{
+    const auto profile = _ProfilePath();
+    const std::string utf8Original =
+        "Set-Alias ll Get-ChildItem\r\n"
+        "# SIG # Begin signature block\r\n"
+        "# MIIC...signature-data...\r\n"
+        "# SIG # End signature block\r\n";
+    for (const auto codeUnitSize : { size_t{ 2 }, size_t{ 4 } })
+    {
+        for (const auto littleEndian : { true, false })
+        {
+            const auto original = _EncodeAsciiWithBom(utf8Original, codeUnitSize, littleEndian);
+            _WriteFile(profile, original);
+
+            const auto result = Install(profile.wstring());
+            VERIFY_IS_FALSE(result.success);
+            VERIFY_ARE_EQUAL(std::wstring{ L"Refusing to modify an Authenticode-signed PowerShell profile" },
+                             result.errorMessage);
+            VERIFY_ARE_EQUAL(original, _ReadFile(profile));
+            VERIFY_IS_FALSE(std::filesystem::exists(profile.parent_path() / ShellIntegrationScriptFileName()));
+        }
+    }
 }
 
 void ShellIntegrationTests::Install_PreservesCrlfFromExistingProfile()
@@ -869,6 +1636,35 @@ void ShellIntegrationTests::Install_IdempotentWhenAlreadyInstalled()
     VERIFY_ARE_EQUAL(firstContents, _ReadFile(profile));
 }
 
+void ShellIntegrationTests::Install_RelocatesExistingBlockAfterPromptRenderer()
+{
+    const auto profile = _ProfilePath();
+    VERIFY_IS_TRUE(Install(profile.wstring()).success);
+
+    auto contents = _ReadFile(profile);
+    contents += "oh-my-posh init pwsh | Invoke-Expression\n";
+    _WriteFile(profile, contents);
+
+    const auto result = Install(profile.wstring());
+    VERIFY_IS_TRUE(result.success);
+    VERIFY_IS_FALSE(result.alreadyInstalled);
+
+    const auto relocated = _ReadFile(profile);
+    const auto promptRenderer = relocated.find("oh-my-posh init pwsh | Invoke-Expression");
+    const auto block = relocated.find(kShellIntegrationBlockOpenMarker);
+    const auto close = relocated.find(kShellIntegrationBlockCloseMarker, block);
+    VERIFY_ARE_NOT_EQUAL(std::string::npos, promptRenderer);
+    VERIFY_ARE_NOT_EQUAL(std::string::npos, block);
+    VERIFY_ARE_NOT_EQUAL(std::string::npos, close);
+    VERIFY_IS_TRUE(promptRenderer < block, L"PowerShell integration must load after prompt renderers");
+    VERIFY_IS_TRUE(std::all_of(
+        relocated.begin() + close + kShellIntegrationBlockCloseMarker.size(),
+        relocated.end(),
+        [](const char ch) {
+            return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+        }));
+}
+
 void ShellIntegrationTests::Install_ReinstallsWhenScriptMissingButBlockMatches()
 {
     const auto profile = _ProfilePath();
@@ -885,7 +1681,7 @@ void ShellIntegrationTests::Install_ReinstallsWhenScriptMissingButBlockMatches()
     VERIFY_IS_TRUE(std::filesystem::exists(scriptPath));
 }
 
-void ShellIntegrationTests::Install_RewritesLegacyDotSourceLineInPlace()
+void ShellIntegrationTests::Install_RewritesLegacyDotSourceLineAtEnd()
 {
     const auto profile = _ProfilePath();
     const std::string original =
@@ -903,10 +1699,9 @@ void ShellIntegrationTests::Install_RewritesLegacyDotSourceLineInPlace()
     VERIFY_IS_TRUE(_Contains(contents, kShellIntegrationBlockOpenMarker));
     VERIFY_IS_TRUE(_Contains(contents, "Set-Alias ll"), L"Surrounding user content preserved");
     VERIFY_IS_TRUE(_Contains(contents, "Write-Host 'tail'"), L"Trailing user content preserved");
-    // The block should be in the middle, not at the end of the file.
     const auto blockPos = contents.find(kShellIntegrationBlockOpenMarker);
     const auto tailPos = contents.find("Write-Host 'tail'");
-    VERIFY_IS_TRUE(blockPos < tailPos, L"In-place rewrite — block stays where legacy line was");
+    VERIFY_IS_TRUE(tailPos < blockPos, L"PowerShell integration must load after all user profile content");
 }
 
 void ShellIntegrationTests::Install_UpgradesWhenBlockReferencesOlderScriptVersion()
@@ -944,6 +1739,32 @@ void ShellIntegrationTests::Install_UpgradesWhenBlockReferencesOlderScriptVersio
     const auto scriptPath = profile.parent_path() / ShellIntegrationScriptFileName();
     VERIFY_IS_TRUE(std::filesystem::exists(scriptPath), L"Current-version script must be written on upgrade");
     VERIFY_IS_TRUE(_Contains(_ReadFile(scriptPath), "9001"), L"Upgraded script must emit OSC 9001;ShellType");
+}
+
+void ShellIntegrationTests::Install_UpgradesEarlierResumeScript()
+{
+    const auto profile = _ProfilePath();
+    const auto currentName = til::u16u8(ShellIntegrationScriptFileName());
+    const std::string oldName{ "shell-integration_v10.ps1" };
+    auto oldBlock = BuildShellIntegrationBlock(L"PowerShell", "\n");
+    const auto namePos = oldBlock.find(currentName);
+    VERIFY_ARE_NOT_EQUAL(std::string::npos, namePos);
+    oldBlock.replace(namePos, currentName.size(), oldName);
+    const std::string userContent{ "Set-Alias ll Get-ChildItem\n" };
+    _WriteFile(profile, userContent + oldBlock + "\n");
+    _WriteFile(profile.parent_path() / oldName, "# earlier resume script without Antigravity support\n");
+
+    const auto result = Install(profile.wstring());
+    VERIFY_IS_TRUE(result.success);
+    VERIFY_IS_FALSE(result.alreadyInstalled);
+    VERIFY_IS_TRUE(_ReadFile(profile).starts_with(userContent));
+    VERIFY_IS_FALSE(_Contains(_ReadFile(profile), oldName));
+    VERIFY_ARE_EQUAL(ShellIntegrationScriptContent(),
+                     _ReadFile(profile.parent_path() / ShellIntegrationScriptFileName()));
+
+    const auto repeated = Install(profile.wstring());
+    VERIFY_IS_TRUE(repeated.success);
+    VERIFY_IS_TRUE(repeated.alreadyInstalled);
 }
 
 void ShellIntegrationTests::Install_OverwritesOrphanOpenMarker()
@@ -1043,6 +1864,43 @@ void ShellIntegrationTests::Uninstall_ProfileWithoutBlock_NoOp()
     VERIFY_IS_TRUE(r.success);
     VERIFY_IS_TRUE(r.alreadyInstalled);
     VERIFY_ARE_EQUAL(original, _ReadFile(profile));
+}
+
+void ShellIntegrationTests::Uninstall_LeavesSignedPowerShellProfilesUntouched()
+{
+    const auto profile = _ProfilePath();
+    const auto script = profile.parent_path() / ShellIntegrationScriptFileName();
+    const std::string scriptContents = "integration script sentinel";
+    _WriteFile(script, scriptContents);
+
+    const auto integrationBlock = BuildShellIntegrationBlock(L"PowerShell", "\r\n");
+    const std::string utf8Original =
+        "Set-Alias ll Get-ChildItem\r\n" + integrationBlock +
+        "\r\n# SIG # Begin signature block\r\n"
+        "# MIIC...signature-data...\r\n"
+        "# SIG # End signature block\r\n";
+    const std::wstring expectedError{
+        L"Automatic shell integration removal was skipped: Refusing to modify an Authenticode-signed PowerShell profile"
+    };
+    std::vector<std::string> signedProfiles{ utf8Original };
+    for (const auto codeUnitSize : { size_t{ 2 }, size_t{ 4 } })
+    {
+        for (const auto littleEndian : { true, false })
+        {
+            signedProfiles.emplace_back(_EncodeAsciiWithBom(utf8Original, codeUnitSize, littleEndian));
+        }
+    }
+
+    for (const auto& original : signedProfiles)
+    {
+        _WriteFile(profile, original);
+
+        const auto result = Uninstall(profile.wstring());
+        VERIFY_IS_FALSE(result.success);
+        VERIFY_ARE_EQUAL(expectedError, result.errorMessage);
+        VERIFY_ARE_EQUAL(original, _ReadFile(profile));
+        VERIFY_ARE_EQUAL(scriptContents, _ReadFile(script));
+    }
 }
 
 void ShellIntegrationTests::Uninstall_StripsModernBlockCleanly()

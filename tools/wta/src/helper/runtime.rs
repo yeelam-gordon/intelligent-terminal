@@ -118,7 +118,7 @@ pub(super) async fn run_default_tui_over_pipe(
     let agent_source = crate::agent_source::AgentSource::from_wire(
         config.agent_source.as_deref(),
         config.agent_wsl_distro.as_deref(),
-    );
+    )?;
     config.agent_source_cwd =
         crate::agent_source::resolve_source_cwd(&agent_source, config.agent_source_cwd.as_deref())
             .await;
@@ -329,6 +329,7 @@ async fn run_acp_tui_mode(
     )?;
     terminal.show_cursor()?;
     restore_guard.disarm();
+    crate::agent_pane_origin::flush_agent_pane_origins().await;
 
     if let Err(e) = result {
         // This is the real exit point for a TUI/helper failure (connection
@@ -394,7 +395,7 @@ async fn run_acp_app(
     let agent_source = crate::agent_source::AgentSource::from_wire(
         config.agent_source.as_deref(),
         config.agent_wsl_distro.as_deref(),
-    );
+    )?;
     let agent_source_cwd = config.agent_source_cwd.clone();
     // One helper-owned policy state is shared by the App reducer and every
     // ACP client connection so settings and policy hot reloads take effect
@@ -779,7 +780,9 @@ async fn run_acp_app(
                         master_ext_rx,
                         shell_mgr_for_pipe,
                         wt_connected,
-                        false, // post_login_reconnect: first connection, no authenticate needed
+                        false, // first connection; first-login authentication is an explicit UI action
+                        false, // initial startup never resets the retry budget
+                        None,
                         proposal_channels_for_pipe,
                     )
                     .await
@@ -843,11 +846,9 @@ async fn run_acp_app(
             // in App::handle_event) without restarting the agent pane. The
             // executor snapshots it per choice; the App rebuilds it on change.
             let delegate_agents = Arc::new(std::sync::Mutex::new(
-                crate::coordinator::default_delegate_agent_runtimes(
-                    config.delegate_agent.as_deref(),
-                    Some(config.agent.as_str()),
-                    config.delegate_model.as_deref(),
-                ),
+                vec![config
+                    .resolve_delegate_runtime()
+                    .context("failed to resolve configured delegate provider")?],
             ));
             tokio::spawn(crate::coordinator::run_recommendation_executor(
                 recommendation_rx,
@@ -858,6 +859,8 @@ async fn run_acp_app(
 
             let autofix_enabled = !config.no_autofix;
             let mut app_state = app::App::new(prompt_tx, recommendation_tx, permission_tx, new_session_tx, load_session_tx, drop_session_tx, rename_session_tx, restart_tx, master_ext_tx, debug_capture_enabled, wt_connected, autofix_enabled, Arc::clone(&shell_mgr), Arc::clone(&yolo_state));
+            app_state.autofix_policy_state = config.autofix_policy_state;
+            app_state.render_agent_markdown = !config.no_agent_markdown;
             app_state.set_proposal_channels(Arc::clone(&proposal_channels));
             app_state.set_allowed_agent_ids(config.allowed_agent_ids.clone());
             app_state.set_initial_yolo_control_owner(
@@ -1169,6 +1172,7 @@ async fn run_acp_app(
                     selected_index: 0,
                     preflight: app::PreflightResult {
                         agent_id: String::new(),
+                        acp_bootstrap_available: false,
                         display_name: String::new(),
                         cli_status: app::CheckStatus::Skipped,
                         cli_path: None,

@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <format>
 #include <iterator>
 #include <string>
 #include <sstream>
@@ -16,6 +18,7 @@
 
 #include <Windows.h>
 #include <json/json.h>
+#include "../../cascadia/inc/AgentSessionId.h"
 
 namespace wtcli
 {
@@ -97,7 +100,6 @@ namespace wtcli
         return result;
     }
 
-
     // Build the standard JSON envelope the COM server expects for an
     // `agent_event`. The caller provides the event name, an optional JSON
     // object string containing extra params, and the source pane Guid; this
@@ -170,8 +172,7 @@ namespace wtcli
     inline constexpr size_t kMaxHookEventChars = 8192;
 
     // Per-field ceiling applied when an event overflows `kMaxHookEventChars`.
-    // Sized so the reduced payload is always well under budget even if every
-    // retained member is at its limit (7 strings + 3 nested = 5 KB of values).
+    // Clamp retained strings while preserving scalar routing metadata.
     inline constexpr size_t kMaxRetainedFieldChars = 512;
 
     // Members of the hook payload that WTA reads, and the members it reads out
@@ -180,13 +181,19 @@ namespace wtcli
     // fails if they drift.
     inline constexpr const char* kConsumedPayloadKeys[] = {
         "cwd",
+        "new_cwd",
+        "title",
         "tool_name",
         "toolName",
         "tool_input",
         "message",
         "notification_type",
+        "notificationType",
+        "timestamp",
         "reason",
         "error",
+        "pane_owner",
+        "running",
     };
     inline constexpr const char* kConsumedToolInputKeys[] = {
         "question",
@@ -235,6 +242,15 @@ namespace wtcli
             {
                 reduced[key] = ClampUtf8(member.asString(), kMaxRetainedFieldChars);
             }
+            else if (member.isBool() &&
+                     (std::string_view{ key } == "pane_owner" || std::string_view{ key } == "running"))
+            {
+                reduced[key] = member;
+            }
+            else if (member.isUInt64() && std::string_view{ key } == "timestamp")
+            {
+                reduced[key] = member;
+            }
             else if (member.isObject())
             {
                 // `tool_input` is the only structurally-consumed member; project
@@ -256,6 +272,30 @@ namespace wtcli
             }
         }
         return reduced;
+    }
+
+    inline void ApplyAgentHookPaneCwd(Json::Value& payload, const Json::Value& pane, const bool wsl)
+    {
+        const auto current = payload.get("cwd", Json::Value{});
+        if ((current.isString() && !current.asString().empty()) || !pane.isObject())
+        {
+            return;
+        }
+        const auto cwd = pane.get("cwd", Json::Value{});
+        if (!cwd.isString())
+        {
+            return;
+        }
+        const auto path = cwd.asString();
+        const auto posix = path.starts_with('/') && !path.starts_with("//");
+        const auto drive = path.size() >= 3 &&
+                           ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
+                           path[1] == ':' && (path[2] == '\\' || path[2] == '/');
+        const auto unc = path.size() > 2 && (path.starts_with("\\\\") || path.starts_with("//"));
+        if (wsl ? posix : drive || unc)
+        {
+            payload["cwd"] = cwd;
+        }
     }
 
     // Build an agent hook event directly from the hook JSON delivered on stdin.
@@ -303,6 +343,80 @@ namespace wtcli
         if (!payload.isNull() && !payload.isObject())
         {
             payload = Json::Value{ Json::nullValue };
+        }
+
+        auto normalizedCli = cliSource;
+        std::transform(normalizedCli.begin(), normalizedCli.end(), normalizedCli.begin(), [](const unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+        });
+        auto outgoingEvent = eventType;
+        if (normalizedCli == "antigravity")
+        {
+            if (!payload.isObject())
+            {
+                return false;
+            }
+            const auto conversationId = payload.get("conversationId", Json::Value{});
+            const auto transcriptPath = payload.get("transcriptPath", Json::Value{});
+            if (!conversationId.isString() ||
+                !::Microsoft::Terminal::AgentSessionId::IsSafeForCliResume(std::string_view{ conversationId.asString() }) ||
+                !transcriptPath.isString())
+            {
+                return false;
+            }
+            auto transcript = transcriptPath.asString();
+            std::replace(transcript.begin(), transcript.end(), '\\', '/');
+            std::transform(transcript.begin(), transcript.end(), transcript.begin(), [](const unsigned char ch) {
+                return static_cast<char>(std::tolower(ch));
+            });
+            // The shared plugin directory also serves IDE frontends without a CLI pane.
+            if (transcript.find("/antigravity-cli/") == std::string::npos)
+            {
+                return false;
+            }
+
+            Json::Value normalized{ Json::objectValue };
+            normalized["session_id"] = conversationId;
+            const auto workspaces = payload.get("workspacePaths", Json::Value{});
+            if (workspaces.isArray() && !workspaces.empty() && workspaces[0].isString())
+            {
+                normalized["cwd"] = workspaces[0];
+            }
+            if (eventType == "agent.stop")
+            {
+                const auto error = payload.get("error", Json::Value{});
+                if (error.isString() && !error.asString().empty())
+                {
+                    outgoingEvent = "agent.error";
+                    normalized["error"] = error;
+                }
+                else
+                {
+                    const auto idle = payload.get("fullyIdle", Json::Value{});
+                    if (!idle.isBool() || !idle.asBool())
+                    {
+                        return false;
+                    }
+                }
+            }
+            if (eventType == "agent.tool.starting")
+            {
+                const auto tool = payload.get("toolCall", Json::Value{});
+                if (tool.isObject())
+                {
+                    const auto name = tool.get("name", Json::Value{});
+                    const auto arguments = tool.get("args", Json::Value{});
+                    if (name.isString())
+                    {
+                        normalized["tool_name"] = name;
+                    }
+                    if (arguments.isObject())
+                    {
+                        normalized["tool_input"] = arguments;
+                    }
+                }
+            }
+            payload = std::move(normalized);
         }
 
         std::string agentSessionId = environmentSessionId;
@@ -393,6 +507,7 @@ namespace wtcli
                 "user_input",
                 "prompt_user",
                 "clarification_request",
+                "question",
             };
             const auto isUserInputTool = std::any_of(
                 std::begin(userInputTools),
@@ -406,9 +521,9 @@ namespace wtcli
         }
 
         Json::Value params;
-        params["cli_source"] = cliSource;
+        params["cli_source"] = normalizedCli == "antigravity" ? normalizedCli : cliSource;
         params["agent_session_id"] = agentSessionId;
-        params["event"] = eventType;
+        params["event"] = outgoingEvent;
         params["pane_id"] = paneId;
         params["payload"] = payload;
 
@@ -454,6 +569,66 @@ namespace wtcli
 
         outEvt = std::move(event);
         return true;
+    }
+
+    enum class ListenEventFormatResult
+    {
+        Unchanged,
+        Normalized,
+        InvalidJson,
+        InvalidTimestamp,
+    };
+
+    // Only JSON listen output normalizes hook timestamps; broadcasts stay raw.
+    // formattedJson is populated only when the result is Normalized.
+    inline ListenEventFormatResult FormatListenEvent(
+        const std::string& eventJson,
+        const bool jsonMode,
+        std::string& formattedJson)
+    {
+        if (!jsonMode)
+        {
+            return ListenEventFormatResult::Unchanged;
+        }
+
+        Json::Value event;
+        Json::CharReaderBuilder reader;
+        std::string errors;
+        std::istringstream stream{ eventJson };
+        if (!Json::parseFromStream(reader, stream, &event, &errors))
+        {
+            return ListenEventFormatResult::InvalidJson;
+        }
+
+        const auto& envelope = event;
+        if (!envelope.isObject() || envelope["method"] != "agent_event" ||
+            !envelope["params"].isObject() || !envelope["params"]["payload"].isObject())
+        {
+            return ListenEventFormatResult::Unchanged;
+        }
+        const auto& timestamp = envelope["params"]["payload"]["timestamp"];
+        if (timestamp.isNull() || timestamp.isString())
+        {
+            return ListenEventFormatResult::Unchanged;
+        }
+        if (!timestamp.isInt64())
+        {
+            return ListenEventFormatResult::InvalidTimestamp;
+        }
+
+        using namespace std::chrono;
+        constexpr auto firstMillisecond = duration_cast<milliseconds>(sys_days{ year{ 0 } / January / 1 }.time_since_epoch()).count();
+        constexpr auto endMillisecond = duration_cast<milliseconds>(sys_days{ year{ 10000 } / January / 1 }.time_since_epoch()).count();
+        const auto value = timestamp.asInt64();
+        if (value < firstMillisecond || value >= endMillisecond)
+        {
+            return ListenEventFormatResult::InvalidTimestamp;
+        }
+        event["params"]["payload"]["timestamp"] = std::format("{:%FT%TZ}", sys_time<milliseconds>{ milliseconds{ value } });
+        Json::StreamWriterBuilder writer;
+        writer["indentation"] = "";
+        formattedJson = Json::writeString(writer, event);
+        return ListenEventFormatResult::Normalized;
     }
 
     // Check whether an event JSON string passes the session_id and event type
@@ -511,16 +686,27 @@ namespace wtcli
 
         if (!eventTypeFilter.empty())
         {
-            auto eventType = ev["params"].get("event", "").asString();
-            if (eventTypeFilter.back() == '*')
-            {
-                auto prefix = eventTypeFilter.substr(0, eventTypeFilter.size() - 1);
-                if (eventType.substr(0, prefix.size()) != prefix)
+            const auto matches = [&](const std::string_view candidate) {
+                if (eventTypeFilter.back() == '*')
                 {
-                    return false;
+                    const auto prefix = std::string_view{ eventTypeFilter }.substr(0, eventTypeFilter.size() - 1);
+                    return candidate.starts_with(prefix);
                 }
+                return candidate == eventTypeFilter;
+            };
+            const auto& methodValue = ev["method"];
+            if (!methodValue.isString())
+            {
+                return false;
             }
-            else if (eventType != eventTypeFilter)
+            const auto method = methodValue.asString();
+            auto matched = matches(method);
+            if (!matched && method == "agent_event")
+            {
+                const auto& subtype = ev["params"]["event"];
+                matched = subtype.isString() && matches(subtype.asString());
+            }
+            if (!matched)
             {
                 return false;
             }

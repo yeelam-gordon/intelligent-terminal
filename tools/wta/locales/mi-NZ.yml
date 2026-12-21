@@ -8,9 +8,13 @@ setup.title.sign_in: "Me takiuru"
 # %{agent} is replaced with the agent display name at runtime.
 setup.subtitle.copilot_missing: "Kaore to agent \"%{agent}\" i tautahia. Whaia nga hipanga i raro nei ki te tauta. Ki te huri agent, haere ki Iho Atamai Settings > Agent."
 setup.subtitle.agent_missing: "Kaore to agent \"%{agent}\" i tautahia. Tautahia ano a ringa, katahi ka ngana ano. Ki te huri agent, haere ki Iho Atamai Settings > Agent."
-setup.subtitle.copilot_auth: "Me whakamanatu to agent \"%{agent}\". Whaia nga hipanga i raro nei ki te takiuru. Ki te huri agent, haere ki Iho Atamai Settings > Agent."
-setup.subtitle.agent_auth: "Me whakamanatu to agent \"%{agent}\". Takiuru mā te agent, kātahi ka kōwhiria \"Kua takiuru au\" i raro. Ki te huri agent, haere ki Iho Atamai Settings > Agent."
+setup.subtitle.authentication_required: "Me whakamotuhēhē tō agent \"%{agent}\"."  # Shared AI-agent auth intro; %{agent} is the display name. May stand alone; when available, a space and flow-specific guidance follow.
+setup.auth.sign_in: "Whāia ngā hipanga i raro nei ki te takiuru."  # Shared guidance for device login and initial protocol SignIn; follows the auth intro.
+setup.auth.external_sign_in: "Takiuru mā te agent, kātahi ka kōwhiria \"Kua takiuru au\" i raro."  # External-agent sign-in, then the setup.option.retry_auth confirmation; follows the auth intro.
+setup.auth.select_method: "Kōwhiria he tikanga takiuru hei haere tonu i konei."  # Shown only inside the actual sign-in method picker; follows the auth intro.
+setup.auth.switch_agent: "Ki te huri agent, haere ki Iho Atamai Settings > Agent."  # Shared auth guidance; "Agent" names the selector on the Settings "Agents" page, not the navigation label. {Locked="Settings","Agent"}
 setup.subtitle.connection_failed: "Kāore i taea te tīmata i a %{agent}."
+setup.subtitle.acp_missing: "Kāore anō kia tāutatia te tūmau ACP mō %{agent}. Ka tāutatia aunoatia."  # Shown when the ordinary CLI exists but its separate ACP server is missing. %{agent} is the AI agent display name. {Locked="ACP"}
 
 # {Locked=qps-ploc,qps-ploca,qps-plocm}
 
@@ -22,6 +26,7 @@ setup.option.retry_auth: "Kua takiuru au — ngana anō ki te hono"
 setup.option.retry_connection: "Ngana anō ki te hono"
 setup.status.installing: "E tauta ana..."
 setup.status.installing_copilot_cli: "Kei te tāuta i a GitHub Copilot CLI"
+setup.status.installing_acp: "Kei te tāuta i te ACP mō %{agent}"  # Busy status while downloading and preparing the separate ACP server; %{agent} is the AI agent display name. {Locked="ACP"}
 setup.status.connecting_agent: "Kei te hono ki %{agent}"
 setup.status.install_failed: "I rahua te tauta: "
 setup.status.installing_winget: " E tauta ana ma winget..."
@@ -43,6 +48,11 @@ auth.enterprise_domain_label: "  Rohe Enterprise: "
 auth.enterprise_hint_footer: "  Enter hei takiuru · Esc mō github.com"  # {Locked="Enter","Esc","github.com"}
 auth.login_failed_help_enterprise: "  Pēhia Enter hei ngana anō, Esc rānei mō github.com. Ngā take noa: he rohe kua hē te patopato, kāore rānei e taea te toro, he waehere kua mōnehu, kāore rānei he urunga Copilot ki taua kaihautū."  # {Locked="Enter","Esc","github.com","Copilot"}
 auth.login_failed_help_default: "  Pēhia Enter hei ngana anō, Esc rānei hei hoki whakamuri."  # {Locked="Enter","Esc"}
+auth.browser_wait_hint: "Whakaotia te takiuru i tō tirotiro. Pēhia te Esc hei whakakore i te tatari."  # Browser sign-in progress; Esc cancels waiting. {Locked="Esc"}
+auth.browser_link_hint: "Kāore te tirotiro i tuwhera? Whakamahia tēnei hononga takiuru. O: whakatuwhera · Y: tārua."  # Manual fallback for the current sign-in URL; keyboard actions. {Locked="O","Y"}
+auth.browser_open_failed: "Kāore i taea te whakatuwhera i te tirotiro. Whakatuwheratia te hononga takiuru ā-ringa."  # Keep waiting for authorization after the default browser fails.
+auth.browser_copy_failed: "Kāore i taea te tārua i te hononga takiuru. Tīpakohia, ā, tāruatia ā-ringa."  # Clipboard failure; the displayed current sign-in URL remains usable.
+auth.failure_wait_timeout: "Kāore te takiuru i oti i te wā tika. Whakamātauria anō ina reri koe."  # Sign-in wait timeout; the user can retry later.
 
 # ── Chat view (src/ui/chat.rs) ──────────────────────────────────────────────
 chat.activity_thinking: "E whakaaro ana..."
@@ -116,19 +126,52 @@ agent.install.launch_failed: "I rahua te whakarewa i a winget: %{error}"
 agent.install.winget_exited: "I puta ohorere a winget: %{error}"
 agent.install.winget_failed_code: "I rahua te tauta winget (waehere putanga %{code})"
 agent.install.unsupported: "Kaore e tautokohia te tauta aunoa mo %{agent}"
+agent.install.acp_failed: "Kāore i taea te tāuta i te tūmau ACP mō %{agent}: %{error}"  # Installation failure; %{agent} is the AI agent display name and %{error} is a diagnostic description. {Locked="ACP"}
 agent.custom.auth_hint: "Kia mohio kua tautahia a %{name} a kei runga i to PATH."  # {Locked="PATH"}
 
 # ── Agents view (src/ui/agents_view.rs) ─────────────────────────────────────
 agents.loading: "E uta ana..."
 # {Locked="Enter","Esc","F5","↑","↓","/"} - key combinations, do not translate
 agents.footer_hint: "(↑ ↓ ki te whakatere • Enter ki te whakarewa wahanga • Esc ki te puta • F5 ki te whakahou • / ki te rapu)"
-agents.status.active: "Hohe"
+agents.status.active: "E mahi ana"
 agents.status.waiting_for_input: "E tatari ana mo te tauuru"
 agents.status.error: "Hapa"
 agents.status.idle: "Noho noa"
+# Program status: a terminal program has completed work. This is not process exit or connection closure.
+agents.status.completed: "Kua oti"
+# Status badge for a session in use outside Intelligent Terminal's live registrations; detailed activity is not shown.
+agents.status.in_use: "Kei te whakamahia"
 
 # ── Layout welcome hint (src/ui/layout.rs) ──────────────────────────────────
 layout.welcome_hint: "  (Ctrl+Shift+. ki te whakaatu/huna i te papa agent • Ctrl+Shift+/ ki te whakaatu/huna i te wahanga agent)"  # {Locked="Ctrl+Shift+.","Ctrl+Shift+/"}
+
+# ── Prompt queue (agent pane) ───────────────────────────────────────────────
+# Pending input has not been sent to the AI agent.
+queue.header: "Ngā karere kei te tūtira: %{count}"  # Single-line pending count above input; includes user and automatic requests; hidden when empty
+queue.header_one: "Ngā karere kei te tūtira: %{count}"  # Same count indicator when exactly one request is waiting; %{count} is 1
+queue.full: "Kua kī te tūtira. Kua puritia tō tāurunga."
+queue.enqueued: "Kua tāpirihia te karere ki te tūtira."  # Info notification when a user message must wait before being sent to the AI agent
+queue.cancelled: "Kua whakakorea ngā karere %{count} kei te tūtira. Ka taea e koe te tuku karere hōu."  # Info notification when waiting requests are discarded after cancellation, failure, or session reset
+queue.session_busy: "Nō tēnei kōrerorero ngā karere kei te tūtira. Tukuna, mukua rānei aua karere i mua i te huri i te wātū, i te whirihoranga rānei."
+queue.paused_header: "Kua whakatārewatia: %{count} e tatari ana; kāore e tukuna aunoatia"  # Pinned heading: automatic sending is stopped
+queue.recall: "Whakahokia te mea whakamutunga"  # Button: restore the newest pending request to the editor
+queue.send_remaining: "Tukua ngā mea e toe ana"  # Button: resume sending pending requests
+queue.discard: "Mukua ngā mea e toe ana"  # Button: discard pending requests, not the draft or active task
+queue.draft_busy: "Tukuna, whakawāteatia rānei te hukihuki o nāianei i mua i te whakahoki i tētahi tono mai i te tūtira."
+queue.enqueued_paused: "Kua tāpirihia ki te tūtira kua tū. Kōwhiria Tukua ngā mea e toe ana hei tīmata."
+queue.resubmit: "Me tuku anō"  # Prefix: fix evidence expired; recall and submit again
+queue.resume_blocked: "Kāore anō e taea te tuku i ngā tono e tatari ana. Whakatikahia te hononga, whakaotia rānei te pāhekoheko hohe; whakahokia ngā tono whakatika kua mōnehu, ka tuku anō."
+queue.stopped: "Kua whakamutua te tuku aunoa. Kua puritia ngā tono kaiwhakamahi e tatari ana."
+queue.capture_failed: "Kāore i taea te tiaki i te horopaki hapa: %{error}"
+queue.auto: "Whakatika aunoa"  # Label for a queued, automatically requested analysis of a failed shell command
+# Auto-fix diagnostic capture errors for the source terminal pane, shown through queue.capture_failed.
+# Capture collects shell context, working directory and output, not a screenshot. %{pane} is a pane ID.
+queue.snapshot_source_required: "Me āta tohu he papa pūtake hei kohikohi raraunga mō te whakatika aunoa."
+queue.snapshot_source_unavailable: "Kāore te papa pūtake %{pane} mō te whakatika aunoa i te wātea."
+queue.snapshot_shell_unavailable: "Kāore he horopaki anga o te papa pūtake %{pane} mō te whakatika aunoa."
+queue.snapshot_cwd_unavailable: "Kāore he whaiaronga mahi o te papa pūtake %{pane} mō te whakatika aunoa."
+queue.snapshot_output_unavailable: "Kāore he putanga ka taea te pānui o te papa pūtake %{pane} mō te whakatika aunoa."
+queue.snapshot_context_changed: "I huri te whakahau i te papa pūtake %{pane} i mua i te rokirokitanga o tōna horopaki hapa."
 
 # ── Connection state ────────────────────────────────────────────────────────
 # Preparing the AI agent connection, including preflight and reuse of a cached agent.
@@ -266,3 +309,5 @@ system.config_update_failed: "I rahua te updating %{option}: %{error}"
 system.yolo_disable_pending: "kāore anō te kaiwhakarato agent kia whakaū i te tūnga wātū kore-mana motuhake e hiahiatia ana"  # Shown after the localized failure prefix while prompts remain blocked until the AI agent provider confirms that its privileged session mode is off. Provider means an AI agent provider, not a network provider.
 system.provider_command_blocked_by_policy: "%{command}: Kua monoa te whakaaetanga aunoa e te kaupapa here a tō whakahaere."  # {Locked="%{command}"} Shown when AllowAutomaticApproval blocks a provider-advertised privileged command.
 system.model_unknown: "Tauira kāore e mōhiotia %{model} — patohia /model kia kite i te rārangi e wātea ana."  # {Locked="%{model}","/model"}
+
+setup.subtitle.wsl_agent_missing: "Kāore i kitea \"%{agent}\" i te taiao takiuru o %{distro}. Tirohia te tāutanga, PATH me te kōtaha anga o tēnei kaiwhakamahi Linux, kātahi ka whakamātau anō."  # WSL login-shell detection; %{agent} is the agent display name, %{distro} is the Linux distribution name. {Locked="PATH"}
