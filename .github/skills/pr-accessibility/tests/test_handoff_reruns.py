@@ -105,8 +105,10 @@ const run = () => publish(github, context, { env }, {}, name => name === 'node:f
                 display = step_named(job, display_name)
                 # Display requires successful delivery, not a successful diagnostic or downstream job.
                 self.assertEqual("always() && steps.actual-output.outcome == 'success'", display["if"])
-                self.assertEqual(f'cat "Generated Files/$ACCESSIBILITY_RUN/{filename}" >> "$GITHUB_STEP_SUMMARY"',
-                                 display["run"])
+                stage = "Triage" if filename == "triage.md" else "Deep review"
+                self.assertTrue(display["run"].startswith(f"printf '## Accessibility · {stage}\\n\\n**"))
+                self.assertTrue(display["run"].rstrip().endswith(
+                    f'cat "Generated Files/$ACCESSIBILITY_RUN/{filename}" >> "$GITHUB_STEP_SUMMARY"'))
                 self.assertLess(steps.index(check), steps.index(display))
                 self.assertLess(steps.index(display), steps.index(step_named(job, later_step)))
 

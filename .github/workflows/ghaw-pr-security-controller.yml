@@ -135,7 +135,7 @@ jobs:
           set -euo pipefail
           if [ "$NATIVE_BUILDS_SKIPPED" = true ]; then
             echo "applicable=skipped" >> "$GITHUB_OUTPUT"
-            echo "Verified no-build CI; no native evidence to review." >> "$GITHUB_STEP_SUMMARY"
+            printf '## Security · Review\n\n**Native-backed review skipped.** Verified no-build CI; no native evidence to review.\n' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]
@@ -173,9 +173,9 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           if [ "$applicable" != true ]; then
             {
-              echo '## Intelligent Terminal security review'
+              echo '## Security · Review'
               echo
-              echo 'No security-relevant trust-boundary surface was detected by deterministic classification.'
+              echo '**Review skipped.** No security-relevant trust-boundary surface was detected by deterministic classification.'
               echo
               echo '- AI Credits: **0**'
             } >> "$GITHUB_STEP_SUMMARY"
@@ -329,6 +329,7 @@ jobs:
           node .github/skills/pr-security/scripts/security-review.mjs prepare-publication \
             --scope "$RUNNER_TEMP/security-scope.json" --artifacts "$report_dir" \
             --detector-proof "$detector_dir/security-detector-proof.json" --output "$canonical"
+          printf '## Security · Review\n\n**Full source report received — check the PR for publication and commit status.**\n\n' >> "$GITHUB_STEP_SUMMARY"
           cat "$canonical/security-summary.md" >> "$GITHUB_STEP_SUMMARY"
           printf '\n- Internal GHAW run: [%s](%s/%s/actions/runs/%s)\n' \
             "$RUN_ID" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$RUN_ID" >> "$GITHUB_STEP_SUMMARY"
@@ -615,11 +616,12 @@ jobs:
                 title: buildsSkipped ? 'Native-backed review skipped' :
                   notRequired ? 'Review not required' : blocking ? 'Changes required' :
                   completed ? 'Review completed' : 'Security review unavailable',
-                summary: buildsSkipped ? 'Verified no-build CI. No security conclusion is reported; source review is still applicable.' :
+                summary: '## Security · Review\n\n' + (buildsSkipped ? 'Verified no-build CI. No security conclusion is reported; source review is still applicable.' :
                   notRequired ? 'No security-relevant surface; AI review not required.' :
+                  blocking && !completed ? `Publication incomplete. Check pending findings and proposed fixes. [Run diagnostics](${diagnostics}).` :
                   blocking ? 'Review completed with unresolved HIGH findings; changes are required.' :
                   completed ? 'See the published report for findings and proposals.' :
-                  `The optional AI review result is unavailable. No security conclusion is reported. [Run diagnostics](${diagnostics}).`,
+                  `The optional AI review result is unavailable. No security conclusion is reported. [Run diagnostics](${diagnostics}).`),
               },
               details_url: buildsSkipped || notRequired || reviewed ? runUrl : diagnostics,
             });

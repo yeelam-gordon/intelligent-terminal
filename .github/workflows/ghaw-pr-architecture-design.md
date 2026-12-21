@@ -82,9 +82,10 @@ jobs:
             const scope = await prepareReview(github, context);
             core.setOutput('admitted', String(scope.admitted));
             core.setOutput('comparison_base', scope.comparisonBase);
-            await core.summary.addRaw(`Architecture/design admission: ${scope.relevantLines} relevant added+deleted lines, ${scope.relevantFiles} files.\n\n` +
-              (scope.admitted ? 'Source review admitted; size alone is not a finding.' :
-                'Below size threshold: inference and publication skipped. This is not a clean design assessment. AI review credits: 0.')).write();
+            await core.summary.addRaw('## Architecture and design · Admission\n\n' +
+              (scope.admitted ? '**Eligible for source review; size alone is not a finding.**' :
+                '**Below size threshold: inference and publication skipped.** This is not a clean design assessment. AI review credits: 0.') +
+              `\n\n${scope.relevantLines} relevant added+deleted lines, ${scope.relevantFiles} files.`).write();
             if (!scope.admitted) return;
             const pr = context.payload.pull_request;
             execFileSync('git', ['-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential',
@@ -93,7 +94,7 @@ jobs:
             const plan = await planReview(github, context, core, { workflow: 'ghaw-pr-architecture-design',
               number: pr.number, base: scope.comparisonBase, head: pr.head.sha });
             if (plan.mode === 'skip') await core.summary.addRaw(
-              'No in-scope changes since the completed review. Prior verdict retained. AI review credits: 0.').write();
+              '## Architecture and design · Review\n\n**AI review skipped. Prior verdict retained.** No in-scope changes since the completed review. AI review credits: 0.').write();
 
   activation:
     needs: [prepare]

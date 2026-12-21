@@ -553,7 +553,9 @@ post-steps:
         --producer-outcome "$PRODUCER_OUTCOME" --safe-outputs "$GH_AW_SAFE_OUTPUTS"
   - name: Display delivered deep review
     if: always() && steps.actual-output.outcome == 'success'
-    run: cat "Generated Files/$ACCESSIBILITY_RUN/deep-summary.md" >> "$GITHUB_STEP_SUMMARY"
+    run: |
+      printf '## Accessibility · Deep review\n\n**Draft only — validation and publication are pending.**\n\n' >> "$GITHUB_STEP_SUMMARY"
+      cat "Generated Files/$ACCESSIBILITY_RUN/deep-summary.md" >> "$GITHUB_STEP_SUMMARY"
 
   - name: Remove verified framework configuration changes
     shell: bash

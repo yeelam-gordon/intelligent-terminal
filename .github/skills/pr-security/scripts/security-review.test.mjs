@@ -160,6 +160,9 @@ test('controller reports execution status on the admitted PR commit, not the wor
     assert.equal(calls[0].head_sha, HEAD);
     assert.equal(calls[1].check_run_id, 1234);
     assert.equal(calls[1].conclusion, expected);
+    assert.ok(calls[1].output.summary.startsWith('## Security · Review\n\n'));
+    if (expected === 'failure' && report !== 'success')
+      assert.match(calls[1].output.summary, /Publication incomplete/);
     assert(calls[0].details_url.endsWith('/actions/runs/456'));
     const diagnosticRun = process.env.DIAGNOSTIC_RUN_URL ? '789' : '456';
     assert(calls[1].details_url.endsWith(`/actions/runs/${expected === 'neutral' ? diagnosticRun : '456'}`));

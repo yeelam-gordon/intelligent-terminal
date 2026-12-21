@@ -226,6 +226,7 @@ jobs:
           cp "$proposal/security-ci-warning-dispositions.json" "$final/security-ci-warning-dispositions.json"
           git diff --no-ext-diff --no-textconv --binary --full-index HEAD > "$final/security-repair.patch"
           cmp "$proposal/security-repair.patch" "$final/security-repair.patch"
+          printf '## Security · Review\n\n**Draft only — detection and publication are pending.**\n\n' >> "$GITHUB_STEP_SUMMARY"
           cat "$final/security-summary.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload final trusted security artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a

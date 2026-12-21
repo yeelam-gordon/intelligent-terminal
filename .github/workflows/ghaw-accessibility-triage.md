@@ -86,7 +86,9 @@ post-steps:
         --producer-outcome "$PRODUCER_OUTCOME" --safe-outputs "$GH_AW_SAFE_OUTPUTS"
   - name: Display delivered triage
     if: always() && steps.actual-output.outcome == 'success'
-    run: cat "Generated Files/$ACCESSIBILITY_RUN/triage.md" >> "$GITHUB_STEP_SUMMARY"
+    run: |
+      printf '## Accessibility · Triage\n\n**Routing evidence only — see the effective route in the PR.**\n\n' >> "$GITHUB_STEP_SUMMARY"
+      cat "Generated Files/$ACCESSIBILITY_RUN/triage.md" >> "$GITHUB_STEP_SUMMARY"
   - name: Preserve original triage even when invalid
     if: always()
     uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
