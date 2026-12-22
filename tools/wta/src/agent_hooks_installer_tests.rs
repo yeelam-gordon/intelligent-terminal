@@ -2603,8 +2603,10 @@ fn copilot_marketplace_reconciliation_survives_removed_packages_without_enabling
         let home = unique_dir("copilot-package-upgrade");
         let config_dir = home.join(".copilot");
         fs::create_dir_all(&config_dir).unwrap();
-        let package_a = home.join("WindowsApps/Microsoft.IntelligentTerminal_0.3.3301.0_x64");
-        let package_b = home.join("WindowsApps/Microsoft.IntelligentTerminal_0.3.3302.0_x64");
+        let package_a =
+            home.join("WindowsApps/Microsoft.IntelligentTerminal_0.3.3301.0_x64__8wekyb3d8bbwe");
+        let package_b =
+            home.join("WindowsApps/Microsoft.IntelligentTerminal_0.3.3302.0_x64__8wekyb3d8bbwe");
         let source_a = package_a.join("wt-agent-hooks/copilot");
         let source_b = package_b.join("wt-agent-hooks/copilot");
         for source in [&source_a, &source_b] {
@@ -2682,7 +2684,7 @@ fn copilot_marketplace_reconciliation_preserves_custom_directory_registrations()
     let config_dir = home.join(".copilot");
     fs::create_dir_all(&config_dir).unwrap();
     let source = home
-        .join("WindowsApps/Microsoft.IntelligentTerminal_0.3.3302.0_x64/wt-agent-hooks/copilot");
+        .join("WindowsApps/Microsoft.IntelligentTerminal_0.3.3302.0_x64__8wekyb3d8bbwe/wt-agent-hooks/copilot");
     fs::create_dir_all(source.join(".github/plugin")).unwrap();
     fs::write(source.join(".github/plugin/marketplace.json"), "{}").unwrap();
     let settings = config_dir.join("settings.json");
@@ -2692,6 +2694,12 @@ fn copilot_marketplace_reconciliation_preserves_custom_directory_registrations()
         "WindowsApps/Other.Package_1.0/wt-agent-hooks/copilot",
         "Microsoft.IntelligentTerminal_0.3.3301.0_x64/wt-agent-hooks/copilot",
         "WindowsApps/Microsoft.IntelligentTerminal_0.3.3301.0_x64/other/copilot",
+        "WindowsApps/Microsoft.IntelligentTerminal_custom/wt-agent-hooks/copilot",
+        "WindowsApps/Microsoft.IntelligentTerminal_custom_x64__8wekyb3d8bbwe/wt-agent-hooks/copilot",
+        "WindowsApps/Microsoft.IntelligentTerminal_0.3.3301.0_custom__8wekyb3d8bbwe/wt-agent-hooks/copilot",
+        "WindowsApps/Microsoft.IntelligentTerminal_0.3.3301_x64__8wekyb3d8bbwe/wt-agent-hooks/copilot",
+        "WindowsApps/Microsoft.IntelligentTerminal_0.3.3301.0_x64__8wekyb3d8bbwe/../wt-agent-hooks/copilot",
+        "WindowsApps/Microsoft.IntelligentTerminal_0.3.3301.0_x64__8wekyb3d8bbwe/./wt-agent-hooks/copilot",
     ] {
         let old = home.join(old);
         if old.ends_with("unrelated/catalog") {
@@ -2706,6 +2714,16 @@ fn copilot_marketplace_reconciliation_preserves_custom_directory_registrations()
         fs::write(&settings, &before).unwrap();
         reconcile_copilot_marketplace(CliScope::All, &home, Some(&source)).unwrap();
         assert_eq!(fs::read_to_string(&settings).unwrap(), before);
+    }
+    for old in [
+        r"WindowsApps\Microsoft.IntelligentTerminal_custom\wt-agent-hooks\copilot",
+        r"WindowsApps\Microsoft.IntelligentTerminal_0.3.3301.0_x64__8wekyb3d8bbwe\wt-agent-hooks\copilot",
+        r"C:WindowsApps\Microsoft.IntelligentTerminal_0.3.3301.0_x64__8wekyb3d8bbwe\wt-agent-hooks\copilot",
+    ] {
+        write_copilot_settings(&config_dir, Path::new(old), Some(false));
+        let before = fs::read(&settings).unwrap();
+        reconcile_copilot_marketplace(CliScope::All, &home, Some(&source)).unwrap();
+        assert_eq!(fs::read(&settings).unwrap(), before);
     }
     fs::remove_dir_all(home).unwrap();
 }

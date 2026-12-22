@@ -4075,6 +4075,9 @@ fn reconcile_copilot_marketplace(
 
 /// Recognize shipped release catalogs lexically: the old package may be gone.
 fn is_official_copilot_catalog(path: &str) -> bool {
+    if !Path::new(path).is_absolute() {
+        return false;
+    }
     let normalized = path.replace('\\', "/").to_ascii_lowercase();
     let parts: Vec<_> = normalized
         .split('/')
@@ -4084,11 +4087,29 @@ fn is_official_copilot_catalog(path: &str) -> bool {
         return false;
     }
     let tail = &parts[parts.len() - 4..];
-    tail[0] == "windowsapps"
-        && tail[1].starts_with("microsoft.intelligentterminal_")
-        && tail[1].len() > "microsoft.intelligentterminal_".len()
-        && tail[2] == "wt-agent-hooks"
-        && tail[3] == "copilot"
+    let Some(identity) = tail[1].strip_prefix("microsoft.intelligentterminal_") else {
+        return false;
+    };
+    let identity: Vec<_> = identity.split('_').collect();
+    if identity.len() != 4
+        || !matches!(identity[1], "x64" | "x86" | "arm64")
+        || !identity[2].is_empty()
+        || identity[3].len() != 13
+        || !identity[3].bytes().all(|byte| byte.is_ascii_alphanumeric())
+    {
+        return false;
+    }
+    let version: Vec<_> = identity[0].split('.').collect();
+    if version.len() != 4
+        || !version.iter().all(|part| {
+            !part.is_empty()
+                && part.bytes().all(|byte| byte.is_ascii_digit())
+                && part.parse::<u16>().is_ok()
+        })
+    {
+        return false;
+    }
+    tail[0] == "windowsapps" && tail[2] == "wt-agent-hooks" && tail[3] == "copilot"
 }
 
 /// Rewrite a stale `extraKnownMarketplaces["wt-local"].source.path` in

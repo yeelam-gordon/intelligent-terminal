@@ -30,8 +30,10 @@ fn master_refreshes_removed_package_catalog_with_sessions_and_hooks_disabled() {
     };
     let root = &fixture.root;
     let copilot = root.join(".copilot");
-    let old_package = root.join("WindowsApps/Microsoft.IntelligentTerminal_0.3.3301.0_x64");
-    let new_package = root.join("WindowsApps/Microsoft.IntelligentTerminal_0.3.3302.0_x64");
+    let old_package =
+        root.join("WindowsApps/Microsoft.IntelligentTerminal_0.3.3301.0_x64__8wekyb3d8bbwe");
+    let new_package =
+        root.join("WindowsApps/Microsoft.IntelligentTerminal_0.3.3302.0_x64__8wekyb3d8bbwe");
     let old_source = old_package.join("wt-agent-hooks/copilot");
     let new_bundle = new_package.join("wt-agent-hooks");
     let new_source = new_bundle.join("copilot");
