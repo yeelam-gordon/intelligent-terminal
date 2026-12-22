@@ -2597,12 +2597,14 @@ fn cleanup_legacy_claude_hooks_skips_malformed_json() {
 
 #[test]
 fn copilot_marketplace_reconciliation_survives_removed_packages_without_enabling_hooks() {
-    for disable_in_settings in [false, true] {
+    for (disable_in_settings, remove_old_package) in
+        [(false, true), (true, true), (false, false), (true, false)]
+    {
         let home = unique_dir("copilot-package-upgrade");
         let config_dir = home.join(".copilot");
         fs::create_dir_all(&config_dir).unwrap();
-        let package_a = home.join("Microsoft.IntelligentTerminal_0.3.3301.0_x64");
-        let package_b = home.join("Microsoft.IntelligentTerminal_0.3.3302.0_x64");
+        let package_a = home.join("WindowsApps/Microsoft.IntelligentTerminal_0.3.3301.0_x64");
+        let package_b = home.join("WindowsApps/Microsoft.IntelligentTerminal_0.3.3302.0_x64");
         let source_a = package_a.join("wt-agent-hooks/copilot");
         let source_b = package_b.join("wt-agent-hooks/copilot");
         for source in [&source_a, &source_b] {
@@ -2635,8 +2637,10 @@ fn copilot_marketplace_reconciliation_survives_removed_packages_without_enabling
         )
         .unwrap();
 
-        fs::remove_dir_all(&package_a).unwrap();
-        assert!(!copilot_marketplace_info(&home).valid);
+        if remove_old_package {
+            fs::remove_dir_all(&package_a).unwrap();
+        }
+        assert_eq!(copilot_marketplace_info(&home).valid, !remove_old_package);
         assert!(preserve_hook_config(CliKind::Copilot, &home));
 
         // This is the maintenance step in automatic reconciliation, before
@@ -2670,6 +2674,40 @@ fn copilot_marketplace_reconciliation_survives_removed_packages_without_enabling
         assert_eq!(fs::read_to_string(&settings_path).unwrap(), after);
         fs::remove_dir_all(home).unwrap();
     }
+}
+
+#[test]
+fn copilot_marketplace_reconciliation_preserves_custom_directory_registrations() {
+    let home = unique_dir("copilot-custom-catalog");
+    let config_dir = home.join(".copilot");
+    fs::create_dir_all(&config_dir).unwrap();
+    let source = home
+        .join("WindowsApps/Microsoft.IntelligentTerminal_0.3.3302.0_x64/wt-agent-hooks/copilot");
+    fs::create_dir_all(source.join(".github/plugin")).unwrap();
+    fs::write(source.join(".github/plugin/marketplace.json"), "{}").unwrap();
+    let settings = config_dir.join("settings.json");
+    for old in [
+        "unrelated/catalog",
+        "missing-custom/wt-agent-hooks/copilot",
+        "WindowsApps/Other.Package_1.0/wt-agent-hooks/copilot",
+        "Microsoft.IntelligentTerminal_0.3.3301.0_x64/wt-agent-hooks/copilot",
+        "WindowsApps/Microsoft.IntelligentTerminal_0.3.3301.0_x64/other/copilot",
+    ] {
+        let old = home.join(old);
+        if old.ends_with("unrelated/catalog") {
+            fs::create_dir_all(old.join(".github/plugin")).unwrap();
+            fs::write(old.join(".github/plugin/marketplace.json"), "{}").unwrap();
+        }
+        write_copilot_settings(&config_dir, &old, Some(false));
+        let before = format!(
+            "// Preserve custom catalog and disabled intent.\n{}",
+            fs::read_to_string(&settings).unwrap()
+        );
+        fs::write(&settings, &before).unwrap();
+        reconcile_copilot_marketplace(CliScope::All, &home, Some(&source)).unwrap();
+        assert_eq!(fs::read_to_string(&settings).unwrap(), before);
+    }
+    fs::remove_dir_all(home).unwrap();
 }
 
 #[test]

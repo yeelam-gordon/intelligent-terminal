@@ -4045,7 +4045,8 @@ fn entry_is_wta_tagged(entry: &Value) -> bool {
 
 /// Catalog maintenance is deliberately independent of hook opt-out checks.
 /// Called under the hook mutation lock, before automatic plugin planning.
-/// Keep unresolved bundles and other CLI scopes strictly read-only.
+/// Only repair old shipped release catalogs; custom registrations, unresolved
+/// bundles and other CLI scopes remain strictly read-only.
 fn reconcile_copilot_marketplace(
     scope: CliScope,
     home: &Path,
@@ -4065,10 +4066,29 @@ fn reconcile_copilot_marketplace(
     {
         return Ok(());
     }
-    cleanup_stale_copilot_marketplace(
+    rewrite_copilot_marketplace_path(
         &home.join(".copilot").join("settings.json"),
         expected_source,
+        true,
     )
+}
+
+/// Recognize shipped release catalogs lexically: the old package may be gone.
+fn is_official_copilot_catalog(path: &str) -> bool {
+    let normalized = path.replace('\\', "/").to_ascii_lowercase();
+    let parts: Vec<_> = normalized
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.iter().any(|part| matches!(*part, "." | "..")) || parts.len() < 4 {
+        return false;
+    }
+    let tail = &parts[parts.len() - 4..];
+    tail[0] == "windowsapps"
+        && tail[1].starts_with("microsoft.intelligentterminal_")
+        && tail[1].len() > "microsoft.intelligentterminal_".len()
+        && tail[2] == "wt-agent-hooks"
+        && tail[3] == "copilot"
 }
 
 /// Rewrite a stale `extraKnownMarketplaces["wt-local"].source.path` in
@@ -4114,6 +4134,15 @@ fn reconcile_copilot_marketplace(
 fn cleanup_stale_copilot_marketplace(
     settings_path: &Path,
     expected_source: &Path,
+) -> std::io::Result<()> {
+    // Explicit installs retain the broader custom/development bundle repair.
+    rewrite_copilot_marketplace_path(settings_path, expected_source, false)
+}
+
+fn rewrite_copilot_marketplace_path(
+    settings_path: &Path,
+    expected_source: &Path,
+    require_official_package: bool,
 ) -> std::io::Result<()> {
     let text = match fs::read_to_string(settings_path) {
         Ok(t) if !t.trim().is_empty() => t,
@@ -4178,6 +4207,9 @@ fn cleanup_stale_copilot_marketplace(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        if require_official_package && !is_official_copilot_catalog(&current) {
+            return Ok(());
+        }
         if paths_equivalent(Path::new(&current), expected_source) {
             return Ok(());
         }
