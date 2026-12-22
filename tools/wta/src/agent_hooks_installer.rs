@@ -1387,15 +1387,30 @@ pub fn reconcile_agent_hooks(scope: CliScope) -> ReconciliationResult {
     // Status and planning happen after ownership is acquired so another WTA
     // process cannot invalidate the plan before mutations begin. Verification
     // remains under the same ownership for the same reason.
+    // The marketplace belongs to the package lifecycle, not plugin enablement.
+    // A disabled plugin still leaves its catalog registered with Copilot, which
+    // loads that catalog even after an upgrade removes the old package folder.
+    // Repair only the source path before opt-out-aware plugin planning; never
+    // install, update or enable a plugin as part of this maintenance.
+    let mut spawn_failures = Vec::new();
+    if let Some(home) = home_dir() {
+        let expected = expected_registration_dir_for(CliKind::Copilot);
+        if let Err(error) = reconcile_copilot_marketplace(scope, &home, expected.as_deref()) {
+            spawn_failures.push(InstallFailure {
+                cli: CliKind::Copilot.name(),
+                reason: format!("failed to refresh the Copilot marketplace path: {error}"),
+            });
+        }
+    }
     let pre_status = status_scoped(scope);
     let plan = build_reconciliation_plan(scope, &pre_status);
-    let spawn_failures = if plan.is_empty() {
+    spawn_failures.extend(if plan.is_empty() {
         Vec::new()
     } else if let Some(home) = home_dir() {
         apply_install_plan_locked(&plan, &home)
     } else {
         Vec::new()
-    };
+    });
     let status = if plan.is_empty() {
         pre_status
     } else {
@@ -1412,6 +1427,18 @@ pub fn reconcile_agent_hooks(scope: CliScope) -> ReconciliationResult {
         status,
         missing,
     }
+}
+
+/// Keep an existing Copilot catalog usable even when Sessions is off.
+/// Unlike hook reconciliation this never queries or mutates plugin enablement.
+pub fn refresh_copilot_marketplace_path() -> Result<(), String> {
+    let _mutation_guard = acquire_hook_mutation_mutex()?;
+    let Some(home) = home_dir() else {
+        return Ok(());
+    };
+    let expected = expected_registration_dir_for(CliKind::Copilot);
+    reconcile_copilot_marketplace(CliScope::One(CliKind::Copilot), &home, expected.as_deref())
+        .map_err(|error| format!("failed to refresh the Copilot marketplace path: {error}"))
 }
 
 /// Per-CLI dispatch for the first-run install flow.
@@ -4016,6 +4043,34 @@ fn entry_is_wta_tagged(entry: &Value) -> bool {
 // Copilot stale-marketplace cleanup (issue #21)
 // ---------------------------------------------------------------------------
 
+/// Catalog maintenance is deliberately independent of hook opt-out checks.
+/// Called under the hook mutation lock, before automatic plugin planning.
+/// Keep unresolved bundles and other CLI scopes strictly read-only.
+fn reconcile_copilot_marketplace(
+    scope: CliScope,
+    home: &Path,
+    expected_source: Option<&Path>,
+) -> std::io::Result<()> {
+    if !scope.includes(CliKind::Copilot) {
+        return Ok(());
+    }
+    let Some(expected_source) = expected_source else {
+        return Ok(());
+    };
+    // Do not replace one missing catalog with another. Resolution normally
+    // guarantees this; check again in case the package disappeared meanwhile.
+    if !expected_source
+        .join(".github/plugin/marketplace.json")
+        .is_file()
+    {
+        return Ok(());
+    }
+    cleanup_stale_copilot_marketplace(
+        &home.join(".copilot").join("settings.json"),
+        expected_source,
+    )
+}
+
 /// Rewrite a stale `extraKnownMarketplaces["wt-local"].source.path` in
 /// `~/.copilot/settings.json` so it points at the bundle we resolved on
 /// this run. Idempotent and best-effort: no-op when the file is missing,
@@ -4067,7 +4122,16 @@ fn cleanup_stale_copilot_marketplace(
         Err(e) => return Err(e),
     };
 
-    let mut settings: Value = match serde_json::from_str(&text) {
+    // Copilot writes a leading comment banner. Preserve it verbatim rather
+    // than rejecting an otherwise valid catalog registration or stripping the
+    // user's comments. Unsupported JSONC inside the body stays untouched.
+    let header_len = text
+        .split_inclusive('\n')
+        .take_while(|line| line.trim().is_empty() || line.trim_start().starts_with("//"))
+        .map(str::len)
+        .sum();
+    let (header, json) = text.split_at(header_len);
+    let mut settings: Value = match serde_json::from_str(json) {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(
@@ -4124,7 +4188,7 @@ fn cleanup_stale_copilot_marketplace(
 
     let serialized = serde_json::to_string_pretty(&settings)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-    fs::write(settings_path, serialized)?;
+    fs::write(settings_path, format!("{header}{serialized}"))?;
     tracing::info!(
         target: "copilot_hooks",
         path = %settings_path.display(),
