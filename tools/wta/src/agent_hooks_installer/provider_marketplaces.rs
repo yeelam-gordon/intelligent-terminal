@@ -114,14 +114,27 @@ fn refresh_registered(kind: CliKind, cancel: Option<watch::Receiver<()>>) -> io:
 }
 
 fn profile(kind: CliKind) -> Option<PathBuf> {
+    profile_for(kind, home_dir().as_deref())
+}
+
+pub(super) fn profile_for(kind: CliKind, home: Option<&Path>) -> Option<PathBuf> {
     let (key, name) = match kind {
         CliKind::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
         CliKind::Codex => ("CODEX_HOME", ".codex"),
         _ => return None,
     };
-    let path = std::env::var_os(key)
+    selected_profile(std::env::var_os(key).as_deref(), home, name)
+}
+
+fn selected_profile(
+    configured: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+    name: &str,
+) -> Option<PathBuf> {
+    let path = configured
+        .filter(|path| !path.is_empty())
         .map(PathBuf::from)
-        .or_else(|| home_dir().map(|home| home.join(name)))?;
+        .or_else(|| home.map(|home| home.join(name)))?;
     path.is_absolute().then_some(path)
 }
 

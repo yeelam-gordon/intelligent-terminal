@@ -85,6 +85,68 @@ fn current_and_unowned_sources_do_not_enter_repair() {
     }));
 }
 
+#[test]
+fn alternate_profiles_use_their_own_opt_outs_and_registry() {
+    let fixture = fixture();
+    let selected = fixture.0.join("profile");
+    let default_claude = fixture.0.join(".claude");
+    let default_codex = fixture.0.join(".codex");
+    let a = fixture.0.join("A");
+    let b = fixture.0.join("B");
+    fs::create_dir_all(&b).unwrap();
+    for (profile, source, enabled) in [(&default_claude, &a, false), (&selected, &b, true)] {
+        write_json(
+            &profile.join("settings.json"),
+            json!({"enabledPlugins":{"wt-agent-hooks@wt-local":enabled}}),
+        );
+        write_json(
+            &profile.join(r"plugins\known_marketplaces.json"),
+            json!({
+                "wt-local":{"source":{"source":"directory","path":source}}
+            }),
+        );
+    }
+    let active = selected_profile(Some(selected.as_os_str()), Some(&fixture.0), ".claude").unwrap();
+    let disabled = |settings: &Value| {
+        settings["enabledPlugins"]["wt-agent-hooks@wt-local"].as_bool() == Some(false)
+    };
+    assert!(super::super::protect_hook_setting(
+        &default_claude.join("settings.json"),
+        disabled
+    ));
+    assert!(!super::super::protect_hook_setting(
+        &active.join("settings.json"),
+        disabled
+    ));
+    assert_eq!(
+        super::super::claude_marketplace_info_at(&active)
+            .path
+            .as_deref(),
+        b.to_str()
+    );
+
+    fs::create_dir_all(&default_codex).unwrap();
+    fs::write(
+        default_codex.join("config.toml"),
+        "[plugins.\"wt-agent-hooks@wt-local\"]\nenabled = false\n",
+    )
+    .unwrap();
+    fs::write(
+        selected.join("config.toml"),
+        "[plugins.\"wt-agent-hooks@wt-local\"]\nenabled = true\n",
+    )
+    .unwrap();
+    let active = selected_profile(Some(selected.as_os_str()), Some(&fixture.0), ".codex").unwrap();
+    assert_eq!(
+        super::super::codex_restore::user_enabled(&default_codex.join("config.toml")),
+        Ok(Some(false))
+    );
+    assert_eq!(
+        super::super::codex_restore::user_enabled(&active.join("config.toml")),
+        Ok(Some(true))
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires a native Claude CLI at WTA_FIXTURE_CLAUDE_EXE"]
 async fn real_claude_repairs_existing_staging_and_missing_package() {
