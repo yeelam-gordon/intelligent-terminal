@@ -1,0 +1,268 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+use super::*;
+use std::fs;
+
+struct Fixture(PathBuf);
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn write_json(path: &Path, value: Value) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, value.to_string()).unwrap();
+}
+
+fn catalog(root: &Path, kind: CliKind, name: &str, version: &str) {
+    let marketplace = match kind {
+        CliKind::Claude => {
+            write_json(
+                &root.join(r"wt-agent-hooks\.claude-plugin\plugin.json"),
+                json!({"name":"wt-agent-hooks","version":version,"description":"No hooks"}),
+            );
+            (
+                r".claude-plugin\marketplace.json",
+                json!({"name":name,"owner":{"name":"Fixture"},"plugins":[{"name":"wt-agent-hooks","description":"No hooks","version":version,"source":"./wt-agent-hooks"}]}),
+            )
+        }
+        CliKind::Codex => {
+            write_json(
+                &root.join(r"wt-agent-hooks\.codex-plugin\plugin.json"),
+                json!({"name":"wt-agent-hooks","version":version,"description":"No hooks"}),
+            );
+            (
+                r".agents\plugins\marketplace.json",
+                json!({"name":name,"interface":{"displayName":"Fixture"},"plugins":[{"name":"wt-agent-hooks","source":{"source":"local","path":"./wt-agent-hooks"},"policy":{"installation":"AVAILABLE","authentication":"ON_INSTALL"}}]}),
+            )
+        }
+        _ => unreachable!(),
+    };
+    write_json(&root.join(marketplace.0), marketplace.1);
+}
+
+fn fixture() -> Fixture {
+    let root = std::env::temp_dir().join(format!("wta-marketplace-{}", uuid::Uuid::new_v4()));
+    for key in [
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+        "profile",
+    ] {
+        fs::create_dir_all(root.join(key)).unwrap();
+    }
+    Fixture(root)
+}
+
+fn exe(key: &str) -> PathBuf {
+    let exe = PathBuf::from(std::env::var_os(key).expect(key));
+    assert!(exe.is_absolute() && exe.is_file());
+    exe
+}
+
+async fn invoke(endpoint: &Endpoint<'_>, args: &[&str]) -> Vec<u8> {
+    tokio::time::timeout(Duration::from_secs(20), run(endpoint, args))
+        .await
+        .unwrap_or_else(|_| panic!("timed out: {args:?}"))
+        .unwrap_or_else(|e| panic!("provider rejected {args:?}: {e}"))
+}
+
+#[test]
+fn current_and_unowned_sources_do_not_enter_repair() {
+    let destination = Path::new(r"Q:\protected\B");
+    assert!(!is_stale(destination, destination, |_| panic!(
+        "already current"
+    )));
+    assert!(!is_stale(Path::new(r"Q:\custom\A"), destination, |_| false));
+    assert!(is_stale(Path::new(r"Q:\owned\staged"), destination, |_| {
+        true
+    }));
+}
+
+#[tokio::test]
+#[ignore = "requires a native Claude CLI at WTA_FIXTURE_CLAUDE_EXE"]
+async fn real_claude_repairs_existing_staging_and_missing_package() {
+    let exe = exe("WTA_FIXTURE_CLAUDE_EXE");
+    for missing in [false, true] {
+        let fixture = fixture();
+        let profile = fixture.0.join("profile");
+        let a = fixture.0.join("A");
+        let b = fixture.0.join("B");
+        let sibling = fixture.0.join("sibling");
+        for (root, name, version) in [
+            (&a, MARKETPLACE_NAME, "1.0.0"),
+            (&b, MARKETPLACE_NAME, "2.0.0"),
+            (&sibling, "sibling", "1.0.0"),
+        ] {
+            catalog(root, CliKind::Claude, name, version);
+        }
+        let endpoint = Endpoint {
+            exe: &exe,
+            cwd: &fixture.0,
+            profile: &profile,
+            kind: CliKind::Claude,
+            fixture: Some(&fixture.0),
+        };
+        for root in [&a, &sibling] {
+            invoke(
+                &endpoint,
+                &[
+                    "plugin",
+                    "marketplace",
+                    "add",
+                    root.to_str().unwrap(),
+                    "--scope",
+                    "user",
+                ],
+            )
+            .await;
+        }
+        invoke(
+            &endpoint,
+            &[
+                "plugin",
+                "install",
+                "wt-agent-hooks@wt-local",
+                "--scope",
+                "user",
+            ],
+        )
+        .await;
+        if missing {
+            invoke(
+                &endpoint,
+                &[
+                    "plugin",
+                    "disable",
+                    "wt-agent-hooks@wt-local",
+                    "--scope",
+                    "user",
+                ],
+            )
+            .await;
+            fs::rename(&a, fixture.0.join("removed")).unwrap();
+        }
+        assert!(
+            tokio::time::timeout(DEADLINE, refresh_claude(&endpoint, &b, &a, || true))
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        let rows: Vec<Value> =
+            serde_json::from_slice(&invoke(&endpoint, &["plugin", "list", "--json"]).await)
+                .unwrap();
+        assert!(rows.iter().any(|row| row["id"] == "wt-agent-hooks@wt-local"
+            && row["version"] == "1.0.0"
+            && row["enabled"] == !missing));
+        assert!(!is_stale(
+            &read_source(CliKind::Claude, &profile).unwrap(),
+            &b,
+            |_| panic!("current")
+        ));
+        assert_eq!(
+            read_value(&profile.join("settings.json")).unwrap()["extraKnownMarketplaces"]
+                ["sibling"]["source"]["path"],
+            sibling.to_str().unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a native Codex CLI at WTA_FIXTURE_CODEX_EXE"]
+async fn real_codex_cas_repairs_existing_staging_and_missing_package() {
+    let exe = exe("WTA_FIXTURE_CODEX_EXE");
+    for missing in [false, true] {
+        let fixture = fixture();
+        let profile = fixture.0.join("profile");
+        let a = fixture.0.join("A");
+        let b = fixture.0.join("B");
+        let sibling = fixture.0.join("sibling");
+        for (root, name, version) in [
+            (&a, MARKETPLACE_NAME, "1.0.0"),
+            (&b, MARKETPLACE_NAME, "2.0.0"),
+            (&sibling, "sibling", "1.0.0"),
+        ] {
+            catalog(root, CliKind::Codex, name, version);
+        }
+        let endpoint = Endpoint {
+            exe: &exe,
+            cwd: &fixture.0,
+            profile: &profile,
+            kind: CliKind::Codex,
+            fixture: Some(&fixture.0),
+        };
+        for root in [&a, &sibling] {
+            invoke(
+                &endpoint,
+                &["plugin", "marketplace", "add", root.to_str().unwrap()],
+            )
+            .await;
+        }
+        invoke(&endpoint, &["plugin", "add", "wt-agent-hooks@wt-local"]).await;
+        let file = profile.join("config.toml");
+        let before = fs::read(&file).unwrap();
+        let mut rpc = CodexRpc::connect(&endpoint).await.unwrap();
+        assert!(rpc
+            .call(
+                "config/value/write",
+                json!({
+                    "keyPath":"marketplaces.wt-local.source","mergeStrategy":"replace",
+                    "value":b,"expectedVersion":"stale-fixture-version"
+                })
+            )
+            .await
+            .is_err());
+        assert_eq!(before, fs::read(&file).unwrap());
+        if missing {
+            let layers = rpc
+                .call("config/read", json!({"includeLayers":true}))
+                .await
+                .unwrap();
+            let layer = codex_user_layer(&layers, &file).unwrap();
+            let reply = rpc.call("config/value/write", json!({
+                "keyPath":"plugins.\"wt-agent-hooks@wt-local\".enabled","mergeStrategy":"replace",
+                "value":false,"expectedVersion":layer["version"]
+            })).await.unwrap();
+            assert_eq!(reply["status"], "ok");
+            fs::rename(&a, fixture.0.join("removed")).unwrap();
+        }
+        drop(rpc);
+        assert!(
+            tokio::time::timeout(DEADLINE, refresh_codex(&endpoint, &b, &a, || true))
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        let rows: Value = serde_json::from_slice(
+            &invoke(
+                &endpoint,
+                &["plugin", "list", "--marketplace", "wt-local", "--json"],
+            )
+            .await,
+        )
+        .unwrap();
+        assert!(rows["installed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["pluginId"] == "wt-agent-hooks@wt-local"
+                && row["version"] == "1.0.0"
+                && row["enabled"] == !missing));
+        assert!(!is_stale(
+            &read_source(CliKind::Codex, &profile).unwrap(),
+            &b,
+            |_| panic!("current")
+        ));
+        let config = read_codex_config(&file).unwrap();
+        let other = config["marketplaces"]["sibling"]["source"]
+            .as_str()
+            .unwrap();
+        assert!(paths_equivalent(Path::new(other), &sibling));
+    }
+}
