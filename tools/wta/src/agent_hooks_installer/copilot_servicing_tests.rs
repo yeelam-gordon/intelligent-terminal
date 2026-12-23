@@ -74,13 +74,13 @@ impl Fixture {
     fn catalog(&self, directory: &str, name: &str) -> PathBuf {
         let root = self.0.join(directory);
         fs::create_dir_all(root.join(".github/plugin")).unwrap();
-        fs::create_dir_all(root.join("inert")).unwrap();
+        fs::create_dir_all(root.join(PLUGIN_NAME)).unwrap();
         fs::write(root.join(".github/plugin/marketplace.json"), json!({
             "name": name, "owner": {"name": "WTA fixture"},
-            "plugins": [{"name": PLUGIN_NAME, "description": "Inert", "version": "1.0.0", "source": "./inert"}]
+            "plugins": [{"name": PLUGIN_NAME, "description": "Inert", "version": "1.0.0", "source": format!("./{PLUGIN_NAME}")}]
         }).to_string()).unwrap();
         fs::write(
-            root.join("inert/plugin.json"),
+            root.join(PLUGIN_NAME).join("plugin.json"),
             json!({
                 "name": PLUGIN_NAME, "description": "No hooks", "version": "1.0.0"
             })
@@ -107,6 +107,65 @@ fn policy_allows_only_a_known_unrelated_default() {
     ] {
         assert!(!unmanaged(&policy));
     }
+}
+
+#[test]
+fn browse_success_is_insufficient_without_unchanged_install_state() {
+    let destination = Path::new(r"Q:\current\catalog");
+    let row = json!({"name":PLUGIN_NAME,"marketplace":MARKETPLACE_NAME,"enabled":false});
+    assert!(matching_plugin_state(
+        &json!({"plugins":[&row]}),
+        &json!(false),
+        destination
+    ));
+    assert!(!matching_plugin_state(
+        &json!({"plugins":[&row]}),
+        &json!(true),
+        destination
+    ));
+    assert!(!matching_plugin_state(
+        &json!({"plugins":[]}),
+        &json!(false),
+        destination
+    ));
+    let mut wrong_source = row;
+    wrong_source["rootPath"] = json!(r"Q:\older\catalog\wt-agent-hooks");
+    assert!(!matching_plugin_state(
+        &json!({"plugins":[wrong_source]}),
+        &json!(false),
+        destination
+    ));
+}
+
+#[tokio::test]
+async fn closing_master_lifetime_drops_a_stalled_repair() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    struct DropSignal(Arc<AtomicBool>);
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let (lifetime, cancel) = tokio::sync::watch::channel(());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let signal = DropSignal(dropped.clone());
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(until_cancelled(Some(cancel), async move {
+        let _owned_provider = signal;
+        started.send(()).unwrap();
+        std::future::pending::<io::Result<bool>>().await
+    }));
+    ready.await.unwrap();
+    drop(lifetime);
+    assert!(!tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap());
+    assert!(dropped.load(Ordering::SeqCst));
 }
 
 /// Run explicitly with an absolute release Copilot CLI executable path.

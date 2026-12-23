@@ -1337,7 +1337,11 @@ fn try_hook_mutation_mutex() -> Option<HookMutationMutex> {
 }
 
 pub(crate) fn repair_copilot_marketplace() {
-    copilot_servicing::repair();
+    copilot_servicing::repair(None);
+}
+
+pub(crate) fn repair_copilot_marketplace_on_startup(cancel: tokio::sync::watch::Receiver<()>) {
+    copilot_servicing::repair(Some(cancel));
 }
 
 fn wait_for_hook_mutex(
@@ -1811,7 +1815,9 @@ fn install_for_copilot(home: &Path) -> InstallOutcome {
                 .as_deref()
                 .is_some_and(|path| paths_equivalent(Path::new(path), &bundle_dir))
         {
-            return InstallOutcome::Failed("Copilot marketplace source could not be verified".into());
+            return InstallOutcome::Failed(
+                "Copilot marketplace source could not be verified".into(),
+            );
         }
     }
 
@@ -2027,7 +2033,17 @@ fn status_for(cli: CliKind, home: Option<&Path>) -> CliStatus {
     // back to fs heuristics because the CLI wouldn't answer — read it off
     // disk instead of spawning the CLI a second time.
     if out.plugin_installed && out.installed_version.is_none() {
-        out.installed_version = installed_version_from_disk(cli, home).map(|v| v.to_string());
+        let version = if cli == CliKind::Copilot {
+            home.and_then(|home| {
+                read_installed_copilot_any_in(&copilot_profile(home))
+                    .ok()
+                    .flatten()?
+                    .version
+            })
+        } else {
+            installed_version_from_disk(cli, home)
+        };
+        out.installed_version = version.map(|v| v.to_string());
     }
     out
 }
@@ -2045,7 +2061,12 @@ fn status_for(cli: CliKind, home: Option<&Path>) -> CliStatus {
 fn installed_version_from_disk(cli: CliKind, home: Option<&Path>) -> Option<Version> {
     let home = home?;
     match cli {
-        CliKind::Copilot => read_installed_copilot_any(home).ok().flatten()?.version,
+        CliKind::Copilot => {
+            read_installed_copilot_any_in(&home.join(".copilot"))
+                .ok()
+                .flatten()?
+                .version
+        }
         CliKind::Gemini => read_installed_gemini(home).ok().flatten()?.version,
         CliKind::OpenCode => read_installed_opencode(home).ok().flatten()?.version,
         CliKind::Antigravity => antigravity::installed(home).ok().flatten()?.version,
@@ -2068,11 +2089,11 @@ fn installed_version_from_disk(cli: CliKind, home: Option<&Path>) -> Option<Vers
 ///
 /// `None` when the registration doesn't resolve to a readable manifest, so a
 /// pruned directory falls through to the copied record rather than masking it.
-fn read_live_copilot(home: &Path) -> Option<InstalledInfo> {
-    let (dir, version) = copilot_live_registration(copilot_marketplace_info(home))?;
+fn read_live_copilot(profile: &Path) -> Option<InstalledInfo> {
+    let (dir, version) = copilot_live_registration(copilot_marketplace_info_in(profile))?;
     Some(InstalledInfo {
         version: Some(version),
-        enabled: copilot_plugin_enabled(home),
+        enabled: copilot_plugin_enabled(profile),
         loads_live: true,
         registered_source: Some(dir),
         gemini_source: None,
@@ -2099,8 +2120,8 @@ fn copilot_live_registration(info: MarketplaceInfo) -> Option<(PathBuf, Version)
 /// CLI that stops writing it, not a claim that the key is normally absent:
 /// [`read_stale_live_copilot`] relies on the entry to tell an install from a
 /// marketplace that was only ever registered.
-fn copilot_plugin_enabled(home: &Path) -> bool {
-    let path = home.join(".copilot").join("settings.json");
+fn copilot_plugin_enabled(profile: &Path) -> bool {
+    let path = profile.join("settings.json");
     let Ok(text) = fs::read_to_string(&path) else {
         return true;
     };
@@ -2163,6 +2184,7 @@ fn locate_binary(cli: CliKind) -> (bool, Option<String>) {
 }
 
 fn copilot_status(on_path: bool, bin_path: Option<String>, home: Option<&Path>) -> CliStatus {
+    let profile = home.map(copilot_profile);
     let mut out = CliStatus {
         name: CliKind::Copilot.name(),
         binary_on_path: on_path,
@@ -2179,7 +2201,7 @@ fn copilot_status(on_path: bool, bin_path: Option<String>, home: Option<&Path>) 
     if !on_path {
         // CLI not present — fall back to fs check so we still report
         // install state from a prior run.
-        copilot_fs_fallback(&mut out, home);
+        copilot_fs_fallback(&mut out, profile.as_deref());
         populate_marketplace_path(&mut out, CliKind::Copilot, home);
         return out;
     }
@@ -2214,16 +2236,16 @@ fn copilot_status(on_path: bool, bin_path: Option<String>, home: Option<&Path>) 
     if let (Some(p), Some(m)) = (plugin_presence, mkt_ok) {
         out.apply_presence(p, m);
     } else {
-        copilot_fs_fallback(&mut out, home);
+        copilot_fs_fallback(&mut out, profile.as_deref());
     }
 
     populate_marketplace_path(&mut out, CliKind::Copilot, home);
     out
 }
 
-fn copilot_fs_fallback(out: &mut CliStatus, home: Option<&Path>) {
+fn copilot_fs_fallback(out: &mut CliStatus, profile: Option<&Path>) {
     out.detection_fallback = Some("fs");
-    let Some(home) = home else { return };
+    let Some(profile) = profile else { return };
 
     // Source of truth is `~/.copilot/config.json`. The
     // `installed-plugins/<marketplace>/<plugin>/` directory may exist
@@ -2232,7 +2254,7 @@ fn copilot_fs_fallback(out: &mut CliStatus, home: Option<&Path>) {
     // JSON (Copilot writes JSONC with leading `//` banner comments —
     // strip those before handing to serde_json) and look for our
     // entry.
-    let config_path = home.join(".copilot").join("config.json");
+    let config_path = profile.join("config.json");
     if let Ok(text) = fs::read_to_string(&config_path) {
         let stripped = strip_jsonc_line_comments(&text);
         if let Ok(v) = serde_json::from_str::<Value>(&stripped) {
@@ -2249,10 +2271,7 @@ fn copilot_fs_fallback(out: &mut CliStatus, home: Option<&Path>) {
     // marketplace folder exists. Not as accurate as the JSON path,
     // but better than reporting a clean "not installed" when the
     // config file is unreadable.
-    let marketplace_dir = home
-        .join(".copilot")
-        .join("installed-plugins")
-        .join(MARKETPLACE_NAME);
+    let marketplace_dir = profile.join("installed-plugins").join(MARKETPLACE_NAME);
     let any = marketplace_dir.is_dir();
     out.plugin_installed = any;
     out.plugin_enabled = any;
@@ -2546,7 +2565,7 @@ fn populate_marketplace_path(out: &mut CliStatus, cli: CliKind, home: Option<&Pa
     }
     let Some(home) = home else { return };
     let info = match cli {
-        CliKind::Copilot => copilot_marketplace_info(home),
+        CliKind::Copilot => copilot_marketplace_info_in(&copilot_profile(home)),
         CliKind::Claude => claude_marketplace_info(home),
         CliKind::Gemini => gemini_marketplace_info(home),
         CliKind::Codex => codex_marketplace_info(home),
@@ -2566,6 +2585,7 @@ fn populate_marketplace_path(out: &mut CliStatus, cli: CliKind, home: Option<&Pa
 /// Read `~/.copilot/settings.json` and locate the `wt-local` entry under
 /// `extraKnownMarketplaces`. Settings.json is JSONC-tolerant in older
 /// Copilot builds, so strip `//` line comments before parsing.
+#[cfg(test)]
 fn copilot_marketplace_info(home: &Path) -> MarketplaceInfo {
     copilot_marketplace_info_in(&home.join(".copilot"))
 }
@@ -4462,15 +4482,20 @@ type InstalledProbe = Result<Option<InstalledInfo>, String>;
 /// version. Preferring the copied record there would report a version the CLI
 /// stopped loading — the same wrong answer as the `v?` this replaced, only
 /// harder to notice because it looks like a real number.
+#[cfg(test)]
 fn read_installed_copilot_any(home: &Path) -> InstalledProbe {
-    if let Some(live) = read_live_copilot(home) {
+    read_installed_copilot_any_in(&home.join(".copilot"))
+}
+
+fn read_installed_copilot_any_in(profile: &Path) -> InstalledProbe {
+    if let Some(live) = read_live_copilot(profile) {
         return Ok(Some(live));
     }
-    let copied = read_installed_copilot(home)?;
+    let copied = read_installed_copilot_in(profile)?;
     if copied.is_some() {
         return Ok(copied);
     }
-    Ok(read_stale_live_copilot(home))
+    Ok(read_stale_live_copilot(profile))
 }
 
 /// A `wt-local` registration that no longer resolves to a readable plugin
@@ -4491,9 +4516,9 @@ fn read_installed_copilot_any(home: &Path) -> InstalledProbe {
 /// The `enabledPlugins` entry is required: a marketplace registered but never
 /// installed from is genuinely not installed, and treating it otherwise would
 /// send `upgrade_copilot` after a plugin that was never there.
-fn read_stale_live_copilot(home: &Path) -> Option<InstalledInfo> {
-    let enabled = copilot_enabled_plugin_entry(home)?;
-    let dir = copilot_marketplace_info(home).path?;
+fn read_stale_live_copilot(profile: &Path) -> Option<InstalledInfo> {
+    let enabled = copilot_enabled_plugin_entry(profile)?;
+    let dir = copilot_marketplace_info_in(profile).path?;
     Some(InstalledInfo {
         // Unreadable, and deliberately not guessed: the decision below turns
         // on the source path, not on the version.
@@ -4508,8 +4533,8 @@ fn read_stale_live_copilot(home: &Path) -> Option<InstalledInfo> {
 
 /// Our `enabledPlugins` entry, or `None` when Copilot has no record of the
 /// plugin at all. `Some(false)` means installed but switched off.
-fn copilot_enabled_plugin_entry(home: &Path) -> Option<bool> {
-    let path = home.join(".copilot").join("settings.json");
+fn copilot_enabled_plugin_entry(profile: &Path) -> Option<bool> {
+    let path = profile.join("settings.json");
     let text = fs::read_to_string(&path).ok()?;
     let v = serde_json::from_str::<Value>(&strip_jsonc_line_comments(&text)).ok()?;
     Some(
@@ -4522,8 +4547,13 @@ fn copilot_enabled_plugin_entry(home: &Path) -> Option<bool> {
 
 /// Read Copilot's copied-install entry directly from
 /// `~/.copilot/config.json`. Pure file IO — no spawn.
+#[cfg(test)]
 fn read_installed_copilot(home: &Path) -> InstalledProbe {
-    let path = home.join(".copilot").join("config.json");
+    read_installed_copilot_in(&home.join(".copilot"))
+}
+
+fn read_installed_copilot_in(profile: &Path) -> InstalledProbe {
+    let path = profile.join("config.json");
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -5021,7 +5051,7 @@ pub fn installed_plugin_version(cli_name: &str) -> Option<String> {
 /// Per-CLI dispatch for reading installed-plugin state.
 fn probe_installed(cli: CliKind, home: &Path) -> InstalledProbe {
     match cli {
-        CliKind::Copilot => read_installed_copilot_any(home),
+        CliKind::Copilot => read_installed_copilot_any_in(&copilot_profile(home)),
         CliKind::Claude => {
             // `claude plugin list --json` requires the CLI on PATH; if
             // it isn't, treat as "not installed" rather than spawning.
@@ -5158,7 +5188,8 @@ fn upgrade_copilot(home: &Path) -> bool {
     };
     let registration = copilot_marketplace_info_in(&copilot_profile(home));
     if !registration.valid
-        || !registration.path
+        || !registration
+            .path
             .as_deref()
             .is_some_and(|path| paths_equivalent(Path::new(path), &bundle_dir))
     {

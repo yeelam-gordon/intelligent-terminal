@@ -14,8 +14,8 @@ use super::{
 
 const MAP: &str = "extraKnownMarketplaces";
 
-pub(super) fn repair() {
-    match repair_for_current_user() {
+pub(super) fn repair(cancel: Option<tokio::sync::watch::Receiver<()>>) {
+    match repair_for_current_user(cancel) {
         Ok(true) => {
             tracing::info!(target: "copilot_hooks", "repaired the packaged Copilot marketplace")
         }
@@ -28,8 +28,12 @@ pub(super) fn repair() {
     }
 }
 
-fn repair_for_current_user() -> io::Result<bool> {
-    if !crate::cli::native_agent::hooks_allowed("copilot") {
+fn repair_for_current_user(cancel: Option<tokio::sync::watch::Receiver<()>>) -> io::Result<bool> {
+    if cancel
+        .as_ref()
+        .is_some_and(|stop| stop.has_changed().unwrap_or(true))
+        || !crate::cli::native_agent::hooks_allowed("copilot")
+    {
         return Ok(false);
     }
     let Some(package) = CopilotPackage::registered() else {
@@ -74,17 +78,35 @@ fn repair_for_current_user() -> io::Result<bool> {
         .build()?;
     let mut command = tokio::process::Command::new(exe);
     command.current_dir(&destination);
-    runtime.block_on(repair_with_provider(
-        command,
-        &settings,
-        &destination,
-        &initial,
-        |old| package.owns_older_catalog(old),
-        || {
-            CopilotPackage::registered().as_ref() == Some(&package)
-                && crate::cli::native_agent::hooks_allowed("copilot")
-        },
+    runtime.block_on(until_cancelled(
+        cancel,
+        repair_with_provider(
+            command,
+            &settings,
+            &destination,
+            &initial,
+            |old| package.owns_older_catalog(old),
+            || {
+                CopilotPackage::registered().as_ref() == Some(&package)
+                    && crate::cli::native_agent::hooks_allowed("copilot")
+            },
+        ),
     ))
+}
+
+async fn until_cancelled(
+    cancel: Option<tokio::sync::watch::Receiver<()>>,
+    repair: impl std::future::Future<Output = io::Result<bool>>,
+) -> io::Result<bool> {
+    if let Some(mut cancel) = cancel {
+        tokio::select! {
+            biased;
+            _ = cancel.changed() => Ok(false),
+            result = repair => result,
+        }
+    } else {
+        repair.await
+    }
 }
 
 async fn repair_with_provider(
@@ -93,7 +115,7 @@ async fn repair_with_provider(
     destination: &Path,
     initial: &Map<String, Value>,
     is_owned: impl FnOnce(&Path) -> bool,
-    still_eligible: impl FnOnce() -> bool,
+    still_eligible: impl Fn() -> bool,
 ) -> io::Result<bool> {
     let mut rpc = CopilotRpc::connect(command).await?;
     let paths = rpc.call("user.settings.getPaths", json!({})).await?;
@@ -118,7 +140,12 @@ async fn repair_with_provider(
         return Ok(false);
     };
     let enabled_before = raw.get("enabledPlugins");
-    if latest != initial || !still_eligible() {
+    let plugin_id = format!("{PLUGIN_NAME}@{MARKETPLACE_NAME}");
+    let explicit_enabled = enabled_before.and_then(|plugins| plugins.get(&plugin_id));
+    if latest != initial
+        || explicit_enabled.is_some_and(|enabled| !enabled.is_boolean())
+        || !still_eligible()
+    {
         return Ok(false);
     }
     let Repoint::Replace { expected, updated } =
@@ -164,7 +191,36 @@ async fn repair_with_provider(
     }) {
         return Err(unverified());
     }
+    // A deleted A can disappear from plugins.list even though the persisted
+    // enablement survives. Verify installation only after B is usable.
+    if let Some(expected_enabled) = explicit_enabled {
+        let installed = rpc.call("plugins.list", json!({})).await?;
+        if !matching_plugin_state(&installed, expected_enabled, destination) {
+            return Err(unverified());
+        }
+    }
+    if !still_eligible() {
+        return Err(unverified());
+    }
     Ok(true)
+}
+
+fn matching_plugin_state(installed: &Value, expected: &Value, destination: &Path) -> bool {
+    let Some(rows) = installed["plugins"].as_array() else {
+        return false;
+    };
+    let mut matching = rows.iter().filter(|row| {
+        row["name"].as_str() == Some(PLUGIN_NAME)
+            && row["marketplace"].as_str() == Some(MARKETPLACE_NAME)
+    });
+    matching.next().is_some_and(|row| {
+        let source_matches = row.get("rootPath").is_none_or(|root| {
+            root.as_str().is_some_and(|root| {
+                paths_equivalent(Path::new(root), &destination.join(PLUGIN_NAME))
+            })
+        });
+        expected.is_boolean() && row["enabled"] == *expected && source_matches
+    }) && matching.next().is_none()
 }
 
 fn read_user_map(settings: &Path) -> Option<Map<String, Value>> {

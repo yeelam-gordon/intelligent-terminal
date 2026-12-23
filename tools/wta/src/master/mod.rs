@@ -5100,15 +5100,18 @@ pub async fn run_master_mode(config: MasterConfig, pipe_name: String) -> Result<
     let repair_copilot = normalize_allowed_agent_ids(&config.allowed_agent_ids)
         .is_none_or(|allowed| allowed.contains("copilot"));
     let setup_hooks = config.session_management_enabled;
+    let (repair_lifetime, repair_cancel) = tokio::sync::watch::channel(());
     if repair_copilot || setup_hooks {
         // Packaged catalog maintenance is independent of Sessions. Keep it
         // and the existing authorized setup off the ACP startup path.
         tokio::task::spawn_blocking(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if repair_copilot {
-                    crate::agent_hooks_installer::repair_copilot_marketplace();
+                    crate::agent_hooks_installer::repair_copilot_marketplace_on_startup(
+                        repair_cancel.clone(),
+                    );
                 }
-                setup_hooks.then(|| {
+                (setup_hooks && repair_cancel.has_changed().is_ok()).then(|| {
                     crate::agent_hooks_installer::reconcile_agent_hooks(
                         crate::agent_hooks_installer::CliScope::All,
                     )
@@ -5153,6 +5156,9 @@ pub async fn run_master_mode(config: MasterConfig, pipe_name: String) -> Result<
     let result = local_set
         .run_until(async move { run_master_loop(config, pipe_name).await })
         .await;
+    // Dropping the sender cancels a stalled provider request and closes its
+    // private process job before the outer Tokio runtime waits on workers.
+    drop(repair_lifetime);
 
     // Every master-side failure (named-pipe create/connect, agent CLI spawn,
     // ACP initialize timeout/failure, accept-loop shutdown) funnels through

@@ -5050,6 +5050,23 @@ fn read_installed_copilot_any_surfaces_a_registration_whose_directory_is_gone() 
 }
 
 #[test]
+fn read_installed_copilot_in_an_explicit_profile_does_not_read_the_default() {
+    let home = unique_dir("copilot-default-home");
+    let profile = unique_dir("copilot-relocated-profile");
+    let former_catalog = unique_dir("copilot-relocated-former-catalog");
+    write_copilot_settings(&profile, &former_catalog, Some(false));
+    fs::remove_dir_all(&former_catalog).unwrap();
+
+    assert!(read_installed_copilot_any(&home).unwrap().is_none());
+    let disabled = read_installed_copilot_any_in(&profile).unwrap().unwrap();
+    assert!(!disabled.enabled);
+    assert_eq!(
+        disabled.registered_source.as_deref(),
+        Some(former_catalog.as_path())
+    );
+}
+
+#[test]
 fn stale_live_copilot_does_not_run_plugin_update() {
     let home = unique_dir("copilot-pruned-decide");
     let cfg_dir = home.join(".copilot");
