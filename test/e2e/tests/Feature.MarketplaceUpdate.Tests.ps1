@@ -17,7 +17,22 @@ Describe 'Feature: packaged marketplace servicing' -Tag 'Feature' -Skip:($env:IT
         }
         $repo = (Resolve-Path $env:ITE2E_MARKETPLACE_SOURCE).Path
         $release = "$repo\bin\x64\Release"
-        [xml]$source = Get-Content "$repo\src\cascadia\CascadiaPackage\Package.appxmanifest" -Raw
+        # The private layout below exercises Release binaries. Check the actual
+        # shipping selections separately so that cannot mask a branding mismatch.
+        $project = Join-Path $repo 'src\cascadia\CascadiaPackage\CascadiaPackage.wapproj'
+        foreach ($brand in 'Dev','Preview','Canary','Release') {
+            $result = & msbuild.exe $project /nologo /v:q /p:Platform=x64 /p:Configuration=Release `
+                "/p:WindowsTerminalBranding=$brand" "/p:SolutionDir=$repo\" -getItem:AppxManifest
+            if ($LASTEXITCODE) { throw "Cannot evaluate the $brand package manifest" }
+            $selected = @((($result -join "`n") | ConvertFrom-Json).Items.AppxManifest)
+            $selected.Count | Should -Be 1
+            [xml]$manifestXml = Get-Content -LiteralPath $selected[0].FullPath -Raw
+            if ($brand -eq 'Release') {
+                $source = $manifestXml
+            } else {
+                $manifestXml.SelectNodes('//*[@EntryPoint="Microsoft.IntelligentTerminal.MarketplaceUpdateTask" or @ActivatableClassId="Microsoft.IntelligentTerminal.MarketplaceUpdateTask" or @GroupId="MarketplaceRefresh"]').Count | Should -Be 0
+            }
+        }
         $app = $source.Package.Applications.Application | Where-Object Id -CEQ 'App'
         $extensions = $app.Extensions.ChildNodes | Where-Object Category -In 'windows.updateTask','windows.fullTrustProcess'
         $server = $source.Package.Extensions.ChildNodes | Where-Object Category -EQ 'windows.activatableClass.inProcessServer'
