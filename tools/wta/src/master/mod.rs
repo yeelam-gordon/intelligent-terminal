@@ -5154,11 +5154,8 @@ pub async fn run_master_mode(config: MasterConfig, pipe_name: String) -> Result<
 
     let local_set = LocalSet::new();
     let result = local_set
-        .run_until(async move { run_master_loop(config, pipe_name).await })
+        .run_until(async move { run_master_loop(config, pipe_name, repair_lifetime).await })
         .await;
-    // Dropping the sender cancels a stalled provider request and closes its
-    // private process job before the outer Tokio runtime waits on workers.
-    drop(repair_lifetime);
 
     // Every master-side failure (named-pipe create/connect, agent CLI spawn,
     // ACP initialize timeout/failure, accept-loop shutdown) funnels through
@@ -5332,7 +5329,11 @@ fn create_master_pipe_instance(
     }
 }
 
-async fn run_master_loop(config: MasterConfig, pipe_name: String) -> Result<()> {
+async fn run_master_loop(
+    config: MasterConfig,
+    pipe_name: String,
+    repair_lifetime: tokio::sync::watch::Sender<()>,
+) -> Result<()> {
     let shutdown = shutdown::ShutdownSignal::from_environment()?;
     // Best-effort wtcli/COM channel for intellterm.wta/focus_session AND
     // the WT connection_state -> PaneClosed bridge: master demotes F2 rows
@@ -5598,6 +5599,9 @@ async fn run_master_loop(config: MasterConfig, pipe_name: String) -> Result<()> 
         tokio::select! {
             biased;
             _ = &mut shutdown_requested => {
+                // Cancel the repair before asynchronous session cleanup so
+                // it cannot finish and start ordinary setup during shutdown.
+                drop(repair_lifetime);
                 drop(server);
                 shutdown_master(&inner).await;
                 return Ok(());
