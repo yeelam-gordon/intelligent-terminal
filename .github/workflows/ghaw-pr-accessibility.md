@@ -394,7 +394,7 @@ jobs:
                     finding.file === candidate.path && finding.line === candidate.line);
                   return matches.length === 1 ? [{ ...candidate, canonicalId: matches[0].stable_id }] : [];
                 });
-                body = await publishReviewThreads({ github, core, workflow, body, findings: eligible,
+                body = await publishReviewThreads({ github, core, workflow, body, findings: eligible, env: process.env,
                   actionable: reviewed.some(f => ['HIGH', 'MEDIUM'].includes(f.severity) && f.disposition !== 'fixed'),
                   target: { ...context.repo, pull_number: target.issue_number },
                   head: EXPECTED_HEAD_SHA, base: EXPECTED_BASE_SHA });

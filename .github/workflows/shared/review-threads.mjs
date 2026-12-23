@@ -76,6 +76,8 @@ export async function publishReviewThreads({ github, core, target, workflow, hea
   const workflowRun = `\n\n[Workflow run](${repoUrl}/actions/runs/${run}/attempts/${attempt})`;
   // Use the run ID (not the attempt) so a manual rerun cannot resubmit.
   const reviewMarker = `<!-- gh-aw-native-review:${workflow}:${run}:${head}:${base} -->`;
+  const reportHash = createHash('sha256').update(JSON.stringify([body, candidates])).digest('hex');
+  const reportMarker = `<!-- gh-aw-native-report:${reportHash} -->`;
   const findReview = async () => (await github.paginate(pulls.listReviews, { ...request, per_page: 100 }))
     .find(r => r.user?.login === BOT && r.commit_id === head &&
       r.state === 'COMMENTED' && r.body?.startsWith(`${reviewMarker}\n`));
@@ -91,7 +93,13 @@ export async function publishReviewThreads({ github, core, target, workflow, hea
   let review;
   try {
     review = await findReview();
-    if (review) return await current() ? checkpoint(body, `${prUrl}#pullrequestreview-${review.id}`) : null;
+    if (review) {
+      if (!await current()) return null;
+      // The workflow's rerun can produce different findings on the same SHA.
+      // Preserve them in a standalone checkpoint without linking an old report.
+      return review.body.split('\n', 2)[1] === reportMarker
+        ? checkpoint(body, `${prUrl}#pullrequestreview-${review.id}`) : body;
+    }
     // REST retains native root comments for both open and resolved threads.
     let seen = new Map(), patches = new Map();
     if (candidates.length) {
@@ -123,7 +131,7 @@ export async function publishReviewThreads({ github, core, target, workflow, hea
           'leave it open while work is outstanding.' +
           `\n\n<!-- reviewed-head: ${head}; observed-base: ${base} -->${workflowRun}` });
     }
-    const overview = associated => `${reviewMarker}\n${body}` + (rows.size ? '\n\n### Finding threads\n\n' +
+    const overview = associated => `${reviewMarker}\n${reportMarker}\n${body}` + (rows.size ? '\n\n### Finding threads\n\n' +
       [...rows].map(([marker, { f, prior }]) => {
         const verified = associated.get(marker);
         const status = verified ? `[Thread in this review](${threadLink(verified)})` :
@@ -132,9 +140,9 @@ export async function publishReviewThreads({ github, core, target, workflow, hea
       }).join('\n') + '\n\nOpen or resolve conversations on GitHub; these links do not report live status.' : '') +
       workflowRun;
     const initial = overview(new Map());
-    if (initial.length > 65536) return body;
     // Check after reading the diff and prior reviews, immediately before POST.
     if (!await current()) return null;
+    if (initial.length > 65536) return body;
     try {
       ({ data: review } = await pulls.createReview({
         ...request, commit_id: head, event: 'COMMENT', body: initial, comments: planned
@@ -144,6 +152,7 @@ export async function publishReviewThreads({ github, core, target, workflow, hea
       // response. Read back once; fall back to the checkpoint, never another POST.
       review = await findReview();
       if (!review) throw Error('Native review not verified.');
+      if (review.body.split('\n', 2)[1] !== reportMarker) return await current() ? body : null;
     }
     if (review.state !== 'COMMENTED' || review.commit_id !== head || !Number.isSafeInteger(review.id))
       throw Error('Native review response did not match the reviewed snapshot.');

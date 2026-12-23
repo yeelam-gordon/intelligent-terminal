@@ -62,8 +62,8 @@ function fixture(options = {}) {
   };
   const core = { warning: warning => warnings.push(warning) };
   return { calls, updates, warnings,
-    publish: (findings, actionable) =>
-      publishReviewThreads({ github, core, target, workflow, head, base, body, findings, actionable }) };
+    publish: (findings, actionable, report = body) =>
+      publishReviewThreads({ github, core, target, workflow, head, base, body: report, findings, actionable }) };
 }
 
 test('only the structured appendix is removed; invalid metadata leaves the full finding table', () => {
@@ -140,6 +140,8 @@ test('an accepted POST with lost response is recovered, not submitted again', as
   const findings = [finding('accepted')];
   assert.match(await publish(findings), /#pullrequestreview-700/);
   assert.match(await publish(findings), /#pullrequestreview-700/);
+  const changed = `${body}\nNew actionable finding`;
+  assert.equal(await publish([finding('new-finding')], false, changed), changed);
   assert.equal(calls.length, 1);
 });
 
@@ -177,4 +179,14 @@ test('structured actionable findings without anchors can submit a summary-only r
   await publish([{ id: 'cross-cutting', severity: 'HIGH', message: 'Keep one owner.' }]);
   assert.deepEqual(calls[0].comments, []);
   assert.match(calls[0].body, /cross-cutting.*Summary only/);
+});
+
+test('oversized native overview falls back only while the admitted snapshot is current', async () => {
+  const report = body.padEnd(65530, 'x');
+  const current = fixture();
+  assert.equal(await current.publish([finding('large')], false, report), report);
+  assert.equal(current.calls.length, 0);
+  const stale = fixture({ staleAt: 1 });
+  assert.equal(await stale.publish([finding('large')], false, report), null);
+  assert.equal(stale.calls.length, 0);
 });
