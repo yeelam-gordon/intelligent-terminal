@@ -1,5 +1,5 @@
 #Requires -Modules @{ ModuleName='Pester'; ModuleVersion='5.0.0' }
-# No Terminal activation or provider. The private B registration must outlive Pester.
+# No Terminal activation or provider. The final private registration must outlive Pester.
 Describe 'Feature: packaged marketplace servicing' -Tag 'Feature' -Skip:($env:ITE2E_REGISTER_MARKETPLACE -cne '1') {
     BeforeAll {
         Import-Module "$PSScriptRoot\..\ItE2E\ItE2E.psd1" -Force
@@ -27,7 +27,7 @@ Describe 'Feature: packaged marketplace servicing' -Tag 'Feature' -Skip:($env:IT
 
         $root = (New-Item -ItemType Directory -Path "$env:LOCALAPPDATA\ItE2E-Marketplace\$family").FullName
         # A wrong shim branch goes to the GUI sentinel, never a real Terminal.
-        # Append one line per invocation outside the two registered layouts.
+        # A fresh install is quiet, B succeeds, and C simulates a failed worker.
         $code = @'
 #include <windows.h>
 #include <filesystem>
@@ -42,7 +42,9 @@ int record() {
     auto file = CreateFileW((dir.parent_path()/L"calls.txt").c_str(), FILE_APPEND_DATA,
         FILE_SHARE_READ|FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     DWORD written{};
-    return !WriteFile(file, line.data(), static_cast<DWORD>(line.size()*2), &written, nullptr);
+    if (!WriteFile(file, line.data(), static_cast<DWORD>(line.size()*2), &written, nullptr)) return 1;
+    CloseHandle(file);
+    return dir.filename() == L"C" ? 1 : 0;
 }
 int wmain() { return record(); }
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) { return record(); }
@@ -56,8 +58,9 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) { return record(); }
             }
         } finally { Pop-Location }
 
-        foreach ($variant in 'A','B') {
-            $version = if ($variant -eq 'A') { '1.0.0.0' } else { '1.1.0.0' }
+        $versions = [ordered]@{ A='1.0.0.0'; B='1.1.0.0'; C='1.2.0.0' }
+        foreach ($variant in $versions.Keys) {
+            $version = $versions[$variant]
             $dir = (New-Item -ItemType Directory "$root\$variant").FullName
             Copy-Item "$root\console.exe" "$dir\wta.exe"
             Copy-Item "$root\windows.exe" "$dir\WindowsTerminal.exe"
@@ -95,15 +98,23 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) { return record(); }
             $installed.InstallLocation | Should -Be $dir
             $installed.Version.ToString() | Should -Be $version
             $installed.Status.ToString() | Should -Be 'Ok'
-            if ($variant -eq 'B') {
+            if ($variant -ne 'A') {
                 $deadline = [datetime]::UtcNow.AddSeconds(60)
-                while (!(Test-Path "$root\calls.txt") -and [datetime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 200 }
+                do {
+                    $calls = @(Get-Content "$root\calls.txt" -Encoding Unicode -ErrorAction SilentlyContinue)
+                    if ($calls -ccontains "$variant wta.exe hidden wta.exe hooks refresh-marketplaces") { break }
+                    Start-Sleep -Milliseconds 200
+                } while ([datetime]::UtcNow -lt $deadline)
             }
             Start-Sleep -Seconds 5
             if ($variant -eq 'A') { Test-Path "$root\calls.txt" | Should -BeFalse }
+            $after = Get-AppxPackage -Name $name
+            $after.Version.ToString() | Should -Be $version
+            $after.Status.ToString() | Should -Be 'Ok'
         }
         $calls = @(Get-Content "$root\calls.txt" -Encoding Unicode)
-        $calls.Count | Should -Be 1
+        $calls.Count | Should -Be 2
         $calls[0] | Should -BeExactly 'B wta.exe hidden wta.exe hooks refresh-marketplaces'
+        $calls[1] | Should -BeExactly 'C wta.exe hidden wta.exe hooks refresh-marketplaces'
     }
 }
