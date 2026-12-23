@@ -5097,18 +5097,25 @@ pub async fn run_master_mode(config: MasterConfig, pipe_name: String) -> Result<
         "=== wta-master starting ==="
     );
 
-    if config.session_management_enabled {
-        // Reconciliation is fire-and-forget so slow third-party plugin
-        // managers never delay ACP startup. Missing hooks are installed and
-        // stale hooks are upgraded; failures remain isolated to session status.
-        tokio::task::spawn_blocking(|| {
+    let repair_copilot = normalize_allowed_agent_ids(&config.allowed_agent_ids)
+        .is_none_or(|allowed| allowed.contains("copilot"));
+    let setup_hooks = config.session_management_enabled;
+    if repair_copilot || setup_hooks {
+        // Packaged catalog maintenance is independent of Sessions. Keep it
+        // and the existing authorized setup off the ACP startup path.
+        tokio::task::spawn_blocking(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::agent_hooks_installer::reconcile_agent_hooks(
-                    crate::agent_hooks_installer::CliScope::All,
-                )
+                if repair_copilot {
+                    crate::agent_hooks_installer::repair_copilot_marketplace();
+                }
+                setup_hooks.then(|| {
+                    crate::agent_hooks_installer::reconcile_agent_hooks(
+                        crate::agent_hooks_installer::CliScope::All,
+                    )
+                })
             }));
             match result {
-                Ok(outcome) if !outcome.succeeded() => {
+                Ok(Some(outcome)) if !outcome.succeeded() => {
                     for failure in outcome.spawn_failures {
                         tracing::warn!(
                             target: "agent_hooks",
