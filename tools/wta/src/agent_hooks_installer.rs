@@ -1790,6 +1790,11 @@ fn install_for_copilot(home: &Path) -> InstallOutcome {
             );
         }
     } else {
+        if valid {
+            return InstallOutcome::Failed(
+                "Copilot marketplace points to a different source".into(),
+            );
+        }
         let bundle_path = bundle_dir.to_string_lossy();
         if let Err(e) = run_plugin_cli(
             "copilot",
@@ -1798,6 +1803,15 @@ fn install_for_copilot(home: &Path) -> InstallOutcome {
             &[],
         ) {
             return InstallOutcome::Failed(format!("copilot plugin marketplace add failed: {e}"));
+        }
+        let registration = copilot_marketplace_info_in(&copilot_dir);
+        if !registration.valid
+            || !registration
+                .path
+                .as_deref()
+                .is_some_and(|path| paths_equivalent(Path::new(path), &bundle_dir))
+        {
+            return InstallOutcome::Failed("Copilot marketplace source could not be verified".into());
         }
     }
 
