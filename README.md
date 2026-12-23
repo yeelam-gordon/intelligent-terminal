@@ -12,8 +12,8 @@
 - [What is Intelligent Terminal?](#what-is-intelligent-terminal)
 - [Try it in your workflow](#try-it-in-your-workflow)
   - [Local models and custom providers](./doc/local-models.md)
-  - [Find the agent waiting for you](./doc/osc-7501-quickstart.md#find-the-agent-waiting-for-you)
-  - [Live status for your own scripts](./doc/osc-7501-quickstart.md#make-your-script-ask-for-attention)
+  - [Live status for agents](./doc/osc-7501-quickstart.md#see-what-your-agents-are-doing)
+  - [Build results and release approvals](./doc/osc-7501-quickstart.md#know-when-a-release-needs-your-approval)
 - [Installing and running Intelligent Terminal](#installing-and-running-intelligent-terminal)
   - [Microsoft Store](#microsoft-store-recommended)
   - [WinGet](#winget)
@@ -43,17 +43,20 @@
 
 ## What is Intelligent Terminal?
 
-Intelligent Terminal is an experimental fork of [Windows Terminal](https://github.com/microsoft/terminal) that installs alongside it. Keep working in your usual shell and open the agent pane when you want help.
+Intelligent Terminal is an experimental fork of [Windows Terminal](https://github.com/microsoft/terminal) with native agent integration. It installs alongside Windows Terminal.
 
-Use your preferred [Agent Client Protocol (ACP)-compatible](https://agentclientprotocol.com/get-started/agents) CLI or get started with [GitHub Copilot CLI](https://github.com/features/copilot/cli/).
+Intelligent Terminal works with any [Agent Client Protocol (ACP)-compatible](https://agentclientprotocol.com/get-started/agents) agent CLI. Install your preferred agent CLI on your PC. If it isn't detected, [add its ACP command in Settings](./doc/faq.md#4-can-i-use-a-custom-acp-compatible-agent-qwen-cline-goose-cursor-).
+If you don't have a preferred agent, we'll get you set up with [GitHub Copilot CLI](https://github.com/features/copilot/cli/).
+
+Intelligent Terminal takes all the features you love in Windows Terminal such as:  tabs, profiles, themes, settings, shells, and keyboard shortcuts, which all work the way you expect.
 
 Read the [announcement blog post](https://devblogs.microsoft.com/commandline/announcing-intelligent-terminal-version-0-1/) for more details.
 
 ## Try it in your workflow
 
-- **Turn a failed command into a working script.** Ask a local model about the error in your shell, then turn the fix into a reusable PowerShell function. [Try it with a build report](./doc/local-models.md).
-- **Find the agent waiting for you.** One agent is writing tests. Another stopped to ask a question. [Spot the right tab in the sidebar](./doc/osc-7501-quickstart.md#find-the-agent-waiting-for-you) without checking each one.
-- **Let your scripts tell you when to come back.** Keep working while tests run. When the sidebar says **Permission requested**, return to decide whether to publish. [Try the two-tab demo](./doc/osc-7501-quickstart.md#make-your-script-ask-for-attention) without installing an agent.
+- **Use a model running on your PC for shell help and coding.** [Connect Ollama, LM Studio or another compatible server](./doc/local-models.md), then ask about a failed command and turn the fix into a reusable function without pasting the error.
+- **See what your agents are doing without switching tabs.** [The sidebar shows live OSC 7501 updates](./doc/osc-7501-quickstart.md#see-what-your-agents-are-doing) from any agent that reports them, including your own. See which tasks are progressing and which need an answer.
+- **Know when a release needs your approval.** [Bring your build and release workflow into the sidebar](./doc/osc-7501-quickstart.md#know-when-a-release-needs-your-approval) so you can tell a failed test from a deployment waiting for your decision, even without an AI agent.
 
 ---
 
@@ -91,7 +94,7 @@ winget install --id Microsoft.IntelligentTerminal -e
 
 1. On first launch, choose your agent. Intelligent Terminal auto-detects several [ACP-compatible](https://agentclientprotocol.com/get-started/agents) agents on your machine (Copilot/Claude/Codex/Gemini/OpenCode/Antigravity). If no agents are found, it defaults to GitHub Copilot CLI and installs it for you via WinGet.
 2. Use your agent's default service and sign in if prompted, or [connect a local model or hosted endpoint](./doc/local-models.md). For GitHub Copilot Enterprise, press <kbd>E</kbd> at the sign-in prompt and enter your enterprise host (for example, `your-org.ghe.com`); the last host you used is remembered.
-3. Ask about your shell output in the agent pane. When a command suggestion appears, choose whether to run it, copy it into your shell, or dismiss it.
+3. Ask about your shell output in the [agent pane](#agent-pane). When a command suggestion appears, choose whether to run it, copy it into your shell, or dismiss it. [Try diagnosing a failed command](./doc/local-models.md#diagnose-the-missing-column).
 
 > [!TIP]
 > If you see "running scripts is disabled on this system" or an `UnauthorizedAccess` error in PowerShell, your execution policy is blocking your profile and Intelligent Terminal can't initialize shell integration. Run:
@@ -128,7 +131,7 @@ Configure agent features under **Settings > Agents**. The agent pane and command
 |---------|---------|--------------------|
 | Agent | Choose the agent for the agent pane. GitHub Copilot is the default; other built-in agents and custom ACP-compatible commands are supported. | `/agent` |
 | Model | Choose the agent pane's model. Configure agent-provided session options or select a configured BYOK model for the current pane. | `/config`, `/model` |
-| Custom endpoint or local model | [Configure a provider](#custom-providers-byok) for GitHub Copilot or OpenCode. | `/model` to select an added model |
+| Custom endpoint or local model | [Connect the agent pane to your own model server](#custom-providers-byok). | `/model` to select an added model |
 | Pane position | Top, Bottom (default), Left, or Right. | `/move left\|right\|up\|down` |
 | Error detection | **Off**, **Detect errors** (default), or **Detect and fix errors**. Detect errors stays local; Detect and fix errors automatically sends failure context to your agent for suggested fixes. | <kbd>Ctrl+Alt+.</kbd> to analyze an error; `/fix` for manual diagnosis |
 | Sessions | Track running agents and sessions that need your attention. Enabled by default. | <kbd>Ctrl+Shift+/</kbd> or `/sessions` to open agent management |
@@ -224,7 +227,7 @@ Inside the agent pane, type `/` to see available commands. Type `/help` at any t
 
 #### Custom Providers (BYOK)
 
-[Connect a local model or a hosted endpoint](./doc/local-models.md) that supports OpenAI-compatible Chat Completions. Local servers can work without a key. If you supply one, Intelligent Terminal stores it in Windows Credential Manager.
+[Connect a local model or a hosted endpoint](./doc/local-models.md#connect-a-local-model) that supports OpenAI-compatible Chat Completions. GitHub Copilot and OpenCode use this shared setting. For other agents, check [the agent's own provider options](./doc/local-models.md#already-using-an-agent-cli).
 
 ### Agent Management
 
@@ -235,7 +238,7 @@ Inside the agent pane, type `/` to see available commands. Type `/help` at any t
 In horizontal tab mode, press <kbd>Ctrl+Shift+/</kbd> or click the sessions icon to find tracked sessions, including those in another window. In sidebar mode, use **Recent agent sessions**.
 
 Turn on **Agent status** in the sidebar to see progress and requests for input in open tabs.
-See [which updates Claude Code, Codex, Pi, and Crush report](./doc/program-status.md#agent-adoption-evidence).
+Any CLI that emits OSC 7501 can [show status in its open tab](./doc/osc-7501-quickstart.md#see-what-your-agents-are-doing), including custom agents.
 
 While a tracked built-in agent session is live, its terminal pane uses the agent's icon. Vertical pane rows show their own icons; tab headers in both layouts follow the focused terminal pane. Focusing the AI helper keeps its associated terminal pane as the source. When the session ends, or the provider is custom or unknown, the profile icon is used instead. This works whether or not Agent status is selected as visible tab metadata.
 
@@ -286,7 +289,7 @@ All of this is held in memory for the active session only and discarded when the
 
 - Choose your agent CLI at any time in Settings > Agents
 - Disable auto error detection to prevent shell output from being detected automatically
-- Terminal action cards require your confirmation. The agent's own tools follow its [permission settings](#configuration).
+- Intelligent Terminal asks for confirmation before running a command from an action card. The agent's own tools follow its [permission settings](#configuration).
 
 Intelligent Terminal only collects usage data and sends it to Microsoft to help improve our products and services. Read our [privacy statement](https://go.microsoft.com/fwlink/?LinkID=824704) to learn more. See [PRIVACY.md](./PRIVACY.md) for details and instructions on how to disable telemetry.
 

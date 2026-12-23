@@ -1,4 +1,4 @@
-# Turn a failed command into a working script with a local model
+# Use a local model for shell help and coding
 
 Your build report has a `duration_ms` column. PowerShell says it doesn't exist.
 Ask the agent pane to explain the error without pasting the output, then have
@@ -15,8 +15,7 @@ Already connected a local model? [Try the build report](#diagnose-the-missing-co
 
 ## Connect a local model
 
-Use a local model and server that support [streaming and tool calls](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-llm-models)
-over the OpenAI-compatible Chat Completions API.
+Already running a model server? [Find its base URL and model ID](#find-your-model-id).
 If you're starting with [Ollama on Windows](https://docs.ollama.com/windows),
 one example is [Qwen 3.5 9B](https://ollama.com/library/qwen3.5:9b).
 The download is about 7.6 GB. Skip it if you already have a suitable model.
@@ -33,11 +32,17 @@ the allocated context.
 
 ### Find your model ID
 
+The servers below are examples, not a fixed list. You can use another server
+that implements **OpenAI-compatible Chat Completions** (`POST /chat/completions`
+relative to the API root). Choose a model and server that support
+[streaming and tool calls](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-llm-models).
+A Responses-only endpoint won't work with this setting.
+
 | Server | Base URL |
 | --- | --- |
 | [Ollama](https://docs.ollama.com/openai) | `http://localhost:11434/v1` |
 | [LM Studio](https://lmstudio.ai/docs/cli/serve/server-start) | `http://localhost:1234/v1` when started with `lms server start --port 1234` |
-| [vLLM](https://docs.vllm.ai/en/stable/serving/online_serving/) or another OpenAI-compatible Chat Completions server | Use the server's API root, without the final `/chat/completions` |
+| [vLLM](https://docs.vllm.ai/en/stable/serving/online_serving/) or another compatible server | Use the server's API root, without the final `/chat/completions` |
 
 For a keyless server, paste this into PowerShell and enter the **Base URL**
 above. If the server requires a key or doesn't expose `/models`, use the ID
@@ -62,6 +67,11 @@ marked `:cloud` if you want local inference.
 
 ### Select the model in Intelligent Terminal
 
+Intelligent Terminal has six built-in agents. **GitHub Copilot and OpenCode**
+read the endpoint you enter here. If you use Claude Code, Codex, Gemini or
+Antigravity, local model support depends on the agent's own configuration.
+For example, [Ollama can launch Claude Code and Codex directly](#already-using-an-agent-cli).
+
 1. In **Settings > Agents > Agent pane**, select **GitHub Copilot** or
    **OpenCode**. Expand **Custom endpoint or local model** and choose **Add endpoint**.
 2. Paste the **Base URL** and **Model ID**. Leave **API key** blank for a
@@ -71,9 +81,7 @@ marked `:cloud` if you want local inference.
 
 ![Add custom endpoint with the Ollama base URL, the exact model ID qwen3.5:9b, and the optional API key left blank.](images/local-model-endpoint.png)
 
-Terminal also supports Claude Code, Codex, Gemini and Antigravity in the pane.
-Only Copilot and OpenCode use this shared endpoint setting. Other agents
-manage their own providers. **Keep this exercise in the same pane:** a task
+**Keep this exercise in the same pane:** a task
 delegated to another tab can use a different model.
 
 ## Diagnose the missing column
