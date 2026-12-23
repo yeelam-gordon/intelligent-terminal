@@ -760,6 +760,10 @@ classified changed file, not just files with findings. Use the skill's
 translated-resource exception.
 For no findings, omit detailed `review_checks` or use `[]`.
 
+Choose `disposition` by severity: HIGH uses `fixed`, `remaining`, or `blocked`;
+MEDIUM and LOW use `advice` or `skipped`. The example shows MEDIUM advice. Add
+`repair_recipe: "AXSTATIC001-remove-raw-view"` only for a fixed finding.
+
 Write `Generated Files/${{ env.ACCESSIBILITY_RUN }}/final.json` once, preserving
 the prepared fields described above and adding these review fields:
 
@@ -779,7 +783,7 @@ the prepared fields described above and adding these review fields:
   "findings": [
     {
       "stable_id": "prepared or deterministic finding ID",
-      "severity": "HIGH|MEDIUM|LOW",
+      "severity": "MEDIUM",
       "confidence": "high|medium|low",
       "file": "repository/path",
       "line": 1,
@@ -789,8 +793,7 @@ the prepared fields described above and adding these review fields:
       "evidence": "source/peer/resource evidence",
       "proposed_fix": "repair or recommendation",
       "validation": [],
-      "disposition": "HIGH: fixed|remaining|blocked; MEDIUM/LOW: advice|skipped",
-      "repair_recipe": "AXSTATIC001-remove-raw-view (fixed only)"
+      "disposition": "advice"
     }
   ],
   "dismissed_signals": [
