@@ -126,6 +126,18 @@ test('canonical findings do not reopen resolved threads when a model chooses a n
   assert.match(rerun.calls[0].body, /new-key.*#discussion_r77/);
 });
 
+test('an unanchorable duplicate cannot suppress a valid ID or canonical nomination', async () => {
+  const { calls, publish } = fixture();
+  await publish([
+    finding('same-id', { path: 'truncated.cpp' }),
+    finding('same-id'),
+    finding('first-canonical', { line: 13, canonicalId: 'canonical-finding' }),
+    finding('valid-canonical', { line: 11, canonicalId: 'canonical-finding' }),
+  ]);
+  assert.deepEqual(calls[0].comments.map(c => c.body.split('\n')[0]),
+    [marker('same-id'), marker('valid-canonical')]);
+});
+
 test('bounds the batch and uses the full checkpoint if the API rejects publication', async () => {
   const candidates = Array.from({ length: 8 }, (_, id) => finding(`issue-${id}`));
   const failed = fixture({ reject: true });

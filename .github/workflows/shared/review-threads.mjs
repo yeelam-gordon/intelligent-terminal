@@ -111,19 +111,28 @@ export async function publishReviewThreads({ github, core, target, workflow, hea
         core.warning('Could not verify gh-aw inline anchors or deduplication; publishing the overview only.');
       }
     }
-    const nominated = new Set();
-    for (const f of candidates.sort((a, b) => a.severity.localeCompare(b.severity))) {
+    const nominations = candidates.map(f => {
       const marker = `<!-- gh-aw-review-thread:${workflow}:${f.id} -->`;
       const canonical = typeof f.canonicalId === 'string' && f.canonicalId
         ? `<!-- gh-aw-canonical-finding:${workflow}:${createHash('sha256').update(f.canonicalId).digest('hex')} -->` : marker;
-      if (nominated.has(marker) || nominated.has(canonical)) continue;
-      nominated.add(marker).add(canonical);
       const prior = seen.get(marker) ?? seen.get(canonical);
       const { path, side, line } = f;
+      const anchored = typeof path === 'string' && ['LEFT', 'RIGHT'].includes(side) &&
+        Number.isSafeInteger(line) && line > 0 && isChangedLine(patches.get(path), side, line);
+      return { f, marker, canonical, prior, anchored };
+    });
+    const priority = n => n.prior ? 0 : n.anchored ? 1 : 2;
+    const bySeverity = (a, b) => a.f.severity.localeCompare(b.f.severity);
+    // Let existing roots win first, then valid anchors, then summary-only
+    // nominations. An unanchorable duplicate must not claim a finding's slot.
+    nominations.sort((a, b) => priority(a) - priority(b) || bySeverity(a, b));
+    const nominated = new Set();
+    for (const { f, marker, canonical, prior, anchored } of nominations) {
+      if (nominated.has(marker) || nominated.has(canonical)) continue;
+      nominated.add(marker).add(canonical);
       rows.set(marker, { f, prior });
-      if (prior || planned.length >= MAX_THREADS || typeof path !== 'string' ||
-          !['LEFT', 'RIGHT'].includes(side) || !Number.isSafeInteger(line) || line <= 0 ||
-          !isChangedLine(patches.get(path), side, line)) continue;
+      if (prior || !anchored || planned.length >= MAX_THREADS) continue;
+      const { path, side, line } = f;
       planned.push({ path, side, line,
         body: `${marker}\n${canonical !== marker ? `${canonical}\n` : ''}**${f.severity}** · ${plain(f.message)}\n\n` +
           'Reply with your disposition: **Fixed** (commit or evidence), **Won’t fix** (rationale), or ' +
@@ -132,7 +141,7 @@ export async function publishReviewThreads({ github, core, target, workflow, hea
           `\n\n<!-- reviewed-head: ${head}; observed-base: ${base} -->${workflowRun}` });
     }
     const overview = associated => `${reviewMarker}\n${reportMarker}\n${body}` + (rows.size ? '\n\n### Finding threads\n\n' +
-      [...rows].map(([marker, { f, prior }]) => {
+      [...rows].sort((a, b) => bySeverity(a[1], b[1])).map(([marker, { f, prior }]) => {
         const verified = associated.get(marker);
         const status = verified ? `[Thread in this review](${threadLink(verified)})` :
           prior ? `[Existing thread](${threadLink(prior)})` : 'Summary only (no verified thread)';
