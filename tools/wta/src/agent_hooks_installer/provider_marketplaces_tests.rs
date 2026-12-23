@@ -103,6 +103,23 @@ fn current_and_unowned_sources_do_not_enter_repair() {
 }
 
 #[test]
+fn only_absent_profile_overrides_use_the_default() {
+    let home = Path::new(r"Q:\home");
+    for name in [".claude", ".codex"] {
+        assert_eq!(
+            selected_profile(None, Some(home), name),
+            Some(home.join(name))
+        );
+        for invalid in ["", "relative"] {
+            assert_eq!(
+                selected_profile(Some(std::ffi::OsStr::new(invalid)), Some(home), name),
+                None
+            );
+        }
+    }
+}
+
+#[test]
 fn alternate_profiles_use_their_own_opt_outs_and_registry() {
     let fixture = fixture();
     let selected = fixture.0.join("profile");
@@ -227,6 +244,19 @@ async fn real_claude_repairs_existing_staging_and_missing_package() {
             .await;
             fs::rename(&a, fixture.0.join("removed")).unwrap();
         }
+        // Simulate a concurrent registry replacement during the provider query.
+        let registry = profile.join(r"plugins\known_marketplaces.json");
+        let moved = fixture.0.join("saved-registry");
+        let initial = fs::read(profile.join("settings.json")).unwrap();
+        let changed = refresh_claude(&endpoint, &b, &a, || {
+            fs::rename(&registry, &moved).unwrap();
+            true
+        })
+        .await
+        .unwrap();
+        assert!(!changed);
+        assert_eq!(fs::read(profile.join("settings.json")).unwrap(), initial);
+        fs::rename(&moved, &registry).unwrap();
         assert!(
             tokio::time::timeout(DEADLINE, refresh_claude(&endpoint, &b, &a, || true))
                 .await

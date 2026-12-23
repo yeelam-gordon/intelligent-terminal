@@ -125,10 +125,10 @@ fn selected_profile(
     home: Option<&Path>,
     name: &str,
 ) -> Option<PathBuf> {
-    let path = configured
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home.map(|home| home.join(name)))?;
+    let path = match configured {
+        Some(path) => PathBuf::from(path),
+        None => home?.join(name),
+    };
     path.is_absolute().then_some(path)
 }
 
@@ -364,13 +364,26 @@ async fn refresh_claude(
 ) -> io::Result<bool> {
     let settings_path = endpoint.profile.join("settings.json");
     let installed_path = endpoint.profile.join(r"plugins\installed_plugins.json");
+    let registry_path = endpoint.profile.join(r"plugins\known_marketplaces.json");
     let Some(mut settings) = read_value(&settings_path) else {
         return Ok(false);
     };
+    let Some(registry) = read_value(&registry_path) else {
+        return Ok(false);
+    };
+    let source = &registry[MARKETPLACE_NAME]["source"];
+    if source["source"] != "directory"
+        || !source["path"]
+            .as_str()
+            .is_some_and(|p| paths_equivalent(Path::new(p), prior))
+    {
+        return Ok(false);
+    }
     let installed = read_value(&installed_path);
     if !paths_equivalent(&claude_source(endpoint).await?, prior)
         || !current()
         || read_source(CliKind::Claude, endpoint.profile).as_deref() != Some(prior)
+        || read_value(&registry_path).as_ref() != Some(&registry)
         || read_value(&settings_path).as_ref() != Some(&settings)
     {
         return Ok(false);
