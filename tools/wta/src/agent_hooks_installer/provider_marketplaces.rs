@@ -25,7 +25,7 @@ use super::{
     copilot_package::{read_value, CopilotPackage},
     copilot_servicing::until_cancelled,
     home_dir, legacy_staging_dirs, parse_codex_marketplace_list, paths_equivalent,
-    try_hook_mutation_mutex, CliKind, MARKETPLACE_NAME, STAGING_SUBDIR,
+    try_hook_mutation_mutex, CliKind, MARKETPLACE_NAME,
 };
 
 const LIMIT: u64 = 4 * 1024 * 1024;
@@ -71,12 +71,7 @@ fn refresh_registered(kind: CliKind, cancel: Option<watch::Receiver<()>>) -> io:
     let staged = legacy_staging_dirs(kind);
     let owns = |source: &Path| {
         package.owns_older_provider_catalog(kind, source)
-            || staged.iter().any(|root| {
-                root.parent()
-                    .and_then(Path::file_name)
-                    .is_some_and(|name| name == STAGING_SUBDIR)
-                    && paths_equivalent(root, source)
-            })
+            || staged.iter().any(|root| paths_equivalent(root, source))
     };
     if !is_stale(&source, &destination, owns) {
         return Ok(false);

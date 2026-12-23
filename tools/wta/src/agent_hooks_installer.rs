@@ -1947,8 +1947,9 @@ fn installed_version_from_disk(cli: CliKind, home: Option<&Path>) -> Option<Vers
         CliKind::OpenCode => read_installed_opencode(home).ok().flatten()?.version,
         CliKind::Antigravity => antigravity::installed(home).ok().flatten()?.version,
         // Claude and Codex both unpack into `<cache>/<plugin>/<version>/`.
-        CliKind::Claude => newest_live_cached_version(&claude_plugin_cache_dir(home)),
-        CliKind::Codex => newest_live_cached_version(&codex_plugin_cache_dir(home)),
+        CliKind::Claude | CliKind::Codex => {
+            newest_live_cached_version(&marketplace_cache(cli, Some(home))?.join(PLUGIN_NAME))
+        }
     }
 }
 
@@ -2032,20 +2033,13 @@ fn newest_live_cached_version(plugin_cache_dir: &Path) -> Option<Version> {
         .max()
 }
 
-fn claude_plugin_cache_dir(home: &Path) -> PathBuf {
-    home.join(".claude")
-        .join("plugins")
-        .join("cache")
-        .join(MARKETPLACE_NAME)
-        .join(PLUGIN_NAME)
-}
-
-fn codex_plugin_cache_dir(home: &Path) -> PathBuf {
-    home.join(".codex")
-        .join("plugins")
-        .join("cache")
-        .join(MARKETPLACE_NAME)
-        .join(PLUGIN_NAME)
+fn marketplace_cache(cli: CliKind, home: Option<&Path>) -> Option<PathBuf> {
+    Some(
+        provider_marketplaces::profile_for(cli, home)?
+            .join("plugins")
+            .join("cache")
+            .join(MARKETPLACE_NAME),
+    )
 }
 
 fn locate_binary(cli: CliKind) -> (bool, Option<String>) {
@@ -3371,9 +3365,7 @@ fn gemini_extension_dir(home: &Path) -> PathBuf {
 ///     short-lived first commit of #20 before the embedded fallback
 ///     was removed entirely.
 ///
-/// One entry is *active*: Claude's MSIX WindowsApps-workaround staging
-/// at `<localappdata>\IntelligentTerminal\hook-bundle-staging\claude\`.
-/// Servicing can recognize these old paths but never rewrites their payload.
+/// Servicing recognizes these exact retired locations but never rewrites their payload.
 fn legacy_staging_dirs(cli: CliKind) -> Vec<PathBuf> {
     // Staging copies are transient cache → the `LocalCache\Local` root.
     let Some(root) = crate::runtime_paths::intelligent_terminal_local_root() else {
@@ -3393,8 +3385,7 @@ fn legacy_staging_dirs(cli: CliKind) -> Vec<PathBuf> {
     }
     // #20-first-commit-style embedded-fallback materialization.
     dirs.push(root.join("hook-bundle-fallback").join(cli.dir_name()));
-    // Active WindowsApps-workaround staging (Claude and Codex only —
-    // Copilot and Gemini don't trip the `cpSync` EPERM that motivated this).
+    // Retired WindowsApps-workaround staging for Claude and Codex.
     if matches!(cli, CliKind::Claude | CliKind::Codex) {
         dirs.push(root.join(STAGING_SUBDIR).join(cli.dir_name()));
         // Pre-#124 staging lived under the `LocalState` root, before staging
@@ -3941,19 +3932,16 @@ fn codex_status(on_path: bool, bin_path: Option<String>, home: Option<&Path>) ->
 
 fn codex_fs_fallback(out: &mut CliStatus, home: Option<&Path>) {
     out.detection_fallback = Some("fs");
-    let Some(home) = home else { return };
-    let cache_root = home
-        .join(".codex")
-        .join("plugins")
-        .join("cache")
-        .join(MARKETPLACE_NAME);
+    let Some(cache_root) = marketplace_cache(CliKind::Codex, home) else {
+        return;
+    };
 
     // Marketplace is "registered" if Codex created the per-marketplace
     // cache dir AND something is inside it. An empty leftover dir from
     // a prior remove should not count.
     out.marketplace_registered = dir_has_entries(&cache_root);
 
-    let plugin_root = codex_plugin_cache_dir(home);
+    let plugin_root = cache_root.join(PLUGIN_NAME);
     let installed = dir_has_entries(&plugin_root);
     out.plugin_installed = installed;
     out.plugin_enabled = installed; // Codex has no separate enable flag.
@@ -3979,11 +3967,9 @@ fn codex_marketplace_info(home: &Path) -> MarketplaceInfo {
         path: None,
         valid: false,
     };
-    let marketplace_path = home
-        .join(".codex")
-        .join("plugins")
-        .join("cache")
-        .join(MARKETPLACE_NAME);
+    let Some(marketplace_path) = marketplace_cache(CliKind::Codex, Some(home)) else {
+        return info;
+    };
     if marketplace_path.is_dir() {
         info.path = Some(marketplace_path.to_string_lossy().into_owned());
         info.valid = true;
@@ -4001,18 +3987,17 @@ fn uninstall_for_codex(home: Option<&Path>) -> CliUninstallResult {
         messages: Vec::new(),
     };
 
-    let Some(home) = home else {
+    let Some(codex_dir) = provider_marketplaces::profile_for(CliKind::Codex, home) else {
         result
             .messages
-            .push("home path not provided; skipping".into());
+            .push("Codex profile unavailable; skipping".into());
         return result;
     };
 
-    let codex_dir = home.join(".codex");
     if !codex_dir.is_dir() {
         result
             .messages
-            .push("skipped: no ~/.codex directory".to_string());
+            .push("skipped: no Codex profile directory".to_string());
         return result;
     }
     result.attempted = true;

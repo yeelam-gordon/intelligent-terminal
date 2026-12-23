@@ -3255,12 +3255,15 @@ fn install_action_prefers_install_over_a_moved_registration() {
 fn use_fixture_profiles() -> impl Drop {
     struct Profiles {
         _lock: crate::test_support::EnvGuard,
-        saved: Vec<(&'static str, std::ffi::OsString)>,
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
     }
     impl Drop for Profiles {
         fn drop(&mut self) {
             for (key, value) in &self.saved {
-                std::env::set_var(key, value);
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
             }
         }
     }
@@ -3268,10 +3271,8 @@ fn use_fixture_profiles() -> impl Drop {
     let lock = crate::test_support::lock_env();
     let mut saved = Vec::new();
     for key in ["COPILOT_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"] {
-        if let Some(value) = std::env::var_os(key) {
-            saved.push((key, value));
-            std::env::remove_var(key);
-        }
+        saved.push((key, std::env::var_os(key)));
+        std::env::remove_var(key);
     }
     Profiles { _lock: lock, saved }
 }
@@ -4505,6 +4506,7 @@ fn read_version_field_parses_plugin_json() {
 
 #[test]
 fn codex_status_falls_back_when_binary_missing() {
+    let _profiles = use_fixture_profiles();
     let tmp_root = unique_dir("codex_status_fallback");
     std::fs::create_dir_all(&tmp_root).unwrap();
     let s = codex_status(false, None, Some(&tmp_root));
@@ -4516,6 +4518,7 @@ fn codex_status_falls_back_when_binary_missing() {
 
 #[test]
 fn codex_fs_fallback_detects_install_dirs() {
+    let _profiles = use_fixture_profiles();
     let tmp_root = unique_dir("codex_fs_fallback");
     let codex_dir = tmp_root.join(".codex");
     let cache_root = codex_dir
@@ -4543,6 +4546,26 @@ fn codex_fs_fallback_detects_install_dirs() {
     assert!(s.plugin_installed);
     assert!(s.plugin_enabled);
     assert_eq!(s.detection_fallback, Some("fs"));
+    let alternate = tmp_root.join("active");
+    std::env::set_var("CODEX_HOME", &alternate);
+    let empty = codex_status(false, None, Some(&tmp_root));
+    assert!(!empty.plugin_installed && !empty.marketplace_registered);
+    assert_eq!(empty.marketplace_path, None);
+    let selected_cache = alternate
+        .join("plugins")
+        .join("cache")
+        .join(MARKETPLACE_NAME);
+    fs::create_dir_all(selected_cache.join(PLUGIN_NAME).join("2.0.0")).unwrap();
+    let selected = codex_status(false, None, Some(&tmp_root));
+    assert!(selected.plugin_installed && selected.marketplace_registered);
+    assert_eq!(
+        selected.marketplace_path.as_deref(),
+        selected_cache.to_str()
+    );
+    assert_eq!(
+        installed_version_from_disk(CliKind::Codex, Some(&tmp_root)),
+        Some("2.0.0".parse().unwrap())
+    );
     let _ = std::fs::remove_dir_all(&tmp_root);
 }
 
