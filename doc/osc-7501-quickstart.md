@@ -27,22 +27,23 @@ PowerShell simulation stays in view. You can answer Pi without interrupting it.
 
 Intelligent Terminal displays what the CLI reports, not what it guesses from
 chat text. See [what Claude Code, Codex, Pi and Crush report](program-status.md#agent-adoption-evidence).
-Reporting [live status](program-status.md#hooks-and-sessions) doesn't create a
-resumable session. To use a custom agent in the docked pane, see
-[custom ACP agents](faq.md#4-can-i-use-a-custom-acp-compatible-agent-qwen-cline-goose-cursor-).
+Live tab status is separate from [session tracking](program-status.md#hooks-and-sessions).
+If you also want to use your CLI in the docked pane, see
+[how to add a custom agent](faq.md#4-can-i-use-a-custom-acp-compatible-agent-qwen-cline-goose-cursor-).
 
-## Know when a release needs your approval
+## Show live status from your own tools
+
+See how far a data import has got, whether a build failed, or which job needs
+your decision, without reopening each tab. Your application can report these
+updates directly. If you don't own the tool, [wrap its command](#report-the-result-of-an-existing-command)
+to show when it starts and how it ends. Neither approach requires an AI agent.
+
+### Watch a background release pause for your approval
 
 You're reviewing a change while a release runs in another tab. If the tests
 fail, you need to investigate. If they pass, the next decision is whether to
 publish. The sidebar can show **Error** or **Permission requested** so you
 know which decision you're coming back to.
-
-Your application can report these milestones directly. If you don't own the
-tool, [wrap its command](#report-the-result-of-an-existing-command) instead.
-Neither approach requires an AI agent.
-
-### Try it in two tabs
 
 Open two tabs. In the sidebar, show **Agent status** and turn off **Agents only**
 so ordinary shells are visible. Paste this whole block into **PowerShell 7**

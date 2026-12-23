@@ -11,9 +11,9 @@
 
 - [What is Intelligent Terminal?](#what-is-intelligent-terminal)
 - [Try it in your workflow](#try-it-in-your-workflow)
-  - [Local models and custom providers](./doc/local-models.md)
+  - [Bring your own model (BYOM)](./doc/local-models.md)
   - [Live status for agents](./doc/osc-7501-quickstart.md#see-what-your-agents-are-doing)
-  - [Build results and release approvals](./doc/osc-7501-quickstart.md#know-when-a-release-needs-your-approval)
+  - [Live status for your own tools](./doc/osc-7501-quickstart.md#show-live-status-from-your-own-tools)
 - [Installing and running Intelligent Terminal](#installing-and-running-intelligent-terminal)
   - [Microsoft Store](#microsoft-store-recommended)
   - [WinGet](#winget)
@@ -54,9 +54,9 @@ Read the [announcement blog post](https://devblogs.microsoft.com/commandline/ann
 
 ## Try it in your workflow
 
-- **Use a model running on your PC for shell help and coding.** [Connect Ollama, LM Studio or another compatible server](./doc/local-models.md), then ask about a failed command and turn the fix into a reusable function without pasting the error.
+- **Bring your own model (BYOM).** [Connect a model on your PC or a hosted endpoint you choose](./doc/local-models.md). Ask about a shell error or get coding help without copying terminal output into another app.
 - **See what your agents are doing without switching tabs.** [The sidebar shows live OSC 7501 updates](./doc/osc-7501-quickstart.md#see-what-your-agents-are-doing) from any agent that reports them, including your own. See which tasks are progressing and which need an answer.
-- **Know when a release needs your approval.** [Bring your build and release workflow into the sidebar](./doc/osc-7501-quickstart.md#know-when-a-release-needs-your-approval) so you can tell a failed test from a deployment waiting for your decision, even without an AI agent.
+- **See what your own tools are doing at a glance.** [Show progress, results and requests for input in the sidebar](./doc/osc-7501-quickstart.md#show-live-status-from-your-own-tools), whether you're running a build, importing data or checking a deployment. No AI agent needed.
 
 ---
 

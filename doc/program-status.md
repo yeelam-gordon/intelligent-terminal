@@ -14,7 +14,7 @@ appends the current task's message when present; otherwise, it uses the title. T
 retain both.
 
 [See live agent updates](osc-7501-quickstart.md#see-what-your-agents-are-doing)
-or [track a release through approval](osc-7501-quickstart.md#know-when-a-release-needs-your-approval).
+or [show live status from your own tools](osc-7501-quickstart.md#show-live-status-from-your-own-tools).
 
 ## Display and attention
 
