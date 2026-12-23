@@ -3251,6 +3251,31 @@ fn install_action_prefers_install_over_a_moved_registration() {
     );
 }
 
+// An inherited provider override would otherwise win over the fixture home.
+fn use_fixture_profiles() -> impl Drop {
+    struct Profiles {
+        _lock: crate::test_support::EnvGuard,
+        saved: Vec<(&'static str, std::ffi::OsString)>,
+    }
+    impl Drop for Profiles {
+        fn drop(&mut self) {
+            for (key, value) in &self.saved {
+                std::env::set_var(key, value);
+            }
+        }
+    }
+
+    let lock = crate::test_support::lock_env();
+    let mut saved = Vec::new();
+    for key in ["COPILOT_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"] {
+        if let Some(value) = std::env::var_os(key) {
+            saved.push((key, value));
+            std::env::remove_var(key);
+        }
+    }
+    Profiles { _lock: lock, saved }
+}
+
 #[test]
 fn reconciliation_plan_installs_missing_and_upgrades_stale_hooks() {
     let missing = CliStatus {
@@ -3275,7 +3300,7 @@ fn reconciliation_plan_installs_missing_and_upgrades_stale_hooks() {
         },
     };
 
-    let plan = build_reconciliation_plan(CliScope::All, &status);
+    let plan = build_reconciliation_plan_for_home(CliScope::All, &status, None);
     assert!(plan.contains(&(CliKind::Copilot, InstallAction::Install)));
     assert!(plan.contains(&(CliKind::Claude, InstallAction::Upgrade)));
     assert!(!plan.iter().any(|(cli, _)| *cli == CliKind::Gemini));
@@ -3283,6 +3308,7 @@ fn reconciliation_plan_installs_missing_and_upgrades_stale_hooks() {
 
 #[test]
 fn reconciliation_preserves_explicit_disables_even_with_partial_installs() {
+    let _profiles = use_fixture_profiles();
     let home = unique_dir("disabled-hooks");
     for (path, contents) in [
         (
@@ -3328,6 +3354,7 @@ fn reconciliation_preserves_explicit_disables_even_with_partial_installs() {
 
 #[test]
 fn reconciliation_prefers_an_explicitly_enabled_live_copilot_over_a_disabled_copy() {
+    let _profiles = use_fixture_profiles();
     let home = unique_dir("copilot-combined-registration");
     let config_dir = home.join(".copilot");
     let marketplace = home.join("marketplace");
@@ -3392,6 +3419,7 @@ fn reconciliation_prefers_an_explicitly_enabled_live_copilot_over_a_disabled_cop
 
 #[test]
 fn reconciliation_does_not_mistake_another_plugin_or_missing_entry_for_opt_out() {
+    let _profiles = use_fixture_profiles();
     let home = unique_dir("unrelated-disable");
     let dir = home.join(".claude");
     fs::create_dir_all(&dir).unwrap();
@@ -3421,6 +3449,7 @@ fn reconciliation_does_not_mistake_another_plugin_or_missing_entry_for_opt_out()
 
 #[test]
 fn reconciliation_checks_opt_out_again_before_applying_a_repair() {
+    let _profiles = use_fixture_profiles();
     let home = unique_dir("disabled-before-repair");
     let dir = home.join(".claude");
     fs::create_dir_all(&dir).unwrap();
