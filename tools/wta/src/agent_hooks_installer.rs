@@ -1524,16 +1524,7 @@ fn install_for_claude(home: &Path) -> InstallOutcome {
         }
     };
 
-    if !provider_marketplaces::claude_setup_source_is_safe(&claude_dir, &bundle_dir) {
-        return InstallOutcome::Failed("Claude marketplace points to a different source".into());
-    }
-    let bundle_path = bundle_dir.to_string_lossy().into_owned();
-    if let Err(e) = run_plugin_cli(
-        "claude",
-        &["plugin", "marketplace", "add", &bundle_path],
-        "agent_hooks",
-        &[],
-    ) {
+    if let Err(e) = prepare_claude_install(&claude_dir, &bundle_dir, true) {
         tracing::warn!(
             target: "agent_hooks",
             err = %e,
@@ -3725,14 +3716,12 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Retired staging directory. Its exact old paths may identify a registration
-/// to service, but no production install/update recreates it.
+/// Existing Claude installation cache. Catalog maintenance never creates it.
 const STAGING_SUBDIR: &str = "hook-bundle-staging";
 
 /// True when `path` is under `…\WindowsApps\…` (any segment, any case).
 /// Used to detect MSIX-deployed bundle sources that trip Node.js's
-/// recursive `fs.cpSync` with `EPERM` (see the long-form rationale at
-/// the call site in `install_for_claude`).
+/// recursive `fs.cpSync` with `EPERM`.
 fn is_under_windows_apps(path: &Path) -> bool {
     let s = path.to_string_lossy();
     let lower = s.to_ascii_lowercase();
@@ -3742,9 +3731,43 @@ fn is_under_windows_apps(path: &Path) -> bool {
     lower.contains(r"\windowsapps\") || lower.contains("/windowsapps/")
 }
 
+// The pre-existing Claude installer needs a readable source for recursive
+// copies. This is never called from the package maintenance command.
+fn prepare_claude_install(profile: &Path, bundle: &Path, install: bool) -> std::io::Result<()> {
+    let staged = is_under_windows_apps(bundle)
+        .then(crate::runtime_paths::intelligent_terminal_local_root)
+        .flatten()
+        .map(|root| root.join(STAGING_SUBDIR).join(CliKind::Claude.dir_name()));
+    let target = staged.as_deref().unwrap_or(bundle);
+    let target_matches = provider_marketplaces::claude_setup_source_is_safe(profile, target);
+    if !target_matches && !provider_marketplaces::claude_setup_source_is_safe(profile, bundle) {
+        return Err(std::io::Error::other(
+            "Claude marketplace points to a different source",
+        ));
+    }
+    if let Some(dir) = &staged {
+        restage_bundle_dir(bundle, dir)?;
+    }
+    if install || !target_matches {
+        run_plugin_cli(
+            "claude",
+            &[
+                "plugin",
+                "marketplace",
+                "add",
+                &target.to_string_lossy(),
+                "--scope",
+                "user",
+            ],
+            "agent_hooks",
+            &[],
+        )?;
+    }
+    Ok(())
+}
+
 /// Recreate `dst` as a fresh, byte-identical copy of `src`. Removes any
 /// preexisting `dst` first.
-#[cfg(test)]
 fn restage_bundle_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
     if dst.exists() {
         fs::remove_dir_all(dst)?;
@@ -4175,7 +4198,6 @@ fn bundle_manifest_path(cli: CliKind, dir: &Path) -> PathBuf {
 /// attempt. Treating its mere existence as proof would point
 /// [`expected_registration_dir`] at a directory the install never registered
 /// against, and read a correct registration as moved on every check.
-#[cfg(test)]
 fn staged_bundle_is_usable(cli: CliKind, staged: &Path) -> bool {
     bundle_manifest_path(cli, staged).is_file()
 }
@@ -4629,9 +4651,22 @@ fn decide_upgrade(
 
 /// The directory a CLI's `wt-local` registration is expected to name.
 ///
-/// A retired staging directory is never a valid destination, even if its old
-/// payload is still present. Only catalog servicing may recognize it as a source.
-fn expected_registration_dir(_cli: CliKind, bundle_dir: &Path) -> PathBuf {
+/// Do not repeatedly upgrade a healthy Claude registration using the existing
+/// installation workaround. A registration against the package itself wins.
+fn expected_registration_dir(cli: CliKind, bundle_dir: &Path) -> PathBuf {
+    if cli == CliKind::Claude && is_under_windows_apps(bundle_dir) {
+        if let (Some(root), Some(profile)) = (
+            crate::runtime_paths::intelligent_terminal_local_root(),
+            provider_marketplaces::profile_for(cli, home_dir().as_deref()),
+        ) {
+            let staged = root.join(STAGING_SUBDIR).join(cli.dir_name());
+            if staged_bundle_is_usable(cli, &staged)
+                && provider_marketplaces::claude_setup_source_is_safe(&profile, &staged)
+            {
+                return staged;
+            }
+        }
+    }
     bundle_dir.to_path_buf()
 }
 
@@ -4861,7 +4896,8 @@ fn upgrade_claude(home: &Path) -> bool {
     let Some(profile) = provider_marketplaces::profile_for(CliKind::Claude, Some(home)) else {
         return false;
     };
-    if !provider_marketplaces::claude_setup_source_is_safe(&profile, &bundle_dir) {
+    if let Err(error) = prepare_claude_install(&profile, &bundle_dir, false) {
+        tracing::warn!(target: "agent_hooks", %error, "Claude plugin preparation failed");
         return false;
     }
 

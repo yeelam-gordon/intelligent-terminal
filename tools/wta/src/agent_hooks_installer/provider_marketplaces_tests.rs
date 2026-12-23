@@ -74,6 +74,23 @@ async fn invoke(endpoint: &Endpoint<'_>, args: &[&str]) -> Vec<u8> {
 }
 
 #[test]
+fn only_missing_owned_claude_staging_needs_repair() {
+    let fixture = fixture();
+    let old = fixture.0.join("claude-plugin-src").join(MARKETPLACE_NAME);
+    let fallback = fixture.0.join("hook-bundle-fallback").join("claude");
+    let owned = [old.clone(), fallback.clone()];
+    assert!(retired_source(CliKind::Claude, &old, &owned));
+    assert!(retired_source(CliKind::Claude, &fallback, &owned));
+    assert!(!retired_source(
+        CliKind::Claude,
+        &old.join("custom"),
+        &owned
+    ));
+    catalog(&old, CliKind::Claude, MARKETPLACE_NAME, "1.0.0");
+    assert!(!retired_source(CliKind::Claude, &old, &owned));
+}
+
+#[test]
 fn current_and_unowned_sources_do_not_enter_repair() {
     let destination = Path::new(r"Q:\protected\B");
     assert!(!is_stale(destination, destination, |_| panic!(

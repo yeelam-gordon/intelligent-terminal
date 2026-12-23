@@ -70,8 +70,7 @@ fn refresh_registered(kind: CliKind, cancel: Option<watch::Receiver<()>>) -> io:
     };
     let staged = legacy_staging_dirs(kind);
     let owns = |source: &Path| {
-        package.owns_older_provider_catalog(kind, source)
-            || staged.iter().any(|root| paths_equivalent(root, source))
+        package.owns_older_provider_catalog(kind, source) || retired_source(kind, source, &staged)
     };
     if !is_stale(&source, &destination, owns) {
         return Ok(false);
@@ -135,6 +134,17 @@ fn selected_profile(
 
 fn is_stale(source: &Path, destination: &Path, owns: impl FnOnce(&Path) -> bool) -> bool {
     source.is_absolute() && !paths_equivalent(source, destination) && owns(source)
+}
+
+fn retired_source(kind: CliKind, source: &Path, staged: &[PathBuf]) -> bool {
+    // Some Claude versions can list a WindowsApps catalog but cannot install
+    // from it. Never move a working Claude registration just because it is old.
+    staged.iter().any(|root| paths_equivalent(root, source))
+        && (kind != CliKind::Claude
+            || matches!(
+                source.join(r".claude-plugin\marketplace.json").try_exists(),
+                Ok(false)
+            ))
 }
 
 fn read_source(kind: CliKind, profile: &Path) -> Option<PathBuf> {
