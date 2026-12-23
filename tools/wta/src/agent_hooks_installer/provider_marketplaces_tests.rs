@@ -74,20 +74,44 @@ async fn invoke(endpoint: &Endpoint<'_>, args: &[&str]) -> Vec<u8> {
 }
 
 #[test]
-fn only_missing_owned_claude_staging_needs_repair() {
+fn only_missing_or_older_owned_claude_staging_needs_repair() {
     let fixture = fixture();
-    let old = fixture.0.join("claude-plugin-src").join(MARKETPLACE_NAME);
+    let old = fixture.0.join(r"hook-bundle-staging\claude");
     let fallback = fixture.0.join("hook-bundle-fallback").join("claude");
     let owned = [old.clone(), fallback.clone()];
-    assert!(retired_source(CliKind::Claude, &old, &owned));
-    assert!(retired_source(CliKind::Claude, &fallback, &owned));
-    assert!(!retired_source(
-        CliKind::Claude,
-        &old.join("custom"),
-        &owned
-    ));
+    let destination = fixture.0.join("B");
+    let eligible = |source: &Path| retired_source(CliKind::Claude, source, &owned, &destination);
+    catalog(&destination, CliKind::Claude, MARKETPLACE_NAME, "1.10.0");
+    assert!(eligible(&old));
+    assert!(eligible(&fallback));
+    let custom = old.join("custom");
+    catalog(&custom, CliKind::Claude, MARKETPLACE_NAME, "1.0.0");
+    assert!(!eligible(&custom));
+    for (version, expected) in [
+        ("1.9.0", true),
+        ("1.10.0", false),
+        ("1.11.0", false),
+        ("1.0", false),
+        ("1.01.0", false),
+    ] {
+        catalog(&old, CliKind::Claude, MARKETPLACE_NAME, version);
+        assert_eq!(eligible(&old), expected, "{version}");
+    }
+    catalog(&old, CliKind::Claude, "custom", "1.0.0");
+    assert!(!eligible(&old));
     catalog(&old, CliKind::Claude, MARKETPLACE_NAME, "1.0.0");
-    assert!(!retired_source(CliKind::Claude, &old, &owned));
+    let plugin = bundle_manifest_path(CliKind::Claude, &old);
+    write_json(&plugin, json!({"name":PLUGIN_NAME,"version":"1.0.1"}));
+    assert!(!eligible(&old));
+    write_json(&plugin, json!({"name":"custom","version":"1.0.0"}));
+    assert!(!eligible(&old));
+    fs::remove_file(plugin).unwrap();
+    assert!(!eligible(&old));
+    catalog(&old, CliKind::Claude, MARKETPLACE_NAME, "1.0.0");
+    fs::write(old.join(CLAUDE_MARKETPLACE), "{").unwrap();
+    assert!(!eligible(&old));
+    catalog(&destination, CliKind::Claude, MARKETPLACE_NAME, "bad");
+    assert!(!eligible(&fallback));
 }
 
 #[test]
@@ -188,8 +212,13 @@ async fn real_claude_repairs_existing_staging_and_missing_package() {
     for missing in [false, true] {
         let fixture = fixture();
         let profile = fixture.0.join("profile");
-        let a = fixture.0.join("A");
+        let a = fixture.0.join(r"hook-bundle-staging\claude");
         let b = fixture.0.join("B");
+        let eligible = || {
+            is_stale(&a, &b, |source| {
+                retired_source(CliKind::Claude, source, std::slice::from_ref(&a), &b)
+            })
+        };
         let sibling = fixture.0.join("sibling");
         for (root, name, version) in [
             (&a, MARKETPLACE_NAME, "1.0.0"),
@@ -244,25 +273,50 @@ async fn real_claude_repairs_existing_staging_and_missing_package() {
             .await;
             fs::rename(&a, fixture.0.join("removed")).unwrap();
         }
+        assert!(eligible());
         // Simulate a concurrent registry replacement during the provider query.
         let registry = profile.join(r"plugins\known_marketplaces.json");
         let moved = fixture.0.join("saved-registry");
         let initial = fs::read(profile.join("settings.json")).unwrap();
-        let changed = refresh_claude(&endpoint, &b, &a, || {
-            fs::rename(&registry, &moved).unwrap();
-            true
-        })
+        let changed = refresh_claude(
+            &endpoint,
+            &b,
+            &a,
+            || {
+                fs::rename(&registry, &moved).unwrap();
+                true
+            },
+            eligible,
+        )
         .await
         .unwrap();
         assert!(!changed);
         assert_eq!(fs::read(profile.join("settings.json")).unwrap(), initial);
         fs::rename(&moved, &registry).unwrap();
-        assert!(
-            tokio::time::timeout(DEADLINE, refresh_claude(&endpoint, &b, &a, || true))
-                .await
-                .unwrap()
-                .unwrap()
-        );
+        if !missing {
+            let changed = refresh_claude(
+                &endpoint,
+                &b,
+                &a,
+                || {
+                    catalog(&a, CliKind::Claude, MARKETPLACE_NAME, "2.0.0");
+                    true
+                },
+                eligible,
+            )
+            .await
+            .unwrap();
+            assert!(!changed);
+            assert_eq!(fs::read(profile.join("settings.json")).unwrap(), initial);
+            catalog(&a, CliKind::Claude, MARKETPLACE_NAME, "1.0.0");
+        }
+        assert!(tokio::time::timeout(
+            DEADLINE,
+            refresh_claude(&endpoint, &b, &a, || true, eligible)
+        )
+        .await
+        .unwrap()
+        .unwrap());
         let rows: Vec<Value> =
             serde_json::from_slice(&invoke(&endpoint, &["plugin", "list", "--json"]).await)
                 .unwrap();

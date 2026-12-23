@@ -22,10 +22,11 @@ use tokio::{
 use crate::protocol::acp::process::ProcessJob;
 
 use super::{
+    bundle_manifest_path,
     copilot_package::{read_value, CopilotPackage},
     copilot_servicing::until_cancelled,
     home_dir, legacy_staging_dirs, parse_codex_marketplace_list, paths_equivalent,
-    try_hook_mutation_mutex, CliKind, MARKETPLACE_NAME,
+    try_hook_mutation_mutex, CliKind, Version, MARKETPLACE_NAME, PLUGIN_NAME,
 };
 
 const LIMIT: u64 = 4 * 1024 * 1024;
@@ -69,10 +70,13 @@ fn refresh_registered(kind: CliKind, cancel: Option<watch::Receiver<()>>) -> io:
         return Ok(false);
     };
     let staged = legacy_staging_dirs(kind);
-    let owns = |source: &Path| {
-        package.owns_older_provider_catalog(kind, source) || retired_source(kind, source, &staged)
+    let eligible = || {
+        is_stale(&source, &destination, |source| {
+            package.owns_older_provider_catalog(kind, source)
+                || retired_source(kind, source, &staged, &destination)
+        })
     };
-    if !is_stale(&source, &destination, owns) {
+    if !eligible() {
         return Ok(false);
     }
     let Some(_guard) = try_hook_mutation_mutex() else {
@@ -97,7 +101,9 @@ fn refresh_registered(kind: CliKind, cancel: Option<watch::Receiver<()>>) -> io:
         let deadline = Instant::now() + DEADLINE;
         timeout_at(deadline, async {
             match kind {
-                CliKind::Claude => refresh_claude(&endpoint, &destination, &source, current).await,
+                CliKind::Claude => {
+                    refresh_claude(&endpoint, &destination, &source, current, eligible).await
+                }
                 CliKind::Codex => refresh_codex(&endpoint, &destination, &source, current).await,
                 _ => Ok(false),
             }
@@ -136,15 +142,40 @@ fn is_stale(source: &Path, destination: &Path, owns: impl FnOnce(&Path) -> bool)
     source.is_absolute() && !paths_equivalent(source, destination) && owns(source)
 }
 
-fn retired_source(kind: CliKind, source: &Path, staged: &[PathBuf]) -> bool {
-    // Some Claude versions can list a WindowsApps catalog but cannot install
-    // from it. Never move a working Claude registration just because it is old.
-    staged.iter().any(|root| paths_equivalent(root, source))
-        && (kind != CliKind::Claude
-            || matches!(
-                source.join(r".claude-plugin\marketplace.json").try_exists(),
-                Ok(false)
-            ))
+const CLAUDE_MARKETPLACE: &str = r".claude-plugin\marketplace.json";
+
+fn claude_catalog_version(root: &Path) -> Option<Version> {
+    let catalog = read_value(&root.join(CLAUDE_MARKETPLACE))?;
+    let [entry] = catalog["plugins"].as_array()?.as_slice() else {
+        return None;
+    };
+    let plugin = read_value(&bundle_manifest_path(CliKind::Claude, root))?;
+    let text = plugin["version"].as_str()?;
+    let version = text.parse::<Version>().ok()?;
+    (catalog["name"] == MARKETPLACE_NAME
+        && entry["name"] == PLUGIN_NAME
+        && entry["source"] == "./wt-agent-hooks"
+        && plugin["name"] == PLUGIN_NAME
+        && entry["version"] == text
+        && version.to_string() == text)
+        .then_some(version)
+}
+
+fn retired_source(kind: CliKind, source: &Path, staged: &[PathBuf], destination: &Path) -> bool {
+    if !staged.iter().any(|root| paths_equivalent(root, source)) {
+        return false;
+    }
+    if kind != CliKind::Claude {
+        return true;
+    }
+    let Some(current) = claude_catalog_version(destination) else {
+        return false;
+    };
+    match source.join(CLAUDE_MARKETPLACE).try_exists() {
+        Ok(false) => true,
+        Ok(true) => claude_catalog_version(source).is_some_and(|old| old < current),
+        Err(_) => false,
+    }
 }
 
 fn read_source(kind: CliKind, profile: &Path) -> Option<PathBuf> {
@@ -361,6 +392,7 @@ async fn refresh_claude(
     destination: &Path,
     prior: &Path,
     current: impl Fn() -> bool,
+    eligible: impl FnOnce() -> bool,
 ) -> io::Result<bool> {
     let settings_path = endpoint.profile.join("settings.json");
     let installed_path = endpoint.profile.join(r"plugins\installed_plugins.json");
@@ -385,6 +417,7 @@ async fn refresh_claude(
         || read_source(CliKind::Claude, endpoint.profile).as_deref() != Some(prior)
         || read_value(&registry_path).as_ref() != Some(&registry)
         || read_value(&settings_path).as_ref() != Some(&settings)
+        || !eligible()
     {
         return Ok(false);
     }
