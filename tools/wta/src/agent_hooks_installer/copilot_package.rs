@@ -13,7 +13,7 @@ use windows_sys::Win32::{
         FindPackagesByPackageFamily, GetPackagePathByFullName, PACKAGE_FILTER_HEAD,
         PACKAGE_PROPERTY_DEVELOPMENT_MODE,
     },
-    UI::Shell::{SHGetFolderPathW, CSIDL_LOCAL_APPDATA, SHGFP_TYPE_CURRENT},
+    UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath, KF_FLAG_NO_PACKAGE_REDIRECTION},
 };
 
 use super::{paths_equivalent, CliKind, MARKETPLACE_NAME, PLUGIN_NAME, STAGING_SUBDIR};
@@ -294,24 +294,41 @@ fn no_dev_registration(status: u32, count: u32) -> bool {
     status == ERROR_SUCCESS && count == 0
 }
 
-fn local_app_data() -> Option<PathBuf> {
-    let mut path = [0; 260];
-    // SAFETY: the shell API writes at most MAX_PATH characters into the buffer.
+pub(super) fn local_app_data() -> Option<PathBuf> {
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(memory: *mut std::ffi::c_void);
+    }
+    let mut path = std::ptr::null_mut();
+    // SAFETY: the shell supplies a NUL-terminated task-allocated string.
+    // Bypass package-specific redirection, not file permissions, so normal
+    // Dev and the official package coordinate through the same user root.
     let status = unsafe {
-        SHGetFolderPathW(
+        SHGetKnownFolderPath(
+            &FOLDERID_LocalAppData,
+            KF_FLAG_NO_PACKAGE_REDIRECTION as u32,
             std::ptr::null_mut(),
-            CSIDL_LOCAL_APPDATA as i32,
-            std::ptr::null_mut(),
-            SHGFP_TYPE_CURRENT as u32,
-            path.as_mut_ptr(),
+            &mut path,
         )
     };
-    if status < 0 {
+    if path.is_null() {
         return None;
     }
-    let end = path.iter().position(|&unit| unit == 0)?;
-    let path = PathBuf::from(OsString::from_wide(&path[..end]));
-    path.is_absolute().then_some(path)
+    let resolved = if status >= 0 {
+        let len = (0..32768).find(|&index| unsafe { *path.add(index) == 0 });
+        len.map(|len| {
+            PathBuf::from(OsString::from_wide(unsafe {
+                std::slice::from_raw_parts(path, len)
+            }))
+        })
+        .filter(|path| path.is_absolute())
+    } else {
+        None
+    };
+    unsafe {
+        CoTaskMemFree(path.cast());
+    }
+    resolved
 }
 
 fn is_dev_cache_source(cli: CliKind, source: &Path, local: &Path) -> bool {

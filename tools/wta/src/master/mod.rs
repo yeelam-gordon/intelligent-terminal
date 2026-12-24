@@ -5086,7 +5086,11 @@ impl HelperHandler {
 }
 
 /// Master mode entry point.
-pub async fn run_master_mode(config: MasterConfig, pipe_name: String) -> Result<()> {
+pub async fn run_master_mode(
+    config: MasterConfig,
+    pipe_name: String,
+    detached_hooks: bool,
+) -> Result<()> {
     // Logging is initialized once in `main()`; the WorkerGuard lives there for
     // the whole process so the non-blocking appender flushes on the graceful
     // shutdown path (see the `run_master_loop` shutdown notes below).
@@ -5112,8 +5116,12 @@ pub async fn run_master_mode(config: MasterConfig, pipe_name: String) -> Result<
                     Some(repair_cancel.clone()),
                 );
                 (setup_hooks && repair_cancel.has_changed().is_ok()).then(|| {
-                    crate::agent_hooks_installer::reconcile_agent_hooks(
-                        crate::agent_hooks_installer::CliScope::All,
+                    crate::agent_hooks_installer::reconcile_startup_agent_hooks(
+                        detached_hooks,
+                        |kind| {
+                            allowed_marketplaces.as_ref().is_none_or(|ids| ids.contains(kind.name()))
+                                && crate::cli::native_agent::hooks_allowed(kind.name())
+                        },
                     )
                 })
             }));
