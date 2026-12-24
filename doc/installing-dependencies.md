@@ -612,6 +612,23 @@ If Session management is off, turn it on to retry automatic reconciliation.
 > reconciliation will run the hooks installer. Contact your IT administrator
 > if you believe this is in error.
 
+#### Before removing your last copy of Intelligent Terminal
+
+1. Turn off **Session management** in **Settings → AI Agents**, save, and
+   close all Intelligent Terminal windows.
+2. From another shell, while the package and its `wta` command are still
+   available, run `wta hooks status`. If this is your last Terminal build and
+   the listed registrations belong to it, run `wta hooks uninstall` before
+   removing the package.
+
+Do not run the all-provider uninstall command if another Intelligent Terminal
+build remains or if the status includes custom registrations. Windows Settings
+removes the app package, but does not run WTA's provider cleanup or guarantee
+removal of registrations in agent profiles. If an official build remains after
+you remove normal Dev, its next startup can recover a leftover catalog only
+when it can verify Dev owned the source. It does not re-enable disabled hooks
+or take over unknown sources.
+
 ---
 
 ## 4. Shell integration

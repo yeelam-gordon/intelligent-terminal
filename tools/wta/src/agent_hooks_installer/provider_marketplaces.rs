@@ -72,7 +72,7 @@ fn refresh_registered(kind: CliKind, cancel: Option<watch::Receiver<()>>) -> io:
     let staged = legacy_staging_dirs(kind);
     let eligible = || {
         is_stale(&source, &destination, |source| {
-            package.owns_older_provider_catalog(kind, source)
+            package.owns_recoverable_catalog(kind, source)
                 || retired_source(kind, source, &staged, &destination)
         })
     };
@@ -85,7 +85,8 @@ fn refresh_registered(kind: CliKind, cancel: Option<watch::Receiver<()>>) -> io:
     let Ok(exe) = which::which(kind.name()) else {
         return Ok(false);
     };
-    let current = || CopilotPackage::registered().as_ref() == Some(&package) && permitted();
+    let current =
+        || CopilotPackage::registered().as_ref() == Some(&package) && permitted() && eligible();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;

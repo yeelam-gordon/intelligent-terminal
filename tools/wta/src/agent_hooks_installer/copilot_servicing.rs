@@ -9,7 +9,7 @@ use super::{
     copilot_package::{read_value, CopilotPackage},
     copilot_repoint::{plan_repoint, Repoint},
     copilot_rpc::CopilotRpc,
-    paths_equivalent, try_hook_mutation_mutex, MARKETPLACE_NAME, PLUGIN_NAME,
+    paths_equivalent, try_hook_mutation_mutex, CliKind, MARKETPLACE_NAME, PLUGIN_NAME,
 };
 
 const MAP: &str = "extraKnownMarketplaces";
@@ -53,9 +53,9 @@ fn repair_for_current_user(cancel: Option<tokio::sync::watch::Receiver<()>>) -> 
     let Some(initial) = read_user_map(&settings) else {
         return Ok(false);
     };
+    let owns = |old: &Path| package.owns_recoverable_catalog(CliKind::Copilot, old);
     if !matches!(
-        plan_repoint(&initial, &initial, &destination, |old| package
-            .owns_older_catalog(old)),
+        plan_repoint(&initial, &initial, &destination, owns),
         Repoint::Replace { .. }
     ) {
         return Ok(false);
@@ -77,17 +77,10 @@ fn repair_for_current_user(cancel: Option<tokio::sync::watch::Receiver<()>>) -> 
     command.current_dir(&destination);
     runtime.block_on(until_cancelled(
         cancel,
-        repair_with_provider(
-            command,
-            &settings,
-            &destination,
-            &initial,
-            |old| package.owns_older_catalog(old),
-            || {
-                CopilotPackage::registered().as_ref() == Some(&package)
-                    && crate::cli::native_agent::hooks_allowed("copilot")
-            },
-        ),
+        repair_with_provider(command, &settings, &destination, &initial, owns, || {
+            CopilotPackage::registered().as_ref() == Some(&package)
+                && crate::cli::native_agent::hooks_allowed("copilot")
+        }),
     ))
 }
 
