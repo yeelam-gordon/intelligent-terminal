@@ -3278,6 +3278,37 @@ fn use_fixture_profiles() -> impl Drop {
 }
 
 #[test]
+fn explicit_restore_never_falls_back_from_invalid_provider_overrides() {
+    let _profiles = use_fixture_profiles();
+    let home = std::env::current_dir().unwrap();
+    for (kind, key, default) in [
+        (CliKind::Claude, "CLAUDE_CONFIG_DIR", ".claude"),
+        (CliKind::Codex, "CODEX_HOME", ".codex"),
+    ] {
+        let check = |expected: &Path| {
+            assert_eq!(
+                restore_with_profile(kind, &home, |profile| {
+                    assert_eq!(profile, expected);
+                    HookRestoreOutcome::Unchanged
+                }),
+                HookRestoreOutcome::Unchanged
+            );
+        };
+        check(&home.join(default));
+        let alternate = home.join("alternate");
+        std::env::set_var(key, &alternate);
+        check(&alternate);
+        for invalid in ["", "relative"] {
+            std::env::set_var(key, invalid);
+            assert_eq!(
+                restore_with_profile(kind, &home, |_| panic!("unexpected restore for {key}")),
+                HookRestoreOutcome::Unverified
+            );
+        }
+    }
+}
+
+#[test]
 fn reconciliation_plan_installs_missing_and_upgrades_stale_hooks() {
     let missing = CliStatus {
         marketplace_registered: false,
@@ -3432,6 +3463,7 @@ fn reconciliation_does_not_mistake_another_plugin_or_missing_entry_for_opt_out()
     let report = StatusReport {
         schema_version: STATUS_SCHEMA_VERSION,
         clis: vec![CliStatus {
+            plugin_installed: false,
             plugin_enabled: false,
             ..installed_status("claude")
         }],
@@ -3446,6 +3478,56 @@ fn reconciliation_does_not_mistake_another_plugin_or_missing_entry_for_opt_out()
         vec![(CliKind::Claude, InstallAction::Install)]
     );
     fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn marketplace_reconciliation_only_restores_a_confirmed_missing_plugin() {
+    let kinds = [CliKind::Copilot, CliKind::Claude, CliKind::Codex];
+    for kind in kinds {
+        let report_for = |plugin_installed, plugin_enabled, detection_fallback| StatusReport {
+            schema_version: STATUS_SCHEMA_VERSION,
+            clis: vec![CliStatus {
+                plugin_installed,
+                plugin_enabled,
+                detection_fallback,
+                ..installed_status(kind.name())
+            }],
+            bundle_source: BundleSourceInfo {
+                kind: "none",
+                path: None,
+            },
+        };
+        let scope = CliScope::One(kind);
+        let plan =
+            |report: StatusReport| guarded_startup_plan(scope, &report, None, false, |_| true);
+        assert!(plan(report_for(true, false, None)).is_empty());
+        assert!(plan(report_for(false, false, Some("fs"))).is_empty());
+        assert_eq!(
+            plan(report_for(false, false, None)),
+            vec![(kind, InstallAction::Install)]
+        );
+        let mut outdated = report_for(true, true, None);
+        outdated.clis[0].installed_version = Some("0.0.1".into());
+        assert_eq!(plan(outdated.clone()), vec![(kind, InstallAction::Upgrade)]);
+        assert!(guarded_startup_plan(scope, &outdated, None, true, |_| true).is_empty());
+        assert!(guarded_startup_plan(scope, &outdated, None, false, |_| false).is_empty());
+    }
+}
+
+#[test]
+fn bounded_startup_provider_accepts_an_npm_style_command_shim() {
+    let dir = unique_dir("startup-provider-shim");
+    let shim = dir.join("fixture.cmd");
+    fs::write(&shim, "@echo off\r\necho fixture-shim\r\n").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let output = with_plugin_deadline(Some(deadline), || {
+        run_plugin_cli_capture_in(shim.to_str().unwrap(), &[], &[], Some(&dir))
+    })
+    .unwrap();
+    assert!(output.success);
+    assert_eq!(output.stdout.trim(), "fixture-shim");
+    assert!(PLUGIN_DEADLINE.get().is_none());
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
