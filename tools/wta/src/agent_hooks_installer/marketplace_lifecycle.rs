@@ -29,6 +29,8 @@ use windows_sys::Win32::{
         ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, FILETIME, INVALID_HANDLE_VALUE,
         WAIT_OBJECT_0,
     },
+    Globalization::{CompareStringOrdinal, CSTR_EQUAL},
+    Security::{EqualSid, IsValidSid, PSID},
     Storage::Packaging::Appx::GetPackageFamilyName,
     System::{
         Diagnostics::ToolHelp::{
@@ -218,14 +220,37 @@ fn run_inner(
         return Ok(());
     }
     save(&state_path, &state)?;
-    if sessions_off || (shutting_down && other_host_exists(&identity)) {
+    if shutting_down && (sessions_off || other_host_exists(&identity)) {
         return Ok(());
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
+        if !shutting_down {
+            // The master's nonblocking repair can lose the mutex to us. Service
+            // existing sources before setup, even when Sessions is disabled.
+            repair_startup_sources_locked(
+                &state,
+                deadline,
+                |kind| is_allowed(kind, allowed),
+                async |kind| match kind {
+                    CliKind::Copilot => copilot_servicing::repair_locked(|_| true).await,
+                    CliKind::Claude | CliKind::Codex => {
+                        provider_marketplaces::refresh_locked(kind, |_| true).await
+                    }
+                    _ => Err(invalid()),
+                },
+            )
+            .await;
+        }
+        if sessions_off {
+            return;
+        }
         for kind in KINDS.into_iter().filter(|kind| is_allowed(*kind, allowed)) {
+            if Instant::now() >= deadline {
+                break;
+            }
             if !shutting_down && !has_pending_for_active_profile(&state, kind) {
                 super::reconcile_detached_provider_locked(kind, deadline.into_std(), || {
                     is_allowed(kind, allowed)
@@ -243,6 +268,30 @@ fn run_inner(
         }
     });
     Ok(())
+}
+
+async fn repair_startup_sources_locked(
+    state: &State,
+    deadline: Instant,
+    allowed: impl Fn(CliKind) -> bool,
+    mut repair: impl std::ops::AsyncFnMut(CliKind) -> io::Result<bool>,
+) {
+    for kind in KINDS {
+        // Active receipts have stricter source and preference checks in change_provider.
+        if !allowed(kind) || has_pending_for_active_profile(state, kind) {
+            continue;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        match timeout_at(deadline, repair(kind)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                tracing::debug!(target: "agent_hooks", cli = kind.name(), reason = ?error.kind(), "startup marketplace repair incomplete")
+            }
+            Err(_) => break,
+        }
+    }
 }
 
 fn accept_intent(state: &mut State, owner: Owner, launched: u64, shutdown: bool) -> bool {
@@ -695,16 +744,7 @@ async fn change_provider(
             }
         }
     }
-    let staging = || {
-        local_app_data().map(|local| {
-            local
-                .join("Packages")
-                .join(&owner.family)
-                .join(r"LocalCache\Local\IntelligentTerminal")
-                .join(super::STAGING_SUBDIR)
-                .join(kind.dir_name())
-        })
-    };
+    let staging = || package_stage(&owner.family, kind);
     let before = match provider.snapshot() {
         Err(_) if kind == CliKind::Claude => {
             // Existing normal Claude setup may register this exact
@@ -919,6 +959,22 @@ fn native_post_removal(kind: CliKind, preference: Option<bool>, installed: Insta
     }
 }
 
+fn package_stage(family: &str, kind: CliKind) -> Option<PathBuf> {
+    Some(
+        local_app_data()?
+            .join("Packages")
+            .join(family)
+            .join(r"LocalCache\Local\IntelligentTerminal")
+            .join(super::STAGING_SUBDIR)
+            .join(kind.dir_name()),
+    )
+}
+
+fn official_claude_stage(kind: CliKind, old: &Path) -> bool {
+    kind == CliKind::Claude
+        && package_stage(OFFICIAL, kind).is_some_and(|stage| paths_equivalent(&stage, old))
+}
+
 fn verified_package_transition(kind: CliKind, current: &Path, old: &Path) -> bool {
     let Some(package) = CopilotPackage::registered() else {
         return false;
@@ -932,7 +988,9 @@ fn verified_package_transition(kind: CliKind, current: &Path, old: &Path) -> boo
         && current_package_path
             .as_deref()
             .is_some_and(|path| paths_equivalent(path, current))
-        && package.owns_recoverable_catalog(kind, old)
+        // Servicing can move a still-registered Claude stage after plugin removal.
+        // Only accept the exact stage recorded by cleanup, not arbitrary legacy caches.
+        && (official_claude_stage(kind, old) || package.owns_recoverable_catalog(kind, old))
 }
 
 fn prepare_claude_receipt_payload(
@@ -1000,7 +1058,7 @@ fn may_restore(
     // the receipt confirms that plugin cleanup left the old entry registered.
     after.preference == observed.preference
         && (if observed.registered {
-            same_source || (after.registered && verified_migration)
+            after.registered && (same_source || verified_migration)
         } else {
             !after.registered || receipt.unregister_pending
         })
@@ -1079,17 +1137,78 @@ fn processes() -> io::Result<Vec<PROCESSENTRY32W>> {
     Ok(rows)
 }
 
+// WTS_PROCESS_INFOW includes the user SID without requiring OpenProcess access.
+#[repr(C)]
+struct WtsProcess {
+    session_id: u32,
+    pid: u32,
+    name: *mut u16,
+    sid: PSID,
+}
+
 fn other_host_exists(owner: &Owner) -> bool {
-    processes().map_or(true, |rows| {
-        rows.into_iter().any(|row| {
-            let name = String::from_utf16_lossy(&row.szExeFile);
-            name.trim_matches('\0')
-                .eq_ignore_ascii_case("WindowsTerminal.exe")
-                && process(row.th32ProcessID).map_or(true, |p| {
-                    p.is_some_and(|p| {
-                        (p.pid != owner.pid || p.start != owner.start) && accepted_family(&p.family)
-                    })
-                })
+    #[link(name = "wtsapi32")]
+    extern "system" {
+        fn WTSEnumerateProcessesW(
+            server: *mut std::ffi::c_void,
+            reserved: u32,
+            version: u32,
+            rows: *mut *mut WtsProcess,
+            count: *mut u32,
+        ) -> i32;
+        fn WTSFreeMemory(memory: *mut std::ffi::c_void);
+    }
+
+    let mut rows = std::ptr::null_mut();
+    let mut count = 0;
+    // SAFETY: version 1 returns `count` WTS_PROCESS_INFOW rows for the local
+    // server. All nested pointers belong to this allocation until WTSFreeMemory.
+    unsafe {
+        if WTSEnumerateProcessesW(std::ptr::null_mut(), 0, 1, &mut rows, &mut count) == 0
+            || rows.is_null()
+        {
+            return true;
+        }
+        let found = scan_hosts(
+            owner,
+            std::slice::from_raw_parts(rows, count as usize),
+            process,
+        );
+        WTSFreeMemory(rows.cast());
+        found
+    }
+}
+
+// SAFETY: rows must retain their WTS-provided NUL-terminated names and SIDs.
+unsafe fn scan_hosts(
+    owner: &Owner,
+    rows: &[WtsProcess],
+    inspect: impl Fn(u32) -> io::Result<Option<Owner>>,
+) -> bool {
+    let Some(worker) = rows.iter().find(|row| row.pid == std::process::id()) else {
+        return true;
+    };
+    if worker.sid.is_null() || unsafe { IsValidSid(worker.sid) } == 0 {
+        return true;
+    }
+    // The profile follows the user across logon sessions. Exclude known
+    // foreign users before opening processes, even if their hosts deny access.
+    let terminal = windows_sys::w!("WindowsTerminal.exe");
+    rows.iter().any(|row| {
+        if row.name.is_null()
+            || unsafe { CompareStringOrdinal(row.name, -1, terminal, -1, 1) } != CSTR_EQUAL
+        {
+            return false;
+        }
+        if !row.sid.is_null()
+            && unsafe { IsValidSid(row.sid) != 0 && EqualSid(worker.sid, row.sid) == 0 }
+        {
+            return false;
+        }
+        inspect(row.pid).map_or(true, |p| {
+            p.is_some_and(|p| {
+                (p.pid != owner.pid || p.start != owner.start) && accepted_family(&p.family)
+            })
         })
     })
 }
@@ -1152,6 +1271,99 @@ fn resolve_owner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registered_claude_cleanup_can_follow_official_stage_to_bundle() {
+        let kind = CliKind::Claude;
+        let stage = local_app_data()
+            .unwrap()
+            .join("Packages")
+            .join(OFFICIAL)
+            .join(r"LocalCache\Local\IntelligentTerminal\hook-bundle-staging\claude");
+        let bundle = Path::new(r"Q:\WindowsApps\current\wt-agent-hooks\claude");
+        let removed = Snapshot {
+            preference: None,
+            registered: true,
+        };
+        let receipt = Receipt {
+            profile: "profile".into(),
+            source: stage.clone(),
+            after: Some(removed.clone()),
+            plugin_removal_pending: false,
+            unregister_pending: false,
+        };
+        assert!(pending_registered_source_needs_refresh(
+            kind,
+            &receipt,
+            Some(&stage),
+            None,
+            bundle
+        ));
+        let migrated = official_claude_stage(kind, &receipt.source);
+        assert!(may_restore(
+            &receipt,
+            &removed,
+            Installed::Missing,
+            false,
+            migrated
+        ));
+        assert!(!may_restore(
+            &receipt,
+            &Snapshot {
+                preference: Some(false),
+                registered: true,
+            },
+            Installed::Missing,
+            false,
+            migrated
+        ));
+        let custom = stage.join("custom");
+        assert!(!pending_registered_source_needs_refresh(
+            kind,
+            &receipt,
+            Some(&custom),
+            None,
+            bundle
+        ));
+        assert!(!official_claude_stage(kind, &custom));
+        assert!(!official_claude_stage(
+            kind,
+            &package_stage(DEV, kind).unwrap()
+        ));
+        assert!(!official_claude_stage(CliKind::Codex, &stage));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_repairs_allowed_sources_without_receipts_within_one_budget() {
+        let state = State::default();
+        let mut attempted = Vec::new();
+        let allowed = |kind| kind != CliKind::Claude;
+        let mut repair = async |kind| {
+            attempted.push(kind);
+            if kind == CliKind::Copilot {
+                return Err(invalid());
+            }
+            Ok(true)
+        };
+        repair_startup_sources_locked(&state, Instant::now(), allowed, &mut repair).await;
+        repair_startup_sources_locked(&state, Instant::now() + BUDGET, allowed, repair).await;
+        assert_eq!(attempted, [CliKind::Copilot, CliKind::Codex]);
+
+        attempted.clear();
+        let deadline = Instant::now() + BUDGET;
+        repair_startup_sources_locked(
+            &state,
+            deadline,
+            |_| true,
+            async |kind| {
+                attempted.push(kind);
+                std::future::pending().await
+            },
+        )
+        .await;
+        assert_eq!(attempted, [CliKind::Copilot]);
+        assert!(Instant::now() >= deadline);
+    }
 
     #[test]
     fn claude_receipt_recreates_retained_stage_with_current_bundle_and_rejects_legacy_hooks() {
@@ -1235,6 +1447,48 @@ mod tests {
             start,
             family: OFFICIAL.into(),
             image: r"Q:\WindowsApps\WindowsTerminal.exe".into(),
+        }
+    }
+
+    #[test]
+    fn host_scan_scopes_access_failures_by_user_not_session() {
+        use windows_sys::Win32::Security::{SECURITY_NT_AUTHORITY, SID};
+
+        let sid = |rid| SID {
+            Revision: 1,
+            SubAuthorityCount: 1,
+            IdentifierAuthority: SECURITY_NT_AUTHORITY,
+            SubAuthority: [rid],
+        };
+        let mut user = sid(1001);
+        let mut same_user = sid(1001);
+        let mut foreign = sid(1002);
+        let mut rows = [
+            WtsProcess {
+                session_id: 1,
+                pid: std::process::id(),
+                name: windows_sys::w!("wta.exe").cast_mut(),
+                sid: std::ptr::addr_of_mut!(user).cast(),
+            },
+            WtsProcess {
+                session_id: 1,
+                pid: 11,
+                name: windows_sys::w!("WindowsTerminal.exe").cast_mut(),
+                sid: std::ptr::addr_of_mut!(foreign).cast(),
+            },
+        ];
+        let closing = owner(10, 100);
+        let denied = |_| Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        // SAFETY: names are static wide strings and all SIDs outlive the scan.
+        unsafe {
+            assert!(!scan_hosts(&closing, &rows, |_| panic!("foreign host")));
+            rows[1].session_id = 2;
+            rows[1].sid = std::ptr::addr_of_mut!(same_user).cast();
+            assert!(scan_hosts(&closing, &rows, denied));
+            assert!(scan_hosts(&closing, &rows, |pid| Ok(Some(owner(pid, 120)))));
+            assert!(!scan_hosts(&closing, &rows, |_| Ok(None)));
+            rows[1].sid = std::ptr::null_mut();
+            assert!(scan_hosts(&closing, &rows, denied));
         }
     }
 
@@ -1379,6 +1633,39 @@ mod tests {
             false
         ));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn manually_readded_disabled_catalog_does_not_match_an_absent_receipt() {
+        let disabled = Snapshot {
+            preference: Some(false),
+            registered: true,
+        };
+        let mut receipt = Receipt {
+            profile: "profile".into(),
+            source: "source".into(),
+            after: Some(Snapshot {
+                preference: Some(false),
+                registered: false,
+            }),
+            plugin_removal_pending: false,
+            unregister_pending: false,
+        };
+        assert!(!may_restore(
+            &receipt,
+            &disabled,
+            Installed::Disabled,
+            true,
+            false
+        ));
+        receipt.after = Some(disabled.clone());
+        assert!(may_restore(
+            &receipt,
+            &disabled,
+            Installed::Disabled,
+            true,
+            false
+        ));
     }
 
     #[test]
