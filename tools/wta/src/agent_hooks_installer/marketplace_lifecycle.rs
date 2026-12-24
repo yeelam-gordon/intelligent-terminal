@@ -638,7 +638,7 @@ async fn change_provider(
         kind,
         exe: which::which(kind.name()).map_err(|_| invalid())?,
         profile,
-        source,
+        source: source.clone(),
         #[cfg(test)]
         fixture_env: None,
     };
@@ -790,6 +790,18 @@ async fn change_provider(
     if !crate::cli::native_agent::hooks_allowed(kind.name()) || provider.snapshot()? != before {
         return Ok(());
     }
+    if kind == CliKind::Claude {
+        provider.source = prepare_claude_receipt_payload(
+            &provider.profile,
+            &source,
+            &provider.source,
+            before.registered,
+            staging(),
+        )?;
+        if provider.snapshot()? != before {
+            return Ok(());
+        }
+    }
     let before_install = if before.registered {
         before
     } else {
@@ -837,6 +849,27 @@ async fn change_provider(
         state.pending.remove(key);
     }
     save(path, state)
+}
+
+fn prepare_claude_receipt_payload(
+    profile: &Path,
+    current_bundle: &Path,
+    verified_source: &Path,
+    registered: bool,
+    current_stage: Option<PathBuf>,
+) -> io::Result<PathBuf> {
+    // Keep an already-verified registered source. For an absent catalog,
+    // use this package's normal protected-source workaround instead of
+    // trusting the previous receipt's payload or an environment override.
+    let stage = if registered {
+        current_stage.filter(|stage| paths_equivalent(stage, verified_source))
+    } else if super::is_under_windows_apps(current_bundle) {
+        Some(current_stage.ok_or_else(invalid)?)
+    } else {
+        None
+    };
+    super::prepare_claude_payload(profile, current_bundle, stage.as_deref())
+        .map(|(target, _)| target.to_path_buf())
 }
 
 fn interrupted_plugin_removal_completed(
@@ -1033,6 +1066,76 @@ fn resolve_owner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_receipt_recreates_retained_stage_with_current_bundle_and_rejects_legacy_hooks() {
+        let root =
+            std::env::temp_dir().join(format!("wta-claude-receipt-{}", uuid::Uuid::new_v4()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let profile = root.join("profile");
+        let staged = root.join("stage");
+        let latest = root.join(r"WindowsApps\current-B\wt-agent-hooks\claude");
+        let manifest = r"wt-agent-hooks\.claude-plugin\plugin.json";
+        for (dir, version) in [(&staged, "1.0.0"), (&latest, "2.0.0")] {
+            let file = dir.join(manifest);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(
+                file,
+                serde_json::json!({"name":PLUGIN_NAME,"version":version}).to_string(),
+            )
+            .unwrap();
+        }
+        let receipt = Receipt {
+            profile: profile.clone(),
+            source: staged.clone(),
+            after: Some(Snapshot {
+                preference: None,
+                registered: false,
+            }),
+            plugin_removal_pending: false,
+            unregister_pending: false,
+        };
+        let before = receipt.after.as_ref().unwrap();
+        assert!(may_restore(&receipt, before, Installed::Missing, true));
+
+        fs::create_dir_all(&profile).unwrap();
+        let settings_path = profile.join("settings.json");
+        let legacy = serde_json::json!({"hooks":{"SessionStart":[{"hooks":[{"command":"send-event.ps1"}]}]}});
+        fs::write(&settings_path, legacy.to_string()).unwrap();
+        assert!(prepare_claude_receipt_payload(
+            &profile,
+            &latest,
+            &staged,
+            false,
+            Some(staged.clone())
+        )
+        .is_err());
+        assert_eq!(
+            super::super::copilot_package::read_value(&staged.join(manifest)).unwrap()["version"],
+            "1.0.0"
+        );
+        assert_eq!(
+            super::super::copilot_package::read_value(&settings_path),
+            Some(legacy)
+        );
+
+        fs::remove_file(settings_path).unwrap();
+        assert_eq!(
+            prepare_claude_receipt_payload(&profile, &latest, &staged, false, Some(staged.clone()))
+                .unwrap(),
+            staged
+        );
+        assert_eq!(
+            super::super::copilot_package::read_value(&staged.join(manifest)).unwrap()["version"],
+            "2.0.0"
+        );
+    }
 
     fn owner(pid: u32, start: u64) -> Owner {
         Owner {

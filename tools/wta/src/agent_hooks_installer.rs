@@ -1596,11 +1596,6 @@ fn install_for_claude(home: &Path) -> InstallOutcome {
     let Some(claude_dir) = provider_marketplaces::profile_for(CliKind::Claude, Some(home)) else {
         return InstallOutcome::Skipped;
     };
-    let settings_path = claude_dir.join("settings.json");
-    if protect_hook_setting(&settings_path, has_legacy_claude_hooks) {
-        return InstallOutcome::Failed("Claude has legacy or unreadable hook settings".into());
-    }
-
     let bundle_dir = match bundle::resolve_cli_dir(CliKind::Claude) {
         Some(p) => p,
         None => {
@@ -3879,16 +3874,7 @@ fn prepare_claude_install(profile: &Path, bundle: &Path, install: bool) -> std::
         .then(crate::runtime_paths::intelligent_terminal_local_root)
         .flatten()
         .map(|root| root.join(STAGING_SUBDIR).join(CliKind::Claude.dir_name()));
-    let target = staged.as_deref().unwrap_or(bundle);
-    let target_matches = provider_marketplaces::claude_setup_source_is_safe(profile, target);
-    if !target_matches && !provider_marketplaces::claude_setup_source_is_safe(profile, bundle) {
-        return Err(std::io::Error::other(
-            "Claude marketplace points to a different source",
-        ));
-    }
-    if let Some(dir) = &staged {
-        restage_bundle_dir(bundle, dir)?;
-    }
+    let (target, target_matches) = prepare_claude_payload(profile, bundle, staged.as_deref())?;
     if install || !target_matches {
         run_plugin_cli(
             "claude",
@@ -3905,6 +3891,32 @@ fn prepare_claude_install(profile: &Path, bundle: &Path, install: bool) -> std::
         )?;
     }
     Ok(())
+}
+
+/// Shared guarded preparation. Receipt restoration calls this only after
+/// validating the pending receipt and passes its verified package bundle;
+/// it performs provider registration separately with receipt readback.
+fn prepare_claude_payload<'a>(
+    profile: &Path,
+    bundle: &'a Path,
+    staged: Option<&'a Path>,
+) -> std::io::Result<(&'a Path, bool)> {
+    if protect_hook_setting(&profile.join("settings.json"), has_legacy_claude_hooks) {
+        return Err(std::io::Error::other(
+            "Claude has legacy or unreadable hook settings",
+        ));
+    }
+    let target = staged.unwrap_or(bundle);
+    let target_matches = provider_marketplaces::claude_setup_source_is_safe(profile, target);
+    if !target_matches && !provider_marketplaces::claude_setup_source_is_safe(profile, bundle) {
+        return Err(std::io::Error::other(
+            "Claude marketplace points to a different source",
+        ));
+    }
+    if let Some(dir) = staged {
+        restage_bundle_dir(bundle, dir)?;
+    }
+    Ok((target, target_matches))
 }
 
 /// Recreate `dst` as a fresh, byte-identical copy of `src`. Removes any
