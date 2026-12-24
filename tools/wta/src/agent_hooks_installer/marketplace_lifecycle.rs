@@ -56,6 +56,31 @@ const OFFICIAL: &str = "Microsoft.IntelligentTerminal_8wekyb3d8bbwe";
 const DEV: &str = "IntelligentTerminal_rd9vj3e6a2mbr";
 const LIMIT: u64 = 4 * 1024 * 1024;
 const BUDGET: Duration = Duration::from_secs(12);
+const LOCK_RETRY: Duration = Duration::from_millis(30);
+
+async fn acquire_for_lifecycle<T>(
+    action: HookLifecycleAction,
+    started: Instant,
+    mut try_acquire: impl FnMut() -> Option<T>,
+) -> Option<(T, Instant)> {
+    // Shutdown keeps its original total cap. Startup can wait through one
+    // cleanup plus scheduling slack without spending its own repair budget.
+    let wait_until = match action {
+        HookLifecycleAction::Startup => started + BUDGET + Duration::from_secs(1),
+        HookLifecycleAction::Shutdown => started + BUDGET,
+    };
+    while Instant::now() < wait_until {
+        if let Some(locks) = try_acquire() {
+            let deadline = match action {
+                HookLifecycleAction::Startup => Instant::now() + BUDGET,
+                HookLifecycleAction::Shutdown => wait_until,
+            };
+            return Some((locks, deadline));
+        }
+        tokio::time::sleep_until(wait_until.min(Instant::now() + LOCK_RETRY)).await;
+    }
+    None
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct Owner {
@@ -189,29 +214,24 @@ fn run_inner(
     allowed: &[String],
     sessions_off: bool,
 ) -> io::Result<()> {
-    let deadline = Instant::now() + BUDGET;
+    let started = Instant::now();
     // A cross-session file lease protects the ledger. Take the normal WTA
     // mutation lock as well before touching any provider.
     let state_path = state_path().ok_or_else(invalid)?;
     fs::create_dir_all(state_path.parent().ok_or_else(invalid)?)?;
-    let mut guard;
-    let mut lease;
-    loop {
-        guard = try_hook_mutation_mutex();
-        lease = if guard.is_some() {
-            try_lease(&state_path).ok()
-        } else {
-            None
-        };
-        if lease.is_some() {
-            break;
-        }
-        drop(guard.take());
-        if Instant::now() >= deadline {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(30));
-    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let try_acquire = || {
+        let guard = try_hook_mutation_mutex()?;
+        let lease = try_lease(&state_path).ok()?;
+        Some((guard, lease))
+    };
+    let Some(((_guard, _lease), deadline)) =
+        runtime.block_on(acquire_for_lifecycle(action, started, try_acquire))
+    else {
+        return Ok(());
+    };
     let mut state = load(&state_path)?;
     let worker = std::env::current_exe()?;
     let (identity, launched) = validate_owner(&state, &worker, pid, start)?;
@@ -223,9 +243,6 @@ fn run_inner(
     if shutting_down && (sessions_off || other_host_exists(&identity)) {
         return Ok(());
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
     runtime.block_on(async {
         if !shutting_down {
             // The master's nonblocking repair can lose the mutex to us. Service
@@ -1331,6 +1348,35 @@ mod tests {
             &package_stage(DEV, kind).unwrap()
         ));
         assert!(!official_claude_stage(CliKind::Codex, &stage));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_waits_out_shutdown_then_gets_a_full_repair_budget() {
+        let lock = tokio::sync::Mutex::new(());
+        let try_acquire = || lock.try_lock().ok();
+        let started = Instant::now();
+        let (shutdown, cleanup_deadline) =
+            acquire_for_lifecycle(HookLifecycleAction::Shutdown, started, try_acquire)
+                .await
+                .unwrap();
+        let (_, startup) = tokio::join!(
+            async {
+                tokio::time::sleep_until(cleanup_deadline).await;
+                drop(shutdown);
+            },
+            acquire_for_lifecycle(HookLifecycleAction::Startup, started, try_acquire)
+        );
+        let (_startup, deadline) = startup.unwrap();
+        assert!(Instant::now() >= started + BUDGET);
+        assert_eq!(deadline - Instant::now(), BUDGET);
+
+        // A second startup must still give up if the lock stays busy.
+        let blocked =
+            acquire_for_lifecycle(HookLifecycleAction::Startup, Instant::now(), try_acquire);
+        assert!(timeout_at(deadline + BUDGET, blocked)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test(start_paused = true)]
