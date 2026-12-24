@@ -1387,11 +1387,16 @@ fn wait_for_hook_mutex(
 /// by the default `wta hooks install`, which Terminal invokes after session
 /// management is enabled or the selected built-in agent changes.
 pub fn reconcile_agent_hooks(scope: CliScope) -> ReconciliationResult {
-    reconcile_agent_hooks_filtered(scope, None)
+    reconcile_agent_hooks_filtered(scope, None, |_| true)
 }
 
-pub(crate) fn reconcile_startup_agent_hooks(detached: bool) -> ReconciliationResult {
-    reconcile_agent_hooks_filtered(CliScope::All, Some(detached))
+pub(crate) fn reconcile_startup_agent_hooks(
+    detached: bool,
+    host_allows: impl Fn(CliKind) -> bool,
+) -> ReconciliationResult {
+    reconcile_agent_hooks_filtered(CliScope::All, Some(detached), |kind| {
+        host_allows(kind) && crate::cli::native_agent::hooks_allowed(kind.name())
+    })
 }
 
 fn startup_marketplace_allowed(kind: CliKind, status: &CliStatus, detached: bool) -> bool {
@@ -1401,25 +1406,53 @@ fn startup_marketplace_allowed(kind: CliKind, status: &CliStatus, detached: bool
             && (!status.plugin_installed || status.plugin_enabled))
 }
 
-fn reconcile_agent_hooks_filtered(scope: CliScope, startup: Option<bool>) -> ReconciliationResult {
-    let plan_for = |status: &StatusReport| -> Vec<_> {
-        build_reconciliation_plan(scope, status)
-            .into_iter()
-            .filter(|(kind, _)| {
-                startup.is_none_or(|detached| {
-                    status
-                        .clis
-                        .iter()
-                        .find(|row| row.name == kind.name())
-                        .is_some_and(|row| startup_marketplace_allowed(*kind, row, detached))
-                })
-            })
-            .collect()
+fn guarded_startup_plan(
+    scope: CliScope,
+    status: &StatusReport,
+    home: Option<&Path>,
+    detached: bool,
+    allowed: impl Fn(CliKind) -> bool,
+) -> Vec<(CliKind, InstallAction)> {
+    build_reconciliation_plan_for_home(scope, status, home)
+        .into_iter()
+        .filter(|(kind, _)| {
+            allowed(*kind)
+                && status
+                    .clis
+                    .iter()
+                    .find(|row| row.name == kind.name())
+                    .is_some_and(|row| startup_marketplace_allowed(*kind, row, detached))
+        })
+        .collect()
+}
+
+fn reconcile_agent_hooks_filtered(
+    scope: CliScope,
+    startup: Option<bool>,
+    policy_allows: impl Fn(CliKind) -> bool,
+) -> ReconciliationResult {
+    let maintenance_allowed = |kind| {
+        policy_allows(kind)
+            && !(startup == Some(true)
+                && matches!(kind, CliKind::Copilot | CliKind::Claude | CliKind::Codex))
+    };
+    let plan_for = |status: &StatusReport| {
+        if let Some(detached) = startup {
+            guarded_startup_plan(
+                scope,
+                status,
+                home_dir().as_deref(),
+                detached,
+                &maintenance_allowed,
+            )
+        } else {
+            build_reconciliation_plan(scope, status)
+        }
     };
     let _mutation_guard = match acquire_hook_mutation_mutex() {
         Ok(guard) => guard,
         Err(reason) => {
-            let status = status_scoped(scope);
+            let status = status_filtered(|kind| scope.includes(kind) && maintenance_allowed(kind));
             let plan = plan_for(&status);
             let spawn_failures = plan
                 .iter()
@@ -1441,7 +1474,7 @@ fn reconcile_agent_hooks_filtered(scope: CliScope, startup: Option<bool>) -> Rec
     // Status and planning happen after ownership is acquired so another WTA
     // process cannot invalidate the plan before mutations begin. Verification
     // remains under the same ownership for the same reason.
-    let pre_status = status_scoped(scope);
+    let pre_status = status_filtered(|kind| scope.includes(kind) && maintenance_allowed(kind));
     let plan = plan_for(&pre_status);
     let spawn_failures = if plan.is_empty() {
         Vec::new()
@@ -1453,7 +1486,7 @@ fn reconcile_agent_hooks_filtered(scope: CliScope, startup: Option<bool>) -> Rec
     let status = if plan.is_empty() {
         pre_status
     } else {
-        status_scoped(scope)
+        status_filtered(|kind| scope.includes(kind) && maintenance_allowed(kind))
     };
     let missing = plan_for(&status)
         .iter()
@@ -1466,6 +1499,32 @@ fn reconcile_agent_hooks_filtered(scope: CliScope, startup: Option<bool>) -> Rec
         status,
         missing,
     }
+}
+
+/// The detached worker already holds the WTA mutation mutex and its lifecycle
+/// lease. Use the same startup decision and guarded install/upgrade dispatch,
+/// without entering the public reconciliation entry point and taking a lock.
+fn reconcile_detached_provider_locked(
+    kind: CliKind,
+    deadline: std::time::Instant,
+    allowed: impl Fn() -> bool,
+) {
+    let Some(home) = home_dir() else { return };
+    if std::time::Instant::now() >= deadline || !allowed() || preserve_hook_config(kind, &home) {
+        return;
+    }
+    with_plugin_deadline(Some(deadline), || {
+        let report = status_filtered(|candidate| candidate == kind);
+        if !allowed() || std::time::Instant::now() >= deadline {
+            return;
+        }
+        let plan = guarded_startup_plan(CliScope::One(kind), &report, Some(&home), false, |_| {
+            allowed()
+        });
+        for failure in apply_install_plan_locked(&plan, &home) {
+            tracing::debug!(target: "agent_hooks", cli = failure.cli, "detached startup hook setup did not complete");
+        }
+    });
 }
 
 /// Per-CLI dispatch for the first-run install flow.
@@ -1891,13 +1950,17 @@ pub fn status() -> StatusReport {
 /// isn't on this machine", which is the correct semantics — we know
 /// nothing because we didn't ask.
 pub fn status_scoped(scope: CliScope) -> StatusReport {
+    status_filtered(|kind| scope.includes(kind))
+}
+
+fn status_filtered(includes: impl Fn(CliKind) -> bool) -> StatusReport {
     let home = home_dir();
     StatusReport {
         schema_version: STATUS_SCHEMA_VERSION,
         clis: CliKind::ALL
             .iter()
             .map(|k| {
-                if scope.includes(*k) {
+                if includes(*k) {
                     status_for(*k, home.as_deref())
                 } else {
                     CliStatus::stub_skipped(*k)
@@ -3508,9 +3571,10 @@ fn spawn_plugin_cli_query(
     label: &'static str,
     args: &'static [&'static str],
 ) -> Option<std::thread::JoinHandle<std::io::Result<CliRunOutcome>>> {
+    let deadline = PLUGIN_DEADLINE.get();
     match std::thread::Builder::new()
         .name(format!("{exe}-status-{label}"))
-        .spawn(move || run_plugin_cli_capture(exe, args))
+        .spawn(move || with_plugin_deadline(deadline, || run_plugin_cli_capture(exe, args)))
     {
         Ok(h) => Some(h),
         Err(e) => {
@@ -3613,6 +3677,13 @@ fn run_plugin_cli_capture_in(
         Some(p) => std::process::Command::new(p),
         None => std::process::Command::new(exe),
     };
+    if PLUGIN_DEADLINE.get().is_some() && exe == "copilot" {
+        cmd.args([
+            "--no-auto-login",
+            "--no-auto-update",
+            "--disable-client-telemetry",
+        ]);
+    }
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -3622,6 +3693,31 @@ fn run_plugin_cli_capture_in(
     }
     if let Some(cwd) = cwd {
         cmd.current_dir(cwd);
+    }
+
+    if let Some(deadline) = PLUGIN_DEADLINE.get() {
+        // The detached worker must remain bounded even when the regular
+        // installer is talking to a hung CLI or an npm command shim.
+        match exe {
+            "copilot" => {
+                cmd.env("COPILOT_AUTO_UPDATE", "false")
+                    .env("COPILOT_DISABLE_TELEMETRY", "true");
+            }
+            "claude" => {
+                cmd.env("DISABLE_AUTOUPDATER", "1")
+                    .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+            }
+            _ => {}
+        }
+        let active = || std::time::Instant::now() < deadline;
+        return restore_process::capture_with_timeout(
+            cmd,
+            &active,
+            &|| active().then_some(()),
+            deadline.saturating_duration_since(std::time::Instant::now()),
+            false,
+        )
+        .ok_or_else(|| std::io::Error::other("bounded hook provider command did not complete"));
     }
 
     #[cfg(windows)]
@@ -3659,6 +3755,21 @@ fn run_plugin_cli_capture_in(
         stdout,
         stderr,
     })
+}
+
+thread_local! {
+    static PLUGIN_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+fn with_plugin_deadline<R>(deadline: Option<std::time::Instant>, run: impl FnOnce() -> R) -> R {
+    struct Reset(Option<std::time::Instant>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PLUGIN_DEADLINE.set(self.0);
+        }
+    }
+    let _reset = Reset(PLUGIN_DEADLINE.replace(deadline));
+    run()
 }
 
 /// Thin Err-on-non-zero wrapper around [`run_plugin_cli_capture`] used

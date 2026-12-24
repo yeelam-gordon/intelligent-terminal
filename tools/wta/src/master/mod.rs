@@ -5124,7 +5124,14 @@ pub async fn run_master_mode(
                     Some(repair_cancel.clone()),
                 );
                 (setup_hooks && repair_cancel.has_changed().is_ok()).then(|| {
-                    crate::agent_hooks_installer::reconcile_startup_agent_hooks(detached_hooks)
+                    crate::agent_hooks_installer::reconcile_startup_agent_hooks(
+                        detached_hooks,
+                        |kind| {
+                            allowed_marketplaces
+                                .as_ref()
+                                .is_none_or(|ids| ids.contains(kind.name()))
+                        },
+                    )
                 })
             }));
             match result {

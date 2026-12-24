@@ -3466,19 +3466,37 @@ fn marketplace_reconciliation_only_restores_a_confirmed_missing_plugin() {
                 path: None,
             },
         };
-        let plan = |report: StatusReport| {
-            build_reconciliation_plan_for_home(CliScope::One(kind), &report, None)
-                .into_iter()
-                .filter(|_| startup_marketplace_allowed(kind, &report.clis[0], false))
-                .collect::<Vec<_>>()
-        };
+        let scope = CliScope::One(kind);
+        let plan =
+            |report: StatusReport| guarded_startup_plan(scope, &report, None, false, |_| true);
         assert!(plan(report_for(true, false, None)).is_empty());
         assert!(plan(report_for(false, false, Some("fs"))).is_empty());
         assert_eq!(
             plan(report_for(false, false, None)),
             vec![(kind, InstallAction::Install)]
         );
+        let mut outdated = report_for(true, true, None);
+        outdated.clis[0].installed_version = Some("0.0.1".into());
+        assert_eq!(plan(outdated.clone()), vec![(kind, InstallAction::Upgrade)]);
+        assert!(guarded_startup_plan(scope, &outdated, None, true, |_| true).is_empty());
+        assert!(guarded_startup_plan(scope, &outdated, None, false, |_| false).is_empty());
     }
+}
+
+#[test]
+fn bounded_startup_provider_accepts_an_npm_style_command_shim() {
+    let dir = unique_dir("startup-provider-shim");
+    let shim = dir.join("fixture.cmd");
+    fs::write(&shim, "@echo off\r\necho fixture-shim\r\n").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let output = with_plugin_deadline(Some(deadline), || {
+        run_plugin_cli_capture_in(shim.to_str().unwrap(), &[], &[], Some(&dir))
+    })
+    .unwrap();
+    assert!(output.success);
+    assert_eq!(output.stdout.trim(), "fixture-shim");
+    assert!(PLUGIN_DEADLINE.get().is_none());
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

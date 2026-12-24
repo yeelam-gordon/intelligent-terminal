@@ -90,7 +90,6 @@ struct OwnerIntent {
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 struct State {
-    latest: Option<u64>,
     owners: BTreeMap<u32, OwnerIntent>,
     pending: BTreeMap<String, Receipt>,
 }
@@ -226,6 +225,12 @@ fn run_inner(
         .build()?;
     runtime.block_on(async {
         for kind in KINDS.into_iter().filter(|kind| is_allowed(*kind, allowed)) {
+            if !shutting_down && !has_pending_for_active_profile(&state, kind) {
+                super::reconcile_detached_provider_locked(kind, deadline.into_std(), || {
+                    is_allowed(kind, allowed)
+                });
+                continue;
+            }
             let result = timeout_at(deadline, change_provider(
                 &state_path, &mut state, &identity, kind, shutting_down,
             )).await;
@@ -240,11 +245,10 @@ fn run_inner(
 }
 
 fn accept_intent(state: &mut State, owner: Owner, launched: u64, shutdown: bool) -> bool {
-    if state.latest.is_some_and(|last| launched <= last)
-        || state.owners.get(&owner.pid).is_some_and(|entry| {
-            entry.owner.start == owner.start && (entry.shutdown || launched <= entry.launched)
-        })
-    {
+    if state.owners.get(&owner.pid).is_some_and(|entry| {
+        entry.owner.start > owner.start
+            || (entry.owner.start == owner.start && (entry.shutdown || launched <= entry.launched))
+    }) {
         return false;
     }
     state.owners.insert(
@@ -265,8 +269,13 @@ fn accept_intent(state: &mut State, owner: Owner, launched: u64, shutdown: bool)
             state.owners.remove(&pid);
         }
     }
-    state.latest = Some(launched);
     true
+}
+
+fn has_pending_for_active_profile(state: &State, kind: CliKind) -> bool {
+    state.pending.get(kind.name()).is_some_and(|receipt| {
+        active_profile(kind).is_none_or(|profile| paths_equivalent(&profile, &receipt.profile))
+    })
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -637,7 +646,11 @@ async fn change_provider(
         .exe
         .extension()
         .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        .is_some_and(|ext| {
+            ["exe", "cmd", "bat"]
+                .iter()
+                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        })
     {
         return Ok(());
     }
@@ -659,7 +672,7 @@ async fn change_provider(
     {
         provider.source = staging().ok_or_else(invalid)?;
     }
-    let mut before = match provider.snapshot() {
+    let before = match provider.snapshot() {
         Err(_) if kind == CliKind::Claude => {
             // Existing normal Claude setup may register this exact
             // package-private cache. Never create it here or use an override.
@@ -671,20 +684,6 @@ async fn change_provider(
         }
         result => result?,
     };
-    if kind == CliKind::Claude
-        && !before.registered
-        && !shutdown
-        && !state.pending.contains_key(key)
-    {
-        // Existing normal Claude setup may use the already materialized
-        // package-private source. Never create or copy a new stage here.
-        if let Some(staged) =
-            staging().filter(|staged| super::bundle_manifest_path(kind, staged).is_file())
-        {
-            provider.source = staged;
-            before = provider.snapshot()?;
-        }
-    }
     provider.assert_source(&before).await?;
     let installed = provider.plugin().await?;
     if shutdown {
@@ -785,7 +784,7 @@ async fn change_provider(
         {
             return Ok(());
         }
-    } else if !initial_install_allowed(&before, installed) {
+    } else {
         return Ok(());
     }
     if !crate::cli::native_agent::hooks_allowed(kind.name()) || provider.snapshot()? != before {
@@ -838,10 +837,6 @@ async fn change_provider(
         state.pending.remove(key);
     }
     save(path, state)
-}
-
-fn initial_install_allowed(observed: &Snapshot, installed: Installed) -> bool {
-    installed == Installed::Missing && observed.preference != Some(false)
 }
 
 fn interrupted_plugin_removal_completed(
@@ -1058,7 +1053,21 @@ mod tests {
         assert!(accept_intent(&mut state, owner(12, 160), 170, false));
         assert!(!accept_intent(&mut state, owner(10, 100), 150, true));
         assert!(!accept_intent(&mut state, owner(11, 120), 180, false));
-        assert_eq!(state.latest, Some(170));
+        assert_eq!(state.owners[&12].launched, 170);
+    }
+
+    #[test]
+    fn skipped_shutdown_for_a_does_not_discard_delayed_startup_for_b() {
+        let mut state = State::default();
+        assert!(accept_intent(&mut state, owner(10, 100), 110, false));
+        // A's close worker runs first, sees B alive, and does no cleanup.
+        assert!(accept_intent(&mut state, owner(10, 100), 150, true));
+        assert!(accept_intent(&mut state, owner(11, 120), 130, false));
+        assert!(!accept_intent(&mut state, owner(10, 100), 160, false));
+        assert!(accept_intent(&mut state, owner(11, 120), 170, true));
+        // A reused PID is a new owner; an old worker cannot replace its record.
+        assert!(accept_intent(&mut state, owner(10, 180), 190, false));
+        assert!(!accept_intent(&mut state, owner(10, 100), 200, true));
     }
 
     #[test]
@@ -1244,8 +1253,6 @@ mod tests {
             Installed::Disabled,
             false
         ));
-        assert!(initial_install_allowed(&absent, Installed::Missing));
-        assert!(!initial_install_allowed(&opted_out, Installed::Disabled));
     }
 
     #[tokio::test]
