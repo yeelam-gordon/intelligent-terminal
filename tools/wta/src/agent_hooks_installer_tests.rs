@@ -3432,6 +3432,7 @@ fn reconciliation_does_not_mistake_another_plugin_or_missing_entry_for_opt_out()
     let report = StatusReport {
         schema_version: STATUS_SCHEMA_VERSION,
         clis: vec![CliStatus {
+            plugin_installed: false,
             plugin_enabled: false,
             ..installed_status("claude")
         }],
@@ -3446,6 +3447,33 @@ fn reconciliation_does_not_mistake_another_plugin_or_missing_entry_for_opt_out()
         vec![(CliKind::Claude, InstallAction::Install)]
     );
     fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn marketplace_reconciliation_only_restores_a_confirmed_missing_plugin() {
+    let kinds = [CliKind::Copilot, CliKind::Claude, CliKind::Codex];
+    for kind in kinds {
+        let report_for = |plugin_installed, plugin_enabled, detection_fallback| StatusReport {
+            schema_version: STATUS_SCHEMA_VERSION,
+            clis: vec![CliStatus {
+                plugin_installed,
+                plugin_enabled,
+                detection_fallback,
+                ..installed_status(kind.name())
+            }],
+            bundle_source: BundleSourceInfo {
+                kind: "none",
+                path: None,
+            },
+        };
+        let plan = |report| build_reconciliation_plan_for_home(CliScope::One(kind), &report, None);
+        assert!(plan(report_for(true, false, None)).is_empty());
+        assert!(plan(report_for(false, false, Some("fs"))).is_empty());
+        assert_eq!(
+            plan(report_for(false, false, None)),
+            vec![(kind, InstallAction::Install)]
+        );
+    }
 }
 
 #[test]

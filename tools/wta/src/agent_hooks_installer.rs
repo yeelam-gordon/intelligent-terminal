@@ -834,9 +834,10 @@ pub fn expected_registration_dir_for(cli: CliKind) -> Option<PathBuf> {
 
 /// Build the install/upgrade plan used by every automatic hook trigger.
 ///
-/// Complete current bridges are omitted. Missing, partial, disabled, or
-/// fallback-detected bridges are installed; complete stale bridges are
-/// upgraded through the CLI-specific repair path.
+/// Complete current bridges are omitted. Missing or partial bridges are
+/// installed and complete stale bridges are upgraded. For marketplace
+/// providers a disabled install or unverifiable status is not authorization
+/// to install again.
 pub fn build_reconciliation_plan(
     scope: CliScope,
     status: &StatusReport,
@@ -855,7 +856,12 @@ fn build_reconciliation_plan_for_home(
         .filter(|kind| scope.includes(*kind))
         .filter_map(|kind| {
             let entry = status.clis.iter().find(|entry| entry.name == kind.name())?;
-            if !entry.binary_on_path || home.is_some_and(|home| preserve_hook_config(kind, home)) {
+            if !entry.binary_on_path
+                || (matches!(kind, CliKind::Copilot | CliKind::Claude | CliKind::Codex)
+                    && (entry.detection_fallback.is_some()
+                        || (entry.plugin_installed && !entry.plugin_enabled)))
+                || home.is_some_and(|home| preserve_hook_config(kind, home))
+            {
                 return None;
             }
             let expected_dir = expected_registration_dir_for(kind);
