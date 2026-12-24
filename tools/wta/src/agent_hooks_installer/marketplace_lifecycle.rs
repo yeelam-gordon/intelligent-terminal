@@ -19,7 +19,6 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use tokio::{
     io::AsyncReadExt,
     process::Command,
@@ -70,19 +69,29 @@ struct Receipt {
     // Missing until the provider confirms cleanup; an interrupted or
     // inconclusive mutation is never evidence to re-enable anything.
     after: Option<Snapshot>,
+    #[serde(default)]
+    plugin_removal_pending: bool,
+    #[serde(default)]
+    unregister_pending: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct Snapshot {
-    fingerprint: String,
     preference: Option<bool>,
     registered: bool,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+struct OwnerIntent {
+    owner: Owner,
+    launched: u64,
+    shutdown: bool,
+}
+
 #[derive(Debug, Default, Deserialize, Serialize)]
 struct State {
-    latest: Option<(u64, bool)>,
-    owners: BTreeMap<u32, Owner>,
+    latest: Option<u64>,
+    owners: BTreeMap<u32, OwnerIntent>,
     pending: BTreeMap<String, Receipt>,
 }
 
@@ -95,13 +104,7 @@ fn invalid() -> io::Error {
 }
 
 fn state_path() -> Option<PathBuf> {
-    Some(local_app_data()?.join(r"IntelligentTerminal\HookLifecycle\state-v1.json"))
-}
-
-pub(super) fn try_setup_lease() -> Option<fs::File> {
-    let path = state_path()?;
-    fs::create_dir_all(path.parent()?).ok()?;
-    try_lease(&path).ok()
+    Some(local_app_data()?.join(r"IntelligentTerminal\HookLifecycle\state-v2.json"))
 }
 
 fn try_lease(path: &Path) -> io::Result<fs::File> {
@@ -151,18 +154,6 @@ fn save(path: &Path, state: &State) -> io::Result<()> {
         let _ = fs::remove_file(temp);
     }
     result
-}
-
-pub(super) fn ordinary_setup_allowed(kind: CliKind) -> bool {
-    !KINDS.contains(&kind)
-        || state_path().is_some_and(|path| {
-            load(&path).is_ok_and(|state| {
-                state.pending.get(kind.name()).is_none_or(|pending| {
-                    active_profile(kind)
-                        .is_some_and(|active| !paths_equivalent(&active, &pending.profile))
-                })
-            })
-        })
 }
 
 fn is_allowed(kind: CliKind, allowed: &[String]) -> bool {
@@ -221,9 +212,9 @@ fn run_inner(
     }
     let mut state = load(&state_path)?;
     let worker = std::env::current_exe()?;
-    let identity = validate_owner(&state, &worker, pid, start)?;
+    let (identity, launched) = validate_owner(&state, &worker, pid, start)?;
     let shutting_down = matches!(action, HookLifecycleAction::Shutdown);
-    if !accept_intent(&mut state, identity.clone(), shutting_down) {
+    if !accept_intent(&mut state, identity.clone(), launched, shutting_down) {
         return Ok(());
     }
     save(&state_path, &state)?;
@@ -248,27 +239,33 @@ fn run_inner(
     Ok(())
 }
 
-fn accept_intent(state: &mut State, owner: Owner, shutdown: bool) -> bool {
-    let intent = (owner.start, shutdown);
-    if shutdown {
-        if state
-            .owners
-            .get(&owner.pid)
-            .is_some_and(|o| o.start == owner.start)
-        {
-            state.owners.remove(&owner.pid);
-        }
-    }
-    if state.latest.is_some_and(|last| intent <= last) {
+fn accept_intent(state: &mut State, owner: Owner, launched: u64, shutdown: bool) -> bool {
+    if state.latest.is_some_and(|last| launched <= last)
+        || state.owners.get(&owner.pid).is_some_and(|entry| {
+            entry.owner.start == owner.start && (entry.shutdown || launched <= entry.launched)
+        })
+    {
         return false;
     }
-    if !shutdown {
-        state.owners.insert(owner.pid, owner);
-        // The latest entry is sufficient for dead-owner validation; the
-        // process snapshot, not this ledger, decides whether anyone is live.
-        state.owners.retain(|_, entry| entry.start == intent.0);
+    state.owners.insert(
+        owner.pid,
+        OwnerIntent {
+            owner,
+            launched,
+            shutdown,
+        },
+    );
+    if state.owners.len() > 64 {
+        if let Some(pid) = state
+            .owners
+            .iter()
+            .min_by_key(|(_, entry)| entry.launched)
+            .map(|(&pid, _)| pid)
+        {
+            state.owners.remove(&pid);
+        }
     }
-    state.latest = Some(intent);
+    state.latest = Some(launched);
     true
 }
 
@@ -351,7 +348,6 @@ impl Provider {
             CliKind::Codex => ["config.toml", ""],
             _ => return Err(invalid()),
         };
-        let mut hash = Sha256::new();
         let catalog_path = self.source.join(match self.kind {
             CliKind::Copilot => r".github\plugin\marketplace.json",
             CliKind::Claude => r".claude-plugin\marketplace.json",
@@ -365,24 +361,10 @@ impl Provider {
         {
             return Err(invalid());
         }
-        hash.update(Sha256::digest(&manifest));
         let mut contents = Vec::new();
         for name in filenames.into_iter().filter(|name| !name.is_empty()) {
             let path = self.profile.join(name);
-            if let Some(data) = bytes(&path)? {
-                hash.update([1]);
-                hash.update((data.len() as u64).to_le_bytes());
-                hash.update(&data);
-                let updated = fs::metadata(path)?
-                    .modified()?
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_err(|_| invalid())?;
-                hash.update(updated.as_nanos().to_le_bytes());
-                contents.push(Some(data));
-            } else {
-                hash.update([0]);
-                contents.push(None);
-            }
+            contents.push(bytes(&path)?);
         }
         let raw = contents[0]
             .as_deref()
@@ -468,7 +450,6 @@ impl Provider {
             return Err(invalid());
         }
         Ok(Snapshot {
-            fingerprint: format!("{:x}", hash.finalize()),
             preference,
             registered: source.is_some(),
         })
@@ -633,7 +614,7 @@ async fn change_provider(
     shutdown: bool,
 ) -> io::Result<()> {
     let key = kind.name();
-    if shutdown == state.pending.contains_key(key) {
+    if shutdown && state.pending.contains_key(key) {
         return Ok(());
     }
     let profile = active_profile(kind).ok_or_else(invalid)?;
@@ -678,7 +659,7 @@ async fn change_provider(
     {
         provider.source = staging().ok_or_else(invalid)?;
     }
-    let before = match provider.snapshot() {
+    let mut before = match provider.snapshot() {
         Err(_) if kind == CliKind::Claude => {
             // Existing normal Claude setup may register this exact
             // package-private cache. Never create it here or use an override.
@@ -690,12 +671,22 @@ async fn change_provider(
         }
         result => result?,
     };
+    if kind == CliKind::Claude
+        && !before.registered
+        && !shutdown
+        && !state.pending.contains_key(key)
+    {
+        // Existing normal Claude setup may use the already materialized
+        // package-private source. Never create or copy a new stage here.
+        if let Some(staged) =
+            staging().filter(|staged| super::bundle_manifest_path(kind, staged).is_file())
+        {
+            provider.source = staged;
+            before = provider.snapshot()?;
+        }
+    }
     provider.assert_source(&before).await?;
-    let installed = if before.registered {
-        provider.plugin().await?
-    } else {
-        Installed::Missing
-    };
+    let installed = provider.plugin().await?;
     if shutdown {
         if state.pending.contains_key(key)
             || installed != Installed::Enabled
@@ -711,6 +702,8 @@ async fn change_provider(
                 profile: provider.profile.clone(),
                 source: provider.source.clone(),
                 after: None,
+                plugin_removal_pending: true,
+                unregister_pending: false,
             },
         );
         save(path, state)?;
@@ -737,7 +730,9 @@ async fn change_provider(
         if !expected || !after.registered || provider.snapshot()? != after {
             return Err(invalid());
         }
-        state.pending.get_mut(key).ok_or_else(invalid)?.after = Some(after.clone());
+        let receipt = state.pending.get_mut(key).ok_or_else(invalid)?;
+        receipt.after = Some(after.clone());
+        receipt.plugin_removal_pending = false;
         save(path, state)?;
         // A readback of `plugin()` above rejects any other installed member
         // of this catalog, including user-disabled dependents.
@@ -748,41 +743,71 @@ async fn change_provider(
         {
             return Ok(());
         }
-        state.pending.get_mut(key).ok_or_else(invalid)?.after = None;
+        state
+            .pending
+            .get_mut(key)
+            .ok_or_else(invalid)?
+            .unregister_pending = true;
         save(path, state)?;
+        if other_host_exists(owner) || !provider.snapshot().is_ok_and(|seen| seen == after) {
+            state
+                .pending
+                .get_mut(key)
+                .ok_or_else(invalid)?
+                .unregister_pending = false;
+            return save(path, state);
+        }
         let absent = provider.unregister(&after).await?;
-        state.pending.get_mut(key).ok_or_else(invalid)?.after = Some(absent);
+        let receipt = state.pending.get_mut(key).ok_or_else(invalid)?;
+        receipt.after = Some(absent);
+        receipt.unregister_pending = false;
         return save(path, state);
     }
-    let Some(receipt) = state.pending.get(key) else {
-        return Ok(());
-    };
-    if !paths_equivalent(&provider.profile, &receipt.profile)
-        || !paths_equivalent(&provider.source, &receipt.source)
+    if let Some(receipt) = state
+        .pending
+        .get(key)
+        .filter(|receipt| paths_equivalent(&provider.profile, &receipt.profile))
     {
+        if installed == Installed::Enabled && before.registered {
+            // A previously interrupted cleanup is settled by affirmative
+            // provider readback, not by guessing whether a write happened.
+            state.pending.remove(key);
+            return save(path, state);
+        }
+        let same_source = paths_equivalent(&provider.source, &receipt.source);
+        if !may_restore(receipt, &before, installed, same_source)
+            && !interrupted_plugin_removal_completed(kind, receipt, &before, installed, same_source)
+            && !(receipt.after.is_none()
+                && same_source
+                && before.registered
+                && before.preference == Some(true)
+                && installed == Installed::Missing)
+        {
+            return Ok(());
+        }
+    } else if !initial_install_allowed(&before, installed) {
         return Ok(());
     }
-    if installed == Installed::Enabled {
-        state.pending.remove(key);
-        return save(path, state);
-    }
-    if !crate::cli::native_agent::hooks_allowed(kind.name())
-        || !may_restore(receipt, &before, installed)
-        || provider.snapshot()? != before
-    {
+    if !crate::cli::native_agent::hooks_allowed(kind.name()) || provider.snapshot()? != before {
         return Ok(());
     }
     let before_install = if before.registered {
         before
     } else {
-        state.pending.get_mut(key).ok_or_else(invalid)?.after = None;
-        save(path, state)?;
         if provider.snapshot()? != before {
             return Ok(());
         }
         let registered = provider.register(&before).await?;
-        state.pending.get_mut(key).ok_or_else(invalid)?.after = Some(registered.clone());
-        save(path, state)?;
+        if let Some(receipt) = state
+            .pending
+            .get_mut(key)
+            .filter(|receipt| paths_equivalent(&provider.profile, &receipt.profile))
+        {
+            receipt.source = provider.source.clone();
+            receipt.after = Some(registered.clone());
+            receipt.unregister_pending = false;
+            save(path, state)?;
+        }
         registered
     };
     if !crate::cli::native_agent::hooks_allowed(kind.name())
@@ -805,12 +830,66 @@ async fn change_provider(
     if provider.plugin().await? != Installed::Enabled {
         return Err(invalid());
     }
-    state.pending.remove(key);
+    if state
+        .pending
+        .get(key)
+        .is_some_and(|receipt| paths_equivalent(&provider.profile, &receipt.profile))
+    {
+        state.pending.remove(key);
+    }
     save(path, state)
 }
 
-fn may_restore(receipt: &Receipt, observed: &Snapshot, installed: Installed) -> bool {
-    installed != Installed::Enabled && receipt.after.as_ref() == Some(observed)
+fn initial_install_allowed(observed: &Snapshot, installed: Installed) -> bool {
+    installed == Installed::Missing && observed.preference != Some(false)
+}
+
+fn interrupted_plugin_removal_completed(
+    kind: CliKind,
+    receipt: &Receipt,
+    observed: &Snapshot,
+    installed: Installed,
+    same_source: bool,
+) -> bool {
+    // A write-ahead intent from a verified enabled install is useful only
+    // when the provider now reports its exact native post-removal state.
+    // Require the same still-registered source, since unregister cannot
+    // start until plugin removal has been confirmed.
+    receipt.after.is_none()
+        && receipt.plugin_removal_pending
+        && same_source
+        && observed.registered
+        && match kind {
+            // Copilot leaves false on uninstall. Without completion readback
+            // that is indistinguishable from a newer explicit user opt-out.
+            CliKind::Claude | CliKind::Codex => {
+                observed.preference.is_none() && installed == Installed::Missing
+            }
+            _ => false,
+        }
+}
+
+fn may_restore(
+    receipt: &Receipt,
+    observed: &Snapshot,
+    installed: Installed,
+    same_source: bool,
+) -> bool {
+    if installed == Installed::Enabled {
+        return false;
+    }
+    let Some(after) = &receipt.after else {
+        return false;
+    };
+    // A verified absent registration can bind to the current trusted package,
+    // including across Dev/Store and version transitions. If it is present,
+    // only the previous verified source can resume an interrupted registration.
+    after.preference == observed.preference
+        && (if observed.registered {
+            same_source
+        } else {
+            !after.registered || receipt.unregister_pending
+        })
 }
 
 fn process(pid: u32) -> io::Result<Option<Owner>> {
@@ -901,7 +980,7 @@ fn other_host_exists(owner: &Owner) -> bool {
     })
 }
 
-fn validate_owner(state: &State, worker: &Path, pid: u32, start: u64) -> io::Result<Owner> {
+fn validate_owner(state: &State, worker: &Path, pid: u32, start: u64) -> io::Result<(Owner, u64)> {
     let self_pid = std::process::id();
     let parent_matches = processes()?
         .iter()
@@ -918,6 +997,7 @@ fn validate_owner(state: &State, worker: &Path, pid: u32, start: u64) -> io::Res
         .ok_or_else(invalid)?
         .join("WindowsTerminal.exe");
     resolve_owner(state, &this, &expected, pid, start, process(pid)?)
+        .map(|owner| (owner, this.start))
 }
 
 fn resolve_owner(
@@ -934,6 +1014,7 @@ fn resolve_owner(
         _ => state
             .owners
             .get(&pid)
+            .map(|entry| &entry.owner)
             .filter(|owner| owner.start == start)
             .cloned()
             .unwrap_or_else(|| {
@@ -968,16 +1049,16 @@ mod tests {
     }
 
     #[test]
-    fn startup_after_older_shutdown_wins_even_if_workers_are_reordered() {
+    fn last_normal_exit_uses_launch_order_not_terminal_creation_order() {
         let mut state = State::default();
-        assert!(accept_intent(&mut state, owner(10, 100), false));
-        assert!(accept_intent(&mut state, owner(11, 101), false));
-        assert!(!accept_intent(&mut state, owner(10, 100), true));
-        assert_eq!(state.latest, Some((101, false)));
-        assert_eq!(state.owners.len(), 1);
-        assert!(accept_intent(&mut state, owner(11, 101), true));
-        assert!(!accept_intent(&mut state, owner(11, 101), false));
-        assert!(state.owners.is_empty());
+        assert!(accept_intent(&mut state, owner(10, 100), 110, false));
+        assert!(accept_intent(&mut state, owner(11, 120), 130, false));
+        assert!(accept_intent(&mut state, owner(11, 120), 140, true));
+        assert!(accept_intent(&mut state, owner(10, 100), 150, true));
+        assert!(accept_intent(&mut state, owner(12, 160), 170, false));
+        assert!(!accept_intent(&mut state, owner(10, 100), 150, true));
+        assert!(!accept_intent(&mut state, owner(11, 120), 180, false));
+        assert_eq!(state.latest, Some(170));
     }
 
     #[test]
@@ -1004,13 +1085,13 @@ mod tests {
     fn host_contract_distinguishes_omitted_and_empty_allowlist() {
         use crate::cli::args::{Cli, Command, HooksAction};
         use clap::Parser;
-        let parse = |extra: &[&str]| {
+        let parse = |mode: &str, extra: &[&str]| {
             let mut args = vec![
                 "wta",
                 "hooks",
                 "lifecycle",
                 "--action",
-                "shutdown",
+                mode,
                 "--owner-pid",
                 "42",
                 "--owner-start",
@@ -1021,7 +1102,7 @@ mod tests {
             let Some(Command::Hooks {
                 action:
                     HooksAction::Lifecycle {
-                        action: HookLifecycleAction::Shutdown,
+                        action,
                         owner_pid: 42,
                         owner_start: 133000000000000000,
                         allowed_agent_ids,
@@ -1031,15 +1112,25 @@ mod tests {
             else {
                 panic!("unexpected lifecycle parse")
             };
+            assert!(matches!(
+                (mode, action),
+                ("startup", HookLifecycleAction::Startup)
+                    | ("shutdown", HookLifecycleAction::Shutdown)
+            ));
             (allowed_agent_ids, no_session_management)
         };
-        assert!(host_allows(CliKind::Copilot, &parse(&[]).0));
-        let (none, sessions_off) = parse(&["--allowed-agent-ids=", "--no-session-management"]);
+        assert!(host_allows(CliKind::Copilot, &parse("startup", &[]).0));
+        let (none, sessions_off) = parse(
+            "shutdown",
+            &["--allowed-agent-ids=", "--no-session-management"],
+        );
         assert!(sessions_off);
         assert!(!host_allows(CliKind::Copilot, &none));
-        let (some, _) = parse(&["--allowed-agent-ids=claude,codex"]);
-        assert!(!host_allows(CliKind::Copilot, &some));
-        assert!(host_allows(CliKind::Claude, &some));
+        let (some, sessions_off) = parse("startup", &["--allowed-agent-ids=copilot,codex"]);
+        assert!(!sessions_off);
+        assert!(host_allows(CliKind::Copilot, &some));
+        assert!(host_allows(CliKind::Codex, &some));
+        assert!(!host_allows(CliKind::Claude, &some));
     }
 
     #[test]
@@ -1049,34 +1140,37 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let path = root.join("state-v1.json");
         let mut state = State::default();
-        assert!(accept_intent(&mut state, owner(10, 100), true));
+        assert!(accept_intent(&mut state, owner(10, 100), 110, true));
         state.pending.insert(
             "claude".into(),
             Receipt {
                 profile: "profile".into(),
                 source: "source".into(),
                 after: None,
+                plugin_removal_pending: false,
+                unregister_pending: false,
             },
         );
         save(&path, &state).unwrap();
         let mut state = load(&path).unwrap();
-        assert!(accept_intent(&mut state, owner(11, 101), false));
+        assert!(accept_intent(&mut state, owner(11, 120), 130, false));
         let missing = Snapshot {
-            fingerprint: "candidate".into(),
             preference: None,
             registered: false,
         };
         assert!(!may_restore(
             &state.pending["claude"],
             &missing,
-            Installed::Missing
+            Installed::Missing,
+            true
         ));
         state.pending.get_mut("claude").unwrap().after = Some(missing.clone());
         save(&path, &state).unwrap();
         assert!(may_restore(
             &load(&path).unwrap().pending["claude"],
             &missing,
-            Installed::Missing
+            Installed::Missing,
+            false
         ));
         fs::remove_dir_all(root).unwrap();
     }
@@ -1087,22 +1181,71 @@ mod tests {
             profile: "profile".into(),
             source: "source".into(),
             after: None,
+            plugin_removal_pending: true,
+            unregister_pending: false,
         };
         let absent = Snapshot {
-            fingerprint: "after".into(),
             preference: None,
             registered: false,
         };
-        assert!(!may_restore(&receipt, &absent, Installed::Missing));
-        receipt.after = Some(absent.clone());
-        assert!(may_restore(&receipt, &absent, Installed::Missing));
-        assert!(!may_restore(&receipt, &absent, Installed::Enabled));
+        let removed = Snapshot {
+            preference: None,
+            registered: true,
+        };
+        assert!(interrupted_plugin_removal_completed(
+            CliKind::Claude,
+            &receipt,
+            &removed,
+            Installed::Missing,
+            true
+        ));
+        assert!(!interrupted_plugin_removal_completed(
+            CliKind::Claude,
+            &receipt,
+            &removed,
+            Installed::Missing,
+            false
+        ));
         let opted_out = Snapshot {
-            fingerprint: "newer".into(),
             preference: Some(false),
             registered: true,
         };
-        assert!(!may_restore(&receipt, &opted_out, Installed::Disabled));
+        assert!(!interrupted_plugin_removal_completed(
+            CliKind::Copilot,
+            &receipt,
+            &opted_out,
+            Installed::Disabled,
+            true
+        ));
+        assert!(!may_restore(&receipt, &absent, Installed::Missing, true));
+        receipt.after = Some(absent.clone());
+        assert!(may_restore(&receipt, &absent, Installed::Missing, false));
+        assert!(!may_restore(&receipt, &absent, Installed::Enabled, true));
+        let opted_out = Snapshot {
+            preference: Some(false),
+            registered: true,
+        };
+        assert!(!may_restore(
+            &receipt,
+            &opted_out,
+            Installed::Disabled,
+            true
+        ));
+        receipt.after = Some(Snapshot {
+            preference: None,
+            registered: true,
+        });
+        assert!(!may_restore(&receipt, &absent, Installed::Missing, false));
+        receipt.unregister_pending = true;
+        assert!(may_restore(&receipt, &absent, Installed::Missing, false));
+        assert!(!may_restore(
+            &receipt,
+            &opted_out,
+            Installed::Disabled,
+            false
+        ));
+        assert!(initial_install_allowed(&absent, Installed::Missing));
+        assert!(!initial_install_allowed(&opted_out, Installed::Disabled));
     }
 
     #[tokio::test]
@@ -1190,20 +1333,36 @@ mod tests {
                 profile: provider.profile.clone(),
                 source: provider.source.clone(),
                 after: Some(absent.clone()),
+                plugin_removal_pending: false,
+                unregister_pending: false,
+            };
+            let extra = make_catalog("new-sibling", "fixture-new-sibling");
+            provider
+                .call(&["plugin", "marketplace", "add", extra.to_str().unwrap()])
+                .await
+                .unwrap();
+            let upgraded = Provider {
+                source: make_catalog("upgraded", MARKETPLACE_NAME),
+                ..provider
             };
             assert!(may_restore(
                 &receipt,
-                &provider.snapshot().unwrap(),
-                Installed::Missing
+                &upgraded.snapshot().unwrap(),
+                Installed::Missing,
+                false,
             ));
-            provider.register(&absent).await.unwrap();
-            provider.call(&["plugin", "enable", PLUGIN]).await.unwrap();
-            assert!(provider.plugin().await.unwrap() == Installed::Enabled);
-            let listings = provider
+            upgraded
+                .register(&upgraded.snapshot().unwrap())
+                .await
+                .unwrap();
+            upgraded.call(&["plugin", "enable", PLUGIN]).await.unwrap();
+            assert!(upgraded.plugin().await.unwrap() == Installed::Enabled);
+            let listings = upgraded
                 .call(&["plugin", "marketplace", "list", "--json"])
                 .await
                 .unwrap();
             assert!(String::from_utf8_lossy(&listings).contains("fixture-sibling"));
+            assert!(String::from_utf8_lossy(&listings).contains("fixture-new-sibling"));
         })
         .await
         .unwrap();

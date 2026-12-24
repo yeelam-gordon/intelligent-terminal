@@ -1393,30 +1393,19 @@ fn wait_for_hook_mutex(
 /// by the default `wta hooks install`, which Terminal invokes after session
 /// management is enabled or the selected built-in agent changes.
 pub fn reconcile_agent_hooks(scope: CliScope) -> ReconciliationResult {
-    reconcile_agent_hooks_filtered(scope, false, |_| true)
+    reconcile_agent_hooks_filtered(scope, false)
 }
 
-pub(crate) fn reconcile_startup_agent_hooks(
-    detached: bool,
-    host_allows: impl Fn(CliKind) -> bool,
-) -> ReconciliationResult {
-    reconcile_agent_hooks_filtered(CliScope::All, detached, host_allows)
+pub(crate) fn reconcile_startup_agent_hooks(detached: bool) -> ReconciliationResult {
+    reconcile_agent_hooks_filtered(CliScope::All, detached)
 }
 
-fn reconcile_agent_hooks_filtered(
-    scope: CliScope,
-    detached: bool,
-    allowed: impl Fn(CliKind) -> bool,
-) -> ReconciliationResult {
-    let plan_for = |status: &StatusReport, have_lifecycle_lease: bool| -> Vec<_> {
+fn reconcile_agent_hooks_filtered(scope: CliScope, detached: bool) -> ReconciliationResult {
+    let plan_for = |status: &StatusReport| -> Vec<_> {
         build_reconciliation_plan(scope, status)
             .into_iter()
             .filter(|(kind, _)| {
-                !detached
-                    || !matches!(kind, CliKind::Copilot | CliKind::Claude | CliKind::Codex)
-                    || (have_lifecycle_lease
-                        && allowed(*kind)
-                        && marketplace_lifecycle::ordinary_setup_allowed(*kind))
+                !detached || !matches!(kind, CliKind::Copilot | CliKind::Claude | CliKind::Codex)
             })
             .collect()
     };
@@ -1424,7 +1413,7 @@ fn reconcile_agent_hooks_filtered(
         Ok(guard) => guard,
         Err(reason) => {
             let status = status_scoped(scope);
-            let plan = plan_for(&status, false);
+            let plan = plan_for(&status);
             let spawn_failures = plan
                 .iter()
                 .map(|(cli, _)| InstallFailure {
@@ -1445,13 +1434,8 @@ fn reconcile_agent_hooks_filtered(
     // Status and planning happen after ownership is acquired so another WTA
     // process cannot invalidate the plan before mutations begin. Verification
     // remains under the same ownership for the same reason.
-    // Same lock order as the detached worker: normal mutation lock, then
-    // the per-user cross-session lifecycle lease.
-    let lifecycle_lease = detached
-        .then(marketplace_lifecycle::try_setup_lease)
-        .flatten();
     let pre_status = status_scoped(scope);
-    let plan = plan_for(&pre_status, lifecycle_lease.is_some());
+    let plan = plan_for(&pre_status);
     let spawn_failures = if plan.is_empty() {
         Vec::new()
     } else if let Some(home) = home_dir() {
@@ -1464,7 +1448,7 @@ fn reconcile_agent_hooks_filtered(
     } else {
         status_scoped(scope)
     };
-    let missing = plan_for(&status, lifecycle_lease.is_some())
+    let missing = plan_for(&status)
         .iter()
         .map(|(kind, _)| kind.name())
         .collect();
