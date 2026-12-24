@@ -836,9 +836,8 @@ pub fn expected_registration_dir_for(cli: CliKind) -> Option<PathBuf> {
 /// Build the install/upgrade plan used by every automatic hook trigger.
 ///
 /// Complete current bridges are omitted. Missing or partial bridges are
-/// installed and complete stale bridges are upgraded. For marketplace
-/// providers a disabled install or unverifiable status is not authorization
-/// to install again.
+/// installed and complete stale bridges are upgraded. Automatic startup
+/// additionally requires a reliable marketplace status.
 pub fn build_reconciliation_plan(
     scope: CliScope,
     status: &StatusReport,
@@ -857,12 +856,7 @@ fn build_reconciliation_plan_for_home(
         .filter(|kind| scope.includes(*kind))
         .filter_map(|kind| {
             let entry = status.clis.iter().find(|entry| entry.name == kind.name())?;
-            if !entry.binary_on_path
-                || (matches!(kind, CliKind::Copilot | CliKind::Claude | CliKind::Codex)
-                    && (entry.detection_fallback.is_some()
-                        || (entry.plugin_installed && !entry.plugin_enabled)))
-                || home.is_some_and(|home| preserve_hook_config(kind, home))
-            {
+            if !entry.binary_on_path || home.is_some_and(|home| preserve_hook_config(kind, home)) {
                 return None;
             }
             let expected_dir = expected_registration_dir_for(kind);
@@ -1393,19 +1387,32 @@ fn wait_for_hook_mutex(
 /// by the default `wta hooks install`, which Terminal invokes after session
 /// management is enabled or the selected built-in agent changes.
 pub fn reconcile_agent_hooks(scope: CliScope) -> ReconciliationResult {
-    reconcile_agent_hooks_filtered(scope, false)
+    reconcile_agent_hooks_filtered(scope, None)
 }
 
 pub(crate) fn reconcile_startup_agent_hooks(detached: bool) -> ReconciliationResult {
-    reconcile_agent_hooks_filtered(CliScope::All, detached)
+    reconcile_agent_hooks_filtered(CliScope::All, Some(detached))
 }
 
-fn reconcile_agent_hooks_filtered(scope: CliScope, detached: bool) -> ReconciliationResult {
+fn startup_marketplace_allowed(kind: CliKind, status: &CliStatus, detached: bool) -> bool {
+    !matches!(kind, CliKind::Copilot | CliKind::Claude | CliKind::Codex)
+        || (!detached
+            && status.detection_fallback.is_none()
+            && (!status.plugin_installed || status.plugin_enabled))
+}
+
+fn reconcile_agent_hooks_filtered(scope: CliScope, startup: Option<bool>) -> ReconciliationResult {
     let plan_for = |status: &StatusReport| -> Vec<_> {
         build_reconciliation_plan(scope, status)
             .into_iter()
             .filter(|(kind, _)| {
-                !detached || !matches!(kind, CliKind::Copilot | CliKind::Claude | CliKind::Codex)
+                startup.is_none_or(|detached| {
+                    status
+                        .clis
+                        .iter()
+                        .find(|row| row.name == kind.name())
+                        .is_some_and(|row| startup_marketplace_allowed(*kind, row, detached))
+                })
             })
             .collect()
     };

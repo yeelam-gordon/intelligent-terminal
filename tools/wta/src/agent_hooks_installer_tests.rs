@@ -3466,7 +3466,12 @@ fn marketplace_reconciliation_only_restores_a_confirmed_missing_plugin() {
                 path: None,
             },
         };
-        let plan = |report| build_reconciliation_plan_for_home(CliScope::One(kind), &report, None);
+        let plan = |report: StatusReport| {
+            build_reconciliation_plan_for_home(CliScope::One(kind), &report, None)
+                .into_iter()
+                .filter(|_| startup_marketplace_allowed(kind, &report.clis[0], false))
+                .collect::<Vec<_>>()
+        };
         assert!(plan(report_for(true, false, None)).is_empty());
         assert!(plan(report_for(false, false, Some("fs"))).is_empty());
         assert_eq!(
