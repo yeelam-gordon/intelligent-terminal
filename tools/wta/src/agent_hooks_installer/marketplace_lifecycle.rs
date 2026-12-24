@@ -43,8 +43,9 @@ use windows_sys::Win32::{
 };
 
 use super::{
-    copilot_package::local_app_data, paths_equivalent, provider_marketplaces,
-    try_hook_mutation_mutex, CliKind, MARKETPLACE_NAME, PLUGIN_NAME,
+    copilot_package::{local_app_data, CopilotPackage},
+    copilot_servicing, paths_equivalent, provider_marketplaces, try_hook_mutation_mutex, CliKind,
+    MARKETPLACE_NAME, PLUGIN_NAME,
 };
 use crate::{cli::args::HookLifecycleAction, protocol::acp::process::ProcessJob};
 
@@ -351,12 +352,6 @@ impl Provider {
     }
 
     fn snapshot(&self) -> io::Result<Snapshot> {
-        let filenames = match self.kind {
-            CliKind::Copilot => ["settings.json", "config.json"],
-            CliKind::Claude => ["settings.json", r"plugins\known_marketplaces.json"],
-            CliKind::Codex => ["config.toml", ""],
-            _ => return Err(invalid()),
-        };
         let catalog_path = self.source.join(match self.kind {
             CliKind::Copilot => r".github\plugin\marketplace.json",
             CliKind::Claude => r".claude-plugin\marketplace.json",
@@ -370,6 +365,28 @@ impl Provider {
         {
             return Err(invalid());
         }
+        let (source, preference) = self.registration()?;
+        if source
+            .as_deref()
+            .is_some_and(|source| !paths_equivalent(source, &self.source))
+        {
+            return Err(invalid());
+        }
+        Ok(Snapshot {
+            preference,
+            registered: source.is_some(),
+        })
+    }
+
+    /// Settings-only readback for validating a stale registration before
+    /// source repair. In particular it never reads the old catalog's files.
+    fn registration(&self) -> io::Result<(Option<PathBuf>, Option<bool>)> {
+        let filenames = match self.kind {
+            CliKind::Copilot => ["settings.json", "config.json"],
+            CliKind::Claude => ["settings.json", r"plugins\known_marketplaces.json"],
+            CliKind::Codex => ["config.toml", ""],
+            _ => return Err(invalid()),
+        };
         let mut contents = Vec::new();
         for name in filenames.into_iter().filter(|name| !name.is_empty()) {
             let path = self.profile.join(name);
@@ -452,16 +469,7 @@ impl Provider {
             }
             (source, flag)
         };
-        if source
-            .as_deref()
-            .is_some_and(|source| !paths_equivalent(source, &self.source))
-        {
-            return Err(invalid());
-        }
-        Ok(Snapshot {
-            preference,
-            registered: source.is_some(),
-        })
+        Ok((source, preference))
     }
 
     async fn plugin(&self) -> io::Result<Installed> {
@@ -654,6 +662,39 @@ async fn change_provider(
     {
         return Ok(());
     }
+    if !shutdown {
+        if let Some(receipt) = state
+            .pending
+            .get(key)
+            .filter(|receipt| paths_equivalent(&provider.profile, &receipt.profile))
+        {
+            let (registered, preference) = provider.registration()?;
+            if pending_registered_source_needs_refresh(
+                kind,
+                receipt,
+                registered.as_deref(),
+                preference,
+                &source,
+            ) && verified_package_transition(kind, &source, &receipt.source)
+            {
+                let receipt_allows = |old: &Path| {
+                    paths_equivalent(old, &receipt.source)
+                        && active_profile(kind)
+                            .is_some_and(|profile| paths_equivalent(&profile, &provider.profile))
+                        && provider
+                            .registration()
+                            .is_ok_and(|(_, seen)| seen == preference)
+                };
+                match kind {
+                    CliKind::Copilot => copilot_servicing::repair_locked(receipt_allows).await?,
+                    CliKind::Claude | CliKind::Codex => {
+                        provider_marketplaces::refresh_locked(kind, receipt_allows).await?
+                    }
+                    _ => return Err(invalid()),
+                };
+            }
+        }
+    }
     let staging = || {
         local_app_data().map(|local| {
             local
@@ -664,14 +705,6 @@ async fn change_provider(
                 .join(kind.dir_name())
         })
     };
-    if kind == CliKind::Claude
-        && !shutdown
-        && state.pending.get(key).is_some_and(|receipt| {
-            staging().is_some_and(|staged| paths_equivalent(&staged, &receipt.source))
-        })
-    {
-        provider.source = staging().ok_or_else(invalid)?;
-    }
     let before = match provider.snapshot() {
         Err(_) if kind == CliKind::Claude => {
             // Existing normal Claude setup may register this exact
@@ -774,7 +807,11 @@ async fn change_provider(
             return save(path, state);
         }
         let same_source = paths_equivalent(&provider.source, &receipt.source);
-        if !may_restore(receipt, &before, installed, same_source)
+        let migrated = !same_source
+            && before.registered
+            && native_post_removal(kind, before.preference, installed)
+            && verified_package_transition(kind, &provider.source, &receipt.source);
+        if !may_restore(receipt, &before, installed, same_source, migrated)
             && !interrupted_plugin_removal_completed(kind, receipt, &before, installed, same_source)
             && !(receipt.after.is_none()
                 && same_source
@@ -851,6 +888,53 @@ async fn change_provider(
     save(path, state)
 }
 
+fn pending_registered_source_needs_refresh(
+    kind: CliKind,
+    receipt: &Receipt,
+    observed_source: Option<&Path>,
+    preference: Option<bool>,
+    current: &Path,
+) -> bool {
+    !paths_equivalent(&receipt.source, current)
+        && observed_source.is_some_and(|old| paths_equivalent(old, &receipt.source))
+        && receipt
+            .after
+            .as_ref()
+            .is_some_and(|after| after.registered && after.preference == preference)
+        && match kind {
+            CliKind::Copilot => preference == Some(false),
+            CliKind::Claude | CliKind::Codex => preference.is_none(),
+            _ => false,
+        }
+}
+
+fn native_post_removal(kind: CliKind, preference: Option<bool>, installed: Installed) -> bool {
+    match kind {
+        CliKind::Copilot => {
+            preference == Some(false)
+                && matches!(installed, Installed::Disabled | Installed::Missing)
+        }
+        CliKind::Claude | CliKind::Codex => preference.is_none() && installed == Installed::Missing,
+        _ => false,
+    }
+}
+
+fn verified_package_transition(kind: CliKind, current: &Path, old: &Path) -> bool {
+    let Some(package) = CopilotPackage::registered() else {
+        return false;
+    };
+    let current_package_path = if kind == CliKind::Copilot {
+        package.catalog()
+    } else {
+        package.catalog_for(kind)
+    };
+    std::env::current_exe().is_ok_and(|image| package.contains_worker(&image))
+        && current_package_path
+            .as_deref()
+            .is_some_and(|path| paths_equivalent(path, current))
+        && package.owns_recoverable_catalog(kind, old)
+}
+
 fn prepare_claude_receipt_payload(
     profile: &Path,
     current_bundle: &Path,
@@ -902,6 +986,7 @@ fn may_restore(
     observed: &Snapshot,
     installed: Installed,
     same_source: bool,
+    verified_migration: bool,
 ) -> bool {
     if installed == Installed::Enabled {
         return false;
@@ -910,11 +995,12 @@ fn may_restore(
         return false;
     };
     // A verified absent registration can bind to the current trusted package,
-    // including across Dev/Store and version transitions. If it is present,
-    // only the previous verified source can resume an interrupted registration.
+    // including across Dev/Store and version transitions. A present entry
+    // can also resume when it now names the verified package catalog and
+    // the receipt confirms that plugin cleanup left the old entry registered.
     after.preference == observed.preference
         && (if observed.registered {
-            same_source
+            same_source || (after.registered && verified_migration)
         } else {
             !after.registered || receipt.unregister_pending
         })
@@ -1102,7 +1188,13 @@ mod tests {
             unregister_pending: false,
         };
         let before = receipt.after.as_ref().unwrap();
-        assert!(may_restore(&receipt, before, Installed::Missing, true));
+        assert!(may_restore(
+            &receipt,
+            before,
+            Installed::Missing,
+            true,
+            false
+        ));
 
         fs::create_dir_all(&profile).unwrap();
         let settings_path = profile.join("settings.json");
@@ -1274,7 +1366,8 @@ mod tests {
             &state.pending["claude"],
             &missing,
             Installed::Missing,
-            true
+            true,
+            false
         ));
         state.pending.get_mut("claude").unwrap().after = Some(missing.clone());
         save(&path, &state).unwrap();
@@ -1282,6 +1375,7 @@ mod tests {
             &load(&path).unwrap().pending["claude"],
             &missing,
             Installed::Missing,
+            false,
             false
         ));
         fs::remove_dir_all(root).unwrap();
@@ -1329,10 +1423,28 @@ mod tests {
             Installed::Disabled,
             true
         ));
-        assert!(!may_restore(&receipt, &absent, Installed::Missing, true));
+        assert!(!may_restore(
+            &receipt,
+            &absent,
+            Installed::Missing,
+            true,
+            false
+        ));
         receipt.after = Some(absent.clone());
-        assert!(may_restore(&receipt, &absent, Installed::Missing, false));
-        assert!(!may_restore(&receipt, &absent, Installed::Enabled, true));
+        assert!(may_restore(
+            &receipt,
+            &absent,
+            Installed::Missing,
+            false,
+            false
+        ));
+        assert!(!may_restore(
+            &receipt,
+            &absent,
+            Installed::Enabled,
+            true,
+            false
+        ));
         let opted_out = Snapshot {
             preference: Some(false),
             registered: true,
@@ -1341,19 +1453,33 @@ mod tests {
             &receipt,
             &opted_out,
             Installed::Disabled,
-            true
+            true,
+            false
         ));
         receipt.after = Some(Snapshot {
             preference: None,
             registered: true,
         });
-        assert!(!may_restore(&receipt, &absent, Installed::Missing, false));
+        assert!(!may_restore(
+            &receipt,
+            &absent,
+            Installed::Missing,
+            false,
+            false
+        ));
         receipt.unregister_pending = true;
-        assert!(may_restore(&receipt, &absent, Installed::Missing, false));
+        assert!(may_restore(
+            &receipt,
+            &absent,
+            Installed::Missing,
+            false,
+            false
+        ));
         assert!(!may_restore(
             &receipt,
             &opted_out,
             Installed::Disabled,
+            false,
             false
         ));
     }
@@ -1418,7 +1544,7 @@ mod tests {
             fixture_env: Some(env),
         };
         let sibling = make_catalog("sibling", "fixture-sibling");
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             provider
                 .call(&["plugin", "marketplace", "add", sibling.to_str().unwrap()])
                 .await
@@ -1460,11 +1586,88 @@ mod tests {
                 &upgraded.snapshot().unwrap(),
                 Installed::Missing,
                 false,
+                false,
             ));
             upgraded
                 .register(&upgraded.snapshot().unwrap())
                 .await
                 .unwrap();
+            upgraded.call(&["plugin", "enable", PLUGIN]).await.unwrap();
+            assert!(upgraded.plugin().await.unwrap() == Installed::Enabled);
+
+            // Partial cleanup: uninstall confirmed, but A is still registered
+            // when the app upgrade has already deleted its payload.
+            upgraded
+                .call(&["plugin", "uninstall", PLUGIN])
+                .await
+                .unwrap();
+            let after = upgraded.snapshot().unwrap();
+            assert!(after.registered);
+            assert_eq!(after.preference, Some(false));
+            let receipt = Receipt {
+                profile: upgraded.profile.clone(),
+                source: upgraded.source.clone(),
+                after: Some(after),
+                plugin_removal_pending: false,
+                unregister_pending: false,
+            };
+            fs::remove_dir_all(&upgraded.source).unwrap();
+            let upgraded = Provider {
+                source: make_catalog("new-current", MARKETPLACE_NAME),
+                ..upgraded
+            };
+            assert!(upgraded.snapshot().is_err());
+            let (registered, preference) = upgraded.registration().unwrap();
+            let needs_refresh = |source, preference| {
+                pending_registered_source_needs_refresh(
+                    CliKind::Copilot,
+                    &receipt,
+                    source,
+                    preference,
+                    &upgraded.source,
+                )
+            };
+            assert!(needs_refresh(registered.as_deref(), preference));
+            assert!(!needs_refresh(Some(&sibling), preference));
+            assert!(!needs_refresh(registered.as_deref(), None));
+            let settings = upgraded.profile.join("settings.json");
+            let raw = super::super::copilot_package::read_value(&settings).unwrap();
+            let initial = raw["extraKnownMarketplaces"].as_object().unwrap();
+            let mut command = Command::new(&upgraded.exe);
+            command
+                .env_clear()
+                .envs(upgraded.fixture_env.as_ref().unwrap())
+                .current_dir(&upgraded.source);
+            assert!(copilot_servicing::repair_with_provider(
+                command,
+                &settings,
+                &upgraded.source,
+                initial,
+                |old| paths_equivalent(old, &receipt.source),
+                || true,
+            )
+            .await
+            .unwrap());
+            let observed = upgraded.snapshot().unwrap();
+            upgraded.assert_source(&observed).await.unwrap();
+            let installed = upgraded.plugin().await.unwrap();
+            assert!(native_post_removal(
+                CliKind::Copilot,
+                observed.preference,
+                installed
+            ));
+            assert!(!may_restore(&receipt, &observed, installed, false, false));
+            assert!(may_restore(&receipt, &observed, installed, false, true));
+            assert!(!may_restore(
+                &receipt,
+                &Snapshot {
+                    preference: None,
+                    registered: true
+                },
+                installed,
+                false,
+                true,
+            ));
             upgraded.call(&["plugin", "enable", PLUGIN]).await.unwrap();
             assert!(upgraded.plugin().await.unwrap() == Installed::Enabled);
             let listings = upgraded
