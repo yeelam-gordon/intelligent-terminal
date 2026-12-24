@@ -477,7 +477,7 @@ parallel conversations on the same tab — is powered by a small bundle of
 extension. The first-run experience installs these hooks for you the
 first time you save the FRE with **Session management** enabled. FRE installs
 only the selected agent's hooks. After FRE, Intelligent Terminal automatically
-reconciles hooks at `wta-master` startup, when Session management changes from
+reconciles hooks at startup, when Session management changes from
 off to on, and when you select a different built-in agent.
 
 You only need to follow this section if:
@@ -612,14 +612,22 @@ If Session management is off, turn it on to retry automatic reconciliation.
 > reconciliation will run the hooks installer. Contact your IT administrator
 > if you believe this is in error.
 
-#### Before removing your last copy of Intelligent Terminal
+#### Closing or removing Intelligent Terminal
 
-1. Turn off **Session management** in **Settings → AI Agents**, save, and
-   close all Intelligent Terminal windows.
-2. From another shell, while the package and its `wta` command are still
-   available, run `wta hooks status`. If this is your last Terminal build and
-   the listed registrations belong to it, run `wta hooks uninstall` before
-   removing the package.
+With **Session management** enabled, the official and normal Dev packages
+start a silent background command at startup and on normal exit. When the last
+Terminal process exits, the command tries to remove its enabled Copilot,
+Claude and Codex hooks and their `wt-local` marketplaces. It skips disabled
+plugins, unknown sources and marketplaces used by other plugins. Terminal
+records what it removed so the next startup can restore it without changing
+your other agent settings. Neither startup nor exit waits for the command.
+
+Before uninstalling, close Terminal normally. Windows can prevent cleanup
+from starting or finishing if you remove a running package. A crash or forced
+exit can also leave registrations behind. To check, run `wta hooks status`
+from another shell while the package is still installed. If this is your last
+Terminal build and the remaining registrations belong to it, you can run
+`wta hooks uninstall` before removing the package.
 
 Do not run the all-provider uninstall command if another Intelligent Terminal
 build remains or if the status includes custom registrations. Windows Settings
