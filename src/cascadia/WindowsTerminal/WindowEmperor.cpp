@@ -625,7 +625,6 @@ void WindowEmperor::HandleCommandlineArgs(int nCmdShow)
 
     _app = winrt::TerminalApp::App{};
     _app.Logic().ReloadSettings();
-    _app.Logic().DispatchHookLifecycle(true);
 
     const auto args = commandlineToArgArray(GetCommandLineW());
     const auto isEmbedding = args.size() == 2 && args[1] == L"-Embedding";
@@ -634,6 +633,9 @@ void WindowEmperor::HandleCommandlineArgs(int nCmdShow)
         const auto envMem = ::Microsoft::Terminal::Protocol::CaptureProtocolStartupEnvironment();
         _startupEnvironment = stringFromDoubleNullTerminated(envMem.get());
     }
+    // Hook lifecycle dispatch refreshes the process PATH. Keep the caller's PATH for shells.
+    _app.Logic().DispatchHookLifecycle(true);
+
     _startupCurrentDirectory = wil::GetCurrentDirectoryW<std::wstring>();
     _startupShowWindowCommand = gsl::narrow_cast<uint32_t>(nCmdShow);
     // Only arm the deferral once the context a later restore needs is captured.

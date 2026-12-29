@@ -25,6 +25,7 @@ use windows_sys::Win32::{
 const EVENT_PREFIX: &str = r"Local\wta-hook-servicing-";
 const PROGRAM: &str = include_str!("servicing.ps1");
 const MAX_AGE: u64 = 7 * 24 * 60 * 60;
+const MAX_ATTEMPTS: usize = 64;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct Attempt {
@@ -33,6 +34,12 @@ pub(super) struct Attempt {
     expected_after: String,
     legacy: Option<String>,
     prepared: u64,
+}
+
+impl Attempt {
+    fn expires_at(&self) -> u64 {
+        self.prepared.saturating_add(MAX_AGE)
+    }
 }
 
 #[derive(Serialize)]
@@ -90,28 +97,35 @@ fn result_path(ledger: &Path, id: uuid::Uuid) -> PathBuf {
     ledger.with_file_name(format!("servicing-{id}.confirmed"))
 }
 
-fn retire_unsignaled(path: &Path, state: &mut State) -> io::Result<()> {
-    let mut retired = Vec::new();
-    state.servicing.retain(|id, _| {
+// The caller holds both lifecycle locks through the save. An executor must
+// acquire those same locks and reread its ledger authorization before mutation.
+fn retire_attempts(path: &Path, state: &mut State, at: u64) -> io::Result<()> {
+    let before = state.servicing.len();
+    let at_cap = before >= MAX_ATTEMPTS;
+    let mut unsignaled = Vec::new();
+    state.servicing.retain(|id, attempt| {
         let Ok(id) = uuid::Uuid::parse_str(id) else {
             return true;
         };
         let result = result_path(path, id);
-        let marker = result.with_extension("unsignaled");
-        // Missing evidence is not enough: the executor may still be
-        // waiting for the host or preparing a result.
-        if matches!(result.try_exists(), Ok(false))
-            && read_bounded(&marker).is_ok_and(|raw| raw.as_deref() == Some(b"unsignaled"))
+        if !matches!(result.symlink_metadata(), Err(error) if error.kind() == io::ErrorKind::NotFound)
         {
-            retired.push(marker);
-            false
-        } else {
-            true
+            return true;
         }
+        let marker = result.with_extension("unsignaled");
+        let Ok(evidence) = read_bounded(&marker) else {
+            return true;
+        };
+        if evidence.as_deref() == Some(b"unsignaled") {
+            unsignaled.push(marker);
+        } else if !at_cap || at <= attempt.expires_at() {
+            return true;
+        }
+        false
     });
-    if !retired.is_empty() {
+    if state.servicing.len() != before {
         save(path, state)?;
-        for marker in retired {
+        for marker in unsignaled {
             let _ = fs::remove_file(marker);
         }
     }
@@ -312,8 +326,8 @@ fn prepare(
             legacy,
             prepared: now(),
         };
-        retire_unsignaled(&path, &mut state)?;
-        if state.servicing.len() >= 64 {
+        retire_attempts(&path, &mut state, attempt.prepared)?;
+        if state.servicing.len() >= MAX_ATTEMPTS {
             return Err(invalid());
         }
         let receipt_key = state.receipt_key(CliKind::Copilot, &attempt.profile);
@@ -364,7 +378,7 @@ fn prepare(
         terminal_settings,
         terminal_fingerprint: settings,
         host_families: HOST_FAMILIES,
-        expires: plan.0.prepared.saturating_add(MAX_AGE),
+        expires: plan.0.expires_at(),
         profile: &plan.0.profile,
         source: &plan.0.source,
         executable: &exe,
@@ -434,9 +448,7 @@ pub(super) async fn reconcile(path: &Path, state: &mut State, owner: &Owner) -> 
         .servicing
         .iter()
         .filter_map(|(id, attempt)| {
-            if !paths_equivalent(&profile, &attempt.profile)
-                || now().saturating_sub(attempt.prepared) > MAX_AGE
-            {
+            if !paths_equivalent(&profile, &attempt.profile) || now() > attempt.expires_at() {
                 return None;
             }
             let result = result_path(path, uuid::Uuid::parse_str(id).ok()?);
@@ -498,7 +510,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn servicing_cap_reclaims_only_positively_unsignaled_attempts() {
+    fn servicing_cap_reclaims_expired_attempts_without_completion_evidence() {
         let root = std::env::current_exe()
             .unwrap()
             .with_file_name(format!("wta-servicing-cap-{}", uuid::Uuid::new_v4()));
@@ -526,35 +538,44 @@ mod tests {
             );
             result_path(&path, id)
         };
-        let live = insert(now());
-        let expired = now().saturating_sub(MAX_AGE + 1);
-        let unknown = insert(expired);
+        let at = MAX_AGE + 100;
+        let expired = at - MAX_AGE - 1;
+        let live = insert(at - MAX_AGE);
+        let stale = insert(expired);
         let confirmed = insert(expired);
         fs::write(&confirmed, b"confirmation must survive").unwrap();
         fs::write(confirmed.with_extension("unsignaled"), b"unsignaled").unwrap();
-        let malformed = insert(now());
+        let unknown = insert(expired);
+        fs::create_dir(unknown.with_extension("unsignaled")).unwrap();
+        let malformed = insert(at);
         fs::write(malformed.with_extension("unsignaled"), b"partial").unwrap();
-        let mut retired = Vec::new();
-        for _ in 4..64 {
-            let marker = insert(now()).with_extension("unsignaled");
-            fs::write(&marker, b"unsignaled").unwrap();
-            retired.push(marker);
+        for _ in 5..MAX_ATTEMPTS {
+            insert(at);
         }
-        assert_eq!(state.servicing.len(), 64);
+        assert_eq!(state.servicing.len(), MAX_ATTEMPTS);
         save(&path, &state).unwrap();
 
-        retire_unsignaled(&path, &mut state).unwrap();
-
-        let saved = load(&path).unwrap();
-        assert_eq!(saved.servicing.len(), 4);
-        for result in [&live, &unknown, &confirmed, &malformed] {
+        retire_attempts(&path, &mut state, at).unwrap();
+        let mut saved = load(&path).unwrap();
+        let has_attempt = |saved: &State, result: &Path| {
             let id = result.file_stem().unwrap().to_str().unwrap();
-            assert!(saved
+            saved
                 .servicing
-                .contains_key(id.strip_prefix("servicing-").unwrap()));
-        }
+                .contains_key(id.strip_prefix("servicing-").unwrap())
+        };
+        assert_eq!(saved.servicing.len(), MAX_ATTEMPTS - 1);
+        assert!([&live, &unknown, &confirmed, &malformed]
+            .into_iter()
+            .all(|result| has_attempt(&saved, result)));
+        assert!(!has_attempt(&saved, &stale));
+        assert!(saved.pending.is_empty());
         assert_eq!(fs::read(&confirmed).unwrap(), b"confirmation must survive");
-        assert!(retired.into_iter().all(|marker| !marker.exists()));
+
+        let marker = live.with_extension("unsignaled");
+        fs::write(&marker, b"unsignaled").unwrap();
+        retire_attempts(&path, &mut saved, at).unwrap();
+        assert!(!has_attempt(&load(&path).unwrap(), &live));
+        assert!(!marker.exists());
     }
 
     #[test]
