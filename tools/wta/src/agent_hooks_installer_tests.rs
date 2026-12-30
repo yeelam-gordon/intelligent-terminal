@@ -3515,17 +3515,56 @@ fn marketplace_reconciliation_only_restores_a_confirmed_missing_plugin() {
 }
 
 #[test]
-fn bounded_startup_provider_accepts_an_npm_style_command_shim() {
+fn hook_install_runs_npm_style_shims_without_a_visible_or_inherited_console() {
+    const PARENT_PID: &str = "WTA_TEST_SHIM_PARENT_PID";
+    if let Some(parent) = std::env::var_os(PARENT_PID) {
+        use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+
+        let parent = parent.to_str().unwrap().parse::<u32>().unwrap();
+        let mut pids = [0; 64];
+        // SAFETY: the Windows API writes at most pids.len() entries.
+        let count = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) };
+        assert!((count as usize) <= pids.len());
+        assert!(!pids[..count as usize].contains(&parent));
+        // SAFETY: the HWND, if present, is this process's console window.
+        let visible = unsafe {
+            let console = GetConsoleWindow();
+            !console.is_null() && IsWindowVisible(console) != 0
+        };
+        assert!(!visible, "provider inherited a visible console window");
+        println!("fixture-shim");
+        return;
+    }
+
     let dir = unique_dir("startup-provider-shim");
     let shim = dir.join("fixture.cmd");
-    fs::write(&shim, "@echo off\r\necho fixture-shim\r\n").unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
-    let output = with_plugin_deadline(Some(deadline), || {
-        run_plugin_cli_capture_in(shim.to_str().unwrap(), &[], &[], Some(&dir), None)
-    })
-    .unwrap();
-    assert!(output.success);
-    assert_eq!(output.stdout.trim(), "fixture-shim");
+    // Like an npm shim, cmd starts the actual console application without
+    // supplying window flags. Check the console from that application.
+    fs::write(&shim, "@echo off\r\n\"%~1\" --exact %2 --nocapture\r\n").unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let module = module_path!().split_once("::").unwrap().1;
+    let test = format!(
+        "{module}::hook_install_runs_npm_style_shims_without_a_visible_or_inherited_console"
+    );
+    let parent = std::process::id().to_string();
+    for deadline in [
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(8)),
+        None,
+    ] {
+        let output = with_plugin_deadline(deadline, || {
+            run_plugin_cli_capture_in(
+                shim.to_str().unwrap(),
+                &[executable.to_str().unwrap(), &test],
+                &[(PARENT_PID, &parent)],
+                Some(&dir),
+                None,
+            )
+        })
+        .unwrap();
+        assert!(output.success, "{}\n{}", output.stdout, output.stderr);
+        assert!(output.stdout.lines().any(|line| line == "fixture-shim"));
+    }
     assert!(PLUGIN_DEADLINE.get().is_none());
     fs::remove_dir_all(dir).unwrap();
 }

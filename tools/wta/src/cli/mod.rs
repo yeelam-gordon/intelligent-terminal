@@ -222,14 +222,6 @@ pub(crate) async fn run(command: Command, json_mode: bool) -> Result<()> {
                 .await;
                 Ok(())
             }
-            HooksAction::RefreshMarketplaces => {
-                let _ = tokio::task::spawn_blocking(|| {
-                    use crate::agent_hooks_installer::{refresh_marketplaces_in_scope, CliScope};
-                    refresh_marketplaces_in_scope(CliScope::All);
-                })
-                .await;
-                Ok(())
-            }
             HooksAction::Install { cli, force } => {
                 let _ = tokio::task::spawn_blocking(move || {
                     crate::agent_hooks_installer::refresh_marketplaces_in_scope(cli.into_scope());

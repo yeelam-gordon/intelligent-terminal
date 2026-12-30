@@ -610,12 +610,18 @@ or enabling hooks. Terminal records a verified source change alongside any
 existing cleanup record so it can keep the marketplace current across later
 updates while **Session management** remains off.
 
-Before uninstalling, close Terminal normally. Windows can prevent cleanup
-from starting or finishing if you remove a running package. A crash or forced
-exit can also leave registrations behind. To check, run `wta hooks status`
-from another shell while the package is still installed. If this is your last
-Terminal build and the remaining registrations belong to it, you can run
-`wta hooks uninstall` before removing the package.
+Package updates do not launch marketplace repair. If you open an agent before
+reopening Terminal after an update, it may still report the old catalog path.
+Open Terminal to retry source repair, or explicitly run `wta hooks install`.
+
+Before uninstalling, close Terminal normally. If Windows closes a running
+Terminal for package servicing, a separate, already-started worker may clean
+up a verified Terminal-owned Copilot registration after the old catalog is
+removed. It does not run for an already-closed Terminal. A crash, forced exit,
+or package removal can still leave registrations behind. To check, run
+`wta hooks status` from another shell while the package is still installed.
+If this is your last Terminal build and the remaining registrations belong to
+it, you can run `wta hooks uninstall` before removing the package.
 
 Do not run the all-provider uninstall command if another Intelligent Terminal
 build remains or if the status includes custom registrations. Windows Settings

@@ -32,7 +32,6 @@
       <PrecompiledHeader>Create</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="OpenTerminalHere.cpp" />
-    <ClCompile Include="MarketplaceUpdateTask.cpp" />
     <ClCompile Include="dllmain.cpp" />
   </ItemGroup>
   <ItemGroup>

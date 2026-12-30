@@ -1594,7 +1594,7 @@ async fn repair_receipted_source(
         return Err(invalid());
     }
     // Keep the verified cleanup evidence and advance only the source, so
-    // another package update can repair this receipt without restoring it.
+    // startup after another package update can repair the source without restoring it.
     receipt.source.clone_from(&provider.source);
     save(path, state)?;
     Ok(true)

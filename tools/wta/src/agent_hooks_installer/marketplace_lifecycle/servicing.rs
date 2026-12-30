@@ -398,27 +398,34 @@ fn prepare(
 }
 
 fn dispatch_system_command(dispatch: &Dispatch<'_>) -> io::Result<Child> {
-    let directory = system_directory()?;
-    // The environment carries fixed embedded executable bytes and separate
-    // typed JSON. Neither is expanded or parsed by cmd.
+    // Keep the system executor independent of the retiring package. Launch
+    // PowerShell itself so CREATE_NO_WINDOW applies to it, not a cmd wrapper.
     let loader = encoded("$ErrorActionPreference='Stop';&([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:WTA_SERVICING_PROGRAM))))");
-    let command = format!(
-        r#"/d /v:off /s /c ".\WindowsPowerShell\v1.0\powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {loader}""#
-    );
-    SystemCommand::new(directory.join("cmd.exe"))
-        .raw_arg(command)
-        .current_dir(&directory)
-        .env(
-            "PSModulePath",
-            directory.join(r"WindowsPowerShell\v1.0\Modules"),
-        )
+    system_powershell(&loader)?
         .env("WTA_SERVICING_PROGRAM", encoded_program())
         .env("WTA_SERVICING_DATA", serde_json::to_string(dispatch)?)
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
+}
+
+fn system_powershell(encoded_command: &str) -> io::Result<SystemCommand> {
+    let directory = system_directory()?;
+    let powershell = directory.join(r"WindowsPowerShell\v1.0");
+    let mut command = SystemCommand::new(powershell.join("powershell.exe"));
+    command
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+        ])
+        .arg(encoded_command)
+        .current_dir(&directory)
+        .env("PSModulePath", powershell.join("Modules"))
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null());
+    Ok(command)
 }
 
 fn system_directory() -> io::Result<PathBuf> {
@@ -625,26 +632,15 @@ try { $null = OtherHost }
 catch { if ($_.Exception.Message -ne 'cannot inspect candidate') { throw }; $blocked = $true }
 if (-not $blocked) { throw 'uncertain candidate did not block servicing' }
 "#;
-        let output = SystemCommand::new(
-            system_directory()
-                .unwrap()
-                .join(r"WindowsPowerShell\v1.0\powershell.exe"),
-        )
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-EncodedCommand",
-        ])
-        .arg(encoded(script))
-        .env("WTA_SERVICING_PROGRAM", encoded_program())
-        .env(
-            "WTA_TEST_HOST_FAMILIES",
-            serde_json::to_string(&HOST_FAMILIES).unwrap(),
-        )
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .unwrap();
+        let output = system_powershell(&encoded(script))
+            .unwrap()
+            .env("WTA_SERVICING_PROGRAM", encoded_program())
+            .env(
+                "WTA_TEST_HOST_FAMILIES",
+                serde_json::to_string(&HOST_FAMILIES).unwrap(),
+            )
+            .output()
+            .unwrap();
         assert!(
             output.status.success(),
             "{}",
