@@ -633,6 +633,9 @@ void WindowEmperor::HandleCommandlineArgs(int nCmdShow)
         const auto envMem = ::Microsoft::Terminal::Protocol::CaptureProtocolStartupEnvironment();
         _startupEnvironment = stringFromDoubleNullTerminated(envMem.get());
     }
+    // Hook lifecycle dispatch refreshes the process PATH. Keep the caller's PATH for shells.
+    _app.Logic().DispatchHookLifecycle(true);
+
     _startupCurrentDirectory = wil::GetCurrentDirectoryW<std::wstring>();
     _startupShowWindowCommand = gsl::narrow_cast<uint32_t>(nCmdShow);
     // Only arm the deferral once the context a later restore needs is captured.
@@ -1478,6 +1481,16 @@ LRESULT WindowEmperor::_messageHandler(HWND window, UINT const message, WPARAM c
         case WM_ENDSESSION:
             if (wParam)
             {
+                // Windows may end the process as soon as we return. Dispatch
+                // now, without waiting for the worker or the master to exit.
+                if ((lParam & ENDSESSION_CLOSEAPP) != 0)
+                {
+                    _app.Logic().DispatchServicingHookCleanup();
+                }
+                else
+                {
+                    _app.Logic().DispatchHookLifecycle(false);
+                }
                 LOG_IF_FAILED(TerminalProtocolComServer::s_StopHookListening());
                 _finalizeSessionPersistence();
                 _skipPersistence = true;

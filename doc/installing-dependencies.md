@@ -451,7 +451,7 @@ parallel conversations on the same tab — is powered by a small bundle of
 extension. The first-run experience installs these hooks for you the
 first time you save the FRE with **Session management** enabled. FRE installs
 only the selected agent's hooks. After FRE, Intelligent Terminal automatically
-reconciles hooks at `wta-master` startup, when Session management changes from
+reconciles hooks at startup, when Session management changes from
 off to on, and when you select a different built-in agent.
 
 You only need to follow this section if:
@@ -585,6 +585,51 @@ If Session management is off, turn it on to retry automatic reconciliation.
 > **Settings → AI Agents** is locked off and neither FRE nor automatic
 > reconciliation will run the hooks installer. Contact your IT administrator
 > if you believe this is in error.
+
+#### Closing or removing Intelligent Terminal
+
+The official and normal Dev packages start a silent background command at
+startup and on normal exit. When the last Terminal process exits with
+**Session management** enabled, the command tries to remove its enabled
+Copilot, Claude and Codex hooks and their `wt-local` marketplaces. If several
+official or normal Dev processes for the same Windows user are closing at
+once, the background command can retry within its existing time limit.
+It rechecks the host's saved **Session management** setting before changing
+agent profiles, so an opt-out saved to that file cancels further cleanup.
+Stock Windows Terminal and other users' processes do not block cleanup,
+but a host that cannot be ruled out does. It skips disabled plugins, unknown
+sources and marketplaces used by other plugins. Terminal records removals
+separately for each agent and profile so the next startup can restore them
+without changing your other agent settings. Neither startup nor exit waits for
+the command. Startup rechecks saved settings before restoring removed hooks
+and before each automatic setup command. Saving **Session management** off
+after marketplace registration still stops the subsequent plugin install.
+With **Session management** off, startup can still update
+the source path of an existing Terminal-owned marketplace without restoring
+or enabling hooks. Terminal records a verified source change alongside any
+existing cleanup record so it can keep the marketplace current across later
+updates while **Session management** remains off.
+
+Package updates do not launch marketplace repair. If you open an agent before
+reopening Terminal after an update, it may still report the old catalog path.
+Open Terminal to retry source repair, or explicitly run `wta hooks install`.
+
+Before uninstalling, close Terminal normally. If Windows closes a running
+Terminal for package servicing, a separate, already-started worker may clean
+up a verified Terminal-owned Copilot registration after the old catalog is
+removed. It does not run for an already-closed Terminal. A crash, forced exit,
+or package removal can still leave registrations behind. To check, run
+`wta hooks status` from another shell while the package is still installed.
+If this is your last Terminal build and the remaining registrations belong to
+it, you can run `wta hooks uninstall` before removing the package.
+
+Do not run the all-provider uninstall command if another Intelligent Terminal
+build remains or if the status includes custom registrations. Windows Settings
+removes the app package, but does not run WTA's provider cleanup or guarantee
+removal of registrations in agent profiles. If an official build remains after
+you remove normal Dev, its next startup can recover a leftover catalog only
+when it can verify Dev owned the source. It does not re-enable disabled hooks
+or take over unknown sources.
 
 ---
 
